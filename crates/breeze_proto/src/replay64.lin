@@ -1,0 +1,325 @@
+//! 64-shard dual-bucket bounded anti-replay filter (16 KiB..8 MiB, 60s epoch, +-30s clock skew).
+
+import std.time
+
+pub const MAX_REPLAY_MEMORY_BYTES: I64 = 8388608 // 8 MiB
+pub const DEFAULT_REPLAY_MEMORY_BYTES: I64 = 2097152 // 2 MiB
+pub const MIN_REPLAY_MEMORY_BYTES: I64 = 16384 // 16 KiB
+pub const DEFAULT_REPLAY_EPOCH_NS: I64 = 60000000000 // 60s
+pub const DEFAULT_REPLAY_MAX_SKEW_SEC: I64 = 30
+
+pub const REPLAY_SHARD_COUNT: I64 = 64
+pub const REPLAY_SHARD_MASK: U64 = 63u64
+pub const REPLAY_PROBE_COUNT: U64 = 7u64
+
+/// Configuration for a bounded 64-shard dual-bucket `ReplayFilter`.
+pub struct ReplayConfig {
+	pub memoryBytes: I64
+	pub epochNs: I64
+	pub maxSkewSec: I64
+	pub initialNowNs: I64
+}
+
+def ReplayConfig {
+	pub fun Default() -> ReplayConfig {
+		ReplayConfig{
+			memoryBytes: DEFAULT_REPLAY_MEMORY_BYTES
+			epochNs: DEFAULT_REPLAY_EPOCH_NS
+			maxSkewSec: DEFAULT_REPLAY_MAX_SKEW_SEC
+			initialNowNs: 0
+		}
+	}
+}
+
+/// Point-in-time atomic telemetry snapshot for `ReplayFilter`.
+pub struct ReplayStats {
+	pub memoryBytes: I64
+	pub accepted: U64
+	pub rejectedSkew: U64
+	pub rejectedReplay: U64
+	pub rotations: U64
+}
+
+struct ReplayShardState {
+	active: List[U64]
+	prev: List[U64]
+	epochStartNs: I64
+}
+
+struct ReplayCheckOut {
+	isReplay: Bool
+	rotated: Bool
+}
+
+/// 64-shard dual-bucket Bloom anti-replay filter with +-30s clock-skew gate
+/// and lazy epoch rotation (0 background tasks, thread-safe under `--race`).
+pub struct ReplayFilter {
+	shards: List[Mutex[ReplayShardState]]
+	bitsPerBucket: U64
+	memoryBytes: I64
+	epochNs: I64
+	maxSkewSec: I64
+	seed0: U64
+	seed1: U64
+
+	accepted: AtomicCounter
+	rejectedSkew: AtomicCounter
+	rejectedReplay: AtomicCounter
+	rotations: AtomicCounter
+}
+
+fun Mix64(x0: U64) -> U64 {
+	var x = x0 ^ (x0 >> 30u64)
+	x = x * 0xbf58476d1ce4e5b9u64
+	x = x ^ (x >> 27u64)
+	x = x * 0x94d049bb133111ebu64
+	x ^ (x >> 31u64)
+}
+
+fun WithinSkew(nowSec: I64, ts: U64, maxSkewSec: I64) -> Bool {
+	if ts > (1u64 << 62u64) {
+		return false
+	}
+	var diff = nowSec - ts as I64
+	if diff < 0 {
+		diff = -diff
+	}
+	diff <= maxSkewSec
+}
+
+fun ClearU64List(buf: List[U64]) {
+	var i: I64 = 0
+	for i < buf.Len() {
+		buf[i] = 0u64
+		i += 1
+	}
+}
+
+fun AllocZeroU64List(words: I64) -> List[U64] {
+	let out = List[U64].WithCapacity(words)
+	var i: I64 = 0
+	for i < words {
+		out.Push(0u64)
+		i += 1
+	}
+	out
+}
+
+def ReplayFilter {
+	/// Allocates a bounded <= 8 MiB 64-shard dual-bucket filter.
+	pub fun New(cfg: ReplayConfig) -> ReplayFilter ! ProtoError {
+		var mem = cfg.memoryBytes
+		if mem <= 0 {
+			mem = DEFAULT_REPLAY_MEMORY_BYTES
+		}
+		if mem < MIN_REPLAY_MEMORY_BYTES {
+			mem = MIN_REPLAY_MEMORY_BYTES
+		}
+		if mem > MAX_REPLAY_MEMORY_BYTES {
+			mem = MAX_REPLAY_MEMORY_BYTES
+		}
+		let epochNs = if cfg.epochNs <= 0 {
+			DEFAULT_REPLAY_EPOCH_NS
+		} else {
+			cfg.epochNs
+		}
+		let maxSkewSec = if cfg.maxSkewSec <= 0 {
+			DEFAULT_REPLAY_MAX_SKEW_SEC
+		} else {
+			cfg.maxSkewSec
+		}
+
+		let bytesPerBucket = mem / (REPLAY_SHARD_COUNT * 2)
+		var wordsPerBucket = bytesPerBucket / 8
+		if wordsPerBucket < 16 {
+			wordsPerBucket = 16
+		}
+		var totalWords = wordsPerBucket * REPLAY_SHARD_COUNT * 2
+		for totalWords * 8 > MAX_REPLAY_MEMORY_BYTES {
+			wordsPerBucket -= 1
+			totalWords = wordsPerBucket * REPLAY_SHARD_COUNT * 2
+		}
+
+		let rawSeed = try RandomBytesChecked(16)
+		let seed0 = ReadU64LE(rawSeed.AsSlice(), 0)
+		let seed1 = ReadU64LE(rawSeed.AsSlice(), 8)
+		ZeroizeList(rawSeed)
+
+		let startNs = if cfg.initialNowNs > 0 {
+			cfg.initialNowNs
+		} else {
+			time.SystemTime.Now().UnixNanos()
+		}
+
+		let shards = List[Mutex[ReplayShardState]].WithCapacity(REPLAY_SHARD_COUNT)
+		var i: I64 = 0
+		for i < REPLAY_SHARD_COUNT {
+			shards.Push(Mutex[ReplayShardState].New(ReplayShardState{
+				active: AllocZeroU64List(wordsPerBucket)
+				prev: AllocZeroU64List(wordsPerBucket)
+				epochStartNs: startNs
+			}))
+			i += 1
+		}
+
+		.Ok(ReplayFilter{
+			shards: shards
+			bitsPerBucket: wordsPerBucket as U64 * 64u64
+			memoryBytes: totalWords * 8
+			epochNs: epochNs
+			maxSkewSec: maxSkewSec
+			seed0: seed0
+			seed1: seed1
+			accepted: AtomicCounter.New(0u64)
+			rejectedSkew: AtomicCounter.New(0u64)
+			rejectedReplay: AtomicCounter.New(0u64)
+			rotations: AtomicCounter.New(0u64)
+		})
+	}
+
+	pub fun MemoryBytes(self) -> I64 {
+		self.memoryBytes
+	}
+
+	pub fun EpochNs(self) -> I64 {
+		self.epochNs
+	}
+
+	pub fun ShardCount(self) -> I64 {
+		self.shards.Len()
+	}
+
+	/// Validates `|nowSec - ts| <= maxSkewSec` without mutating filter state.
+	pub fun CheckTimestampAt(self, ts: U64, nowSec: I64) -> Bool {
+		WithinSkew(nowSec, ts, self.maxSkewSec)
+	}
+
+	/// Validates `|now_utc - ts| <= maxSkewSec` using system wall clock.
+	pub fun CheckTimestamp(self, ts: U64) -> Bool {
+		WithinSkew(time.SystemTime.Now().UnixSeconds(), ts, self.maxSkewSec)
+	}
+
+	fun HashTimestampNonce(self, ts: U64, nonce: Array[U8, 16]) -> Array[U64, 2] {
+		let n0 = ReadU64BE(nonce.AsSlice(), 0)
+		let n1 = ReadU64BE(nonce.AsSlice(), 8)
+
+		var h1 = Mix64(self.seed0 ^ ts)
+		h1 = Mix64(h1 ^ n0)
+		h1 = Mix64(h1 ^ n1)
+
+		var h2 = Mix64(self.seed1 ^ ts * 0x9e3779b97f4a7c15u64)
+		h2 = Mix64(h2 ^ n0 * 0xbf58476d1ce4e5b9u64)
+		h2 = Mix64(h2 ^ n1 * 0x94d049bb133111ebu64) | 1u64
+		[h1, h2]
+	}
+
+	/// Enforces `|now - timestamp| <= maxSkewSec` and atomically tests & inserts
+	/// `(timestamp, clientNonce)` at explicit wall-clock `nowNs`.
+	pub fun CheckAndRecordAt(self, timestamp: U64, clientNonce: Array[U8, 16], nowNs: I64) -> Unit ! ProtoError {
+		let nowSec = nowNs / 1000000000
+		if !WithinSkew(nowSec, timestamp, self.maxSkewSec) {
+			_ = self.rejectedSkew.Add(1u64)
+			return .Err(ProtoError.New(.TimestampSkew, "breeze-mux: handshake timestamp outside +-30s window"))
+		}
+
+		let hashes = self.HashTimestampNonce(timestamp, clientNonce)
+		let h1 = hashes[0]
+		let h2 = hashes[1]
+		let shardIdx = ((h1 ^ (h2 >> 17u64)) & REPLAY_SHARD_MASK) as I64
+		let shardMu = self.shards[shardIdx]
+		let bits = self.bitsPerBucket
+		let epochNs = self.epochNs
+
+		let checkOut = shardMu.With { s =>
+			var rot = false
+			let elapsed = nowNs - s.epochStartNs
+			if elapsed >= 2 * epochNs {
+				ClearU64List(s.active)
+				ClearU64List(s.prev)
+				s.epochStartNs = nowNs
+				rot = true
+			} else if elapsed >= epochNs {
+				let tmp = s.prev
+				s.prev = s.active
+				s.active = tmp
+				ClearU64List(s.active)
+				s.epochStartNs += epochNs
+				rot = true
+			}
+			var seenPrev = true
+			var seenActive = true
+			var probe: U64 = 0u64
+			for probe < REPLAY_PROBE_COUNT {
+
+				let pos = (h1 + probe * h2 + probe * probe) % bits
+				let wordIdx = (pos >> 6u64) as I64
+				let mask = 1u64 << (pos & 63u64)
+				if (s.prev[wordIdx] & mask) == 0u64 {
+					seenPrev = false
+				}
+				if (s.active[wordIdx] & mask) == 0u64 {
+					seenActive = false
+				}
+				probe += 1u64
+			}
+			if seenPrev || seenActive {
+				return ReplayCheckOut{ isReplay: true; rotated: rot }
+			}
+			probe = 0u64
+			for probe < REPLAY_PROBE_COUNT {
+
+				let pos = (h1 + probe * h2 + probe * probe) % bits
+				let wordIdx = (pos >> 6u64) as I64
+				s.active[wordIdx] = s.active[wordIdx] | (1u64 << (pos & 63u64))
+				probe += 1u64
+			}
+			ReplayCheckOut{ isReplay: false; rotated: rot }
+		}
+
+		if checkOut.rotated {
+			_ = self.rotations.Add(1u64)
+		}
+		if checkOut.isReplay {
+			_ = self.rejectedReplay.Add(1u64)
+			return .Err(ProtoError.New(.ReplayDetected, "breeze-mux: handshake replay detected"))
+		}
+		_ = self.accepted.Add(1u64)
+		.Ok(.())
+	}
+
+	/// Enforces clock-skew and anti-replay using system UTC clock.
+	pub fun CheckAndRecord(self, timestamp: U64, clientNonce: Array[U8, 16]) -> Unit ! ProtoError {
+		self.CheckAndRecordAt(timestamp, clientNonce, time.SystemTime.Now().UnixNanos())
+	}
+
+	/// Zeroes all active and previous buckets across all 64 shards without reallocating.
+	pub fun ResetAt(self, nowNs: I64) {
+		var i: I64 = 0
+		for i < REPLAY_SHARD_COUNT {
+			let shardMu = self.shards[i]
+			shardMu.With { s =>
+				ClearU64List(s.active)
+				ClearU64List(s.prev)
+				s.epochStartNs = nowNs
+				.()
+			}
+			i += 1
+		}
+	}
+
+	/// Resets all 64 shards using the system clock.
+	pub fun Reset(self) {
+		self.ResetAt(time.SystemTime.Now().UnixNanos())
+	}
+
+	/// Returns a point-in-time snapshot of ReplayFilter telemetry counters.
+	pub fun Stats(self) -> ReplayStats {
+		ReplayStats{
+			memoryBytes: self.memoryBytes
+			accepted: self.accepted.Load()
+			rejectedSkew: self.rejectedSkew.Load()
+			rejectedReplay: self.rejectedReplay.Load()
+			rotations: self.rotations.Load()
+		}
+	}
+}

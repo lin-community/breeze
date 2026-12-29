@@ -1,0 +1,338 @@
+//! Bounded dual-generation anti-replay cache with capacity cap and time/fill rotation.
+
+import std.rand
+
+/// Hard upper bound on bitset backing memory (8 MiB).
+pub const MAX_REPLAY_MEMORY_BYTES: I64 = 8 * 1024 * 1024
+
+/// Minimum bitset backing memory across both generations (2 KiB).
+pub const MIN_REPLAY_MEMORY_BYTES: I64 = 2048
+
+/// Default rotation epoch matching SIP022 ±30s clock skew tolerance.
+pub const DEFAULT_REPLAY_EPOCH_SEC: I64 = 30
+
+/// Default per-epoch item capacity ceiling before proactive rotation.
+pub const DEFAULT_REPLAY_CAPACITY: I64 = 4096
+
+const REPLAY_PROBE_COUNT: I64 = 7
+const REPLAY_DOMAIN_SALT: U8 = 0x01u8
+const REPLAY_DOMAIN_NONCE: U8 = 0x02u8
+const REPLAY_DOMAIN_UDP_PKT: U8 = 0x03u8
+const REPLAY_DOMAIN_UDP_USER: U8 = 0x04u8
+
+/// Point-in-time telemetry snapshot for `ReplayCache`.
+pub struct ReplayStats {
+	pub memoryBytes: I64
+	pub maxItemsPerEpoch: I64
+	pub activeCount: I64
+	pub accepted: U64
+	pub rejected: U64
+	pub rotations: U64
+}
+
+/// Bounded dual-generation Bloom anti-replay filter (zero-OS, deterministic clock input).
+///
+/// Maintains two equal-sized bitsets (`active` and `prev`):
+/// - Items present in either `active` or `prev` are rejected as replays.
+/// - Fresh items are inserted into `active`.
+/// - When `nowSec - epochStartSec >= epochSec` (or `activeCount >= maxItemsPerEpoch`),
+///   `active` rotates into `prev` and a clean `active` begins; when `>= 2 * epochSec`
+///   has elapsed, both generations are cleared.
+pub struct ReplayCache {
+	active: List[U64]
+	prev: List[U64]
+	wordsPerBucket: I64
+	bitsPerBucket: U64
+	memoryBytes: I64
+	maxItemsPerEpoch: I64
+	activeCount: I64
+	epochSec: I64
+	epochStartSec: I64
+	seed0: U64
+	seed1: U64
+	accepted: U64
+	rejected: U64
+	rotations: U64
+}
+
+def ReplayCache {
+	/// Creates a bounded `ReplayCache` with caller-supplied deterministic hash seeds.
+	/// Allocates ~24 bits per `maxItemsPerEpoch` per generation (clamped to `[MIN_REPLAY_MEMORY_BYTES, MAX_REPLAY_MEMORY_BYTES]`).
+	pub fun NewWithSeed(
+		maxItemsPerEpoch: I64,
+		epochSec: I64,
+		nowSec: I64,
+		seed0: U64,
+		seed1: U64,
+	) -> ReplayCache ! WireError {
+		if maxItemsPerEpoch <= 0 {
+			return .Err(WireError.New(.CapacityExceeded, "replay: maxItemsPerEpoch must be positive"))
+		}
+		let effectiveEpoch = if epochSec > 0 {
+			epochSec
+		} else {
+			DEFAULT_REPLAY_EPOCH_SEC
+		}
+		// Target ~24 bits/item per bucket (7 probes -> very low false-positive rate), clamped to hard ceiling.
+		var bytesPerBucket = maxItemsPerEpoch * 3
+		if bytesPerBucket < MIN_REPLAY_MEMORY_BYTES / 2 {
+			bytesPerBucket = MIN_REPLAY_MEMORY_BYTES / 2
+		}
+		if bytesPerBucket > MAX_REPLAY_MEMORY_BYTES / 2 {
+			bytesPerBucket = MAX_REPLAY_MEMORY_BYTES / 2
+		}
+		var wordsPerBucket = bytesPerBucket / 8
+		if wordsPerBucket < 16 {
+			wordsPerBucket = 16
+		}
+		for wordsPerBucket * 16 > MAX_REPLAY_MEMORY_BYTES {
+			wordsPerBucket -= 1
+		}
+
+		let active = List[U64].WithCapacity(wordsPerBucket)
+		let prev = List[U64].WithCapacity(wordsPerBucket)
+		var i: I64 = 0
+		for i < wordsPerBucket {
+			active.Push(0u64)
+			prev.Push(0u64)
+			i += 1
+		}
+
+		.Ok(ReplayCache{
+			active: active
+			prev: prev
+			wordsPerBucket: wordsPerBucket
+			bitsPerBucket: (wordsPerBucket * 64) as U64
+			memoryBytes: wordsPerBucket * 16
+			maxItemsPerEpoch: maxItemsPerEpoch
+			activeCount: 0
+			epochSec: effectiveEpoch
+			epochStartSec: nowSec
+			seed0: seed0
+			seed1: seed1
+			accepted: 0u64
+			rejected: 0u64
+			rotations: 0u64
+		})
+	}
+
+	/// Creates a bounded `ReplayCache` seeded from `std.rand.Bytes` (falling back to fixed non-zero constants if unavailable).
+	pub fun New(maxItemsPerEpoch: I64, epochSec: I64, nowSec: I64) -> ReplayCache ! WireError {
+		var s0: U64 = 0x9E3779B97F4A7C15u64
+		var s1: U64 = 0xBF58476D1CE4E5B9u64
+		match rand.Bytes(16) {
+			.Ok(raw) => {
+				if raw.Len() >= 16 {
+					let sl = raw.AsSlice()
+					s0 = ReadU64LE(sl, 0)
+					s1 = ReadU64LE(sl, 8)
+				}
+			}
+			.Err(_) => {}
+		}
+		ReplayCache.NewWithSeed(maxItemsPerEpoch, epochSec, nowSec, s0, s1)
+	}
+
+	/// Returns total fixed bitset memory in bytes (always `<= MAX_REPLAY_MEMORY_BYTES`).
+	pub fun MemoryBytes(self) -> I64 {
+		self.memoryBytes
+	}
+
+	/// Returns a snapshot of cache counters and memory footprint.
+	pub fun Stats(self) -> ReplayStats {
+		ReplayStats{
+			memoryBytes: self.memoryBytes
+			maxItemsPerEpoch: self.maxItemsPerEpoch
+			activeCount: self.activeCount
+			accepted: self.accepted
+			rejected: self.rejected
+			rotations: self.rotations
+		}
+	}
+
+	/// Tests whether `salt` is fresh and records it. Returns `false` on replay or empty salt.
+	pub fun CheckSalt(var self, salt: Slice[U8], nowSec: I64) -> Bool {
+		if salt.Len() == 0 {
+			self.rejected += 1u64
+			return false
+		}
+		self.CheckAndAdd(REPLAY_DOMAIN_SALT, salt, nowSec)
+	}
+
+	/// Tests whether `nonce` is fresh and records it. Returns `false` on replay or empty nonce.
+	pub fun CheckNonce(var self, nonce: Slice[U8], nowSec: I64) -> Bool {
+		if nonce.Len() == 0 {
+			self.rejected += 1u64
+			return false
+		}
+		self.CheckAndAdd(REPLAY_DOMAIN_NONCE, nonce, nowSec)
+	}
+
+	/// Tests whether `(sessionId, packetId)` is fresh and records it.
+	pub fun CheckUdpPacket(var self, sessionId: U64, packetId: U64, nowSec: I64) -> Bool {
+		var key: Array[U8, 16] = Array.Zero()
+		PutU64BE16(var key, 0, sessionId)
+		PutU64BE16(var key, 8, packetId)
+		self.CheckAndAdd(REPLAY_DOMAIN_UDP_PKT, key.AsSlice(), nowSec)
+	}
+
+	/// Tests whether `(userHash, sessionId, packetId)` is fresh and records it.
+	pub fun CheckUdpPacketForUser(
+		var self,
+		userHash: Array[U8, 16],
+		sessionId: U64,
+		packetId: U64,
+		nowSec: I64,
+	) -> Bool {
+		var key: Array[U8, 32] = Array.Zero()
+		var i: I64 = 0
+		for i < 16 {
+			key[i] = userHash[i]
+			i += 1
+		}
+		var sp: Array[U8, 16] = Array.Zero()
+		PutU64BE16(var sp, 0, sessionId)
+		PutU64BE16(var sp, 8, packetId)
+		i = 0
+		for i < 16 {
+			key[16 + i] = sp[i]
+			i += 1
+		}
+		self.CheckAndAdd(REPLAY_DOMAIN_UDP_USER, key.AsSlice(), nowSec)
+	}
+
+	/// Explicitly rotates `active` into `prev` and clears the new `active` generation.
+	pub fun Rotate(var self, nowSec: I64) {
+		let tmp = self.prev
+		self.prev = self.active
+		self.active = tmp
+		ZeroWords(self.active)
+		self.activeCount = 0
+		self.epochStartSec = nowSec
+		self.rotations += 1u64
+	}
+
+	/// Clears both generations without reallocating.
+	pub fun Reset(var self, nowSec: I64) {
+		ZeroWords(self.active)
+		ZeroWords(self.prev)
+		self.activeCount = 0
+		self.epochStartSec = nowSec
+	}
+
+	fun MaybeRotate(var self, nowSec: I64) {
+		let elapsed = nowSec - self.epochStartSec
+		if elapsed >= 2 * self.epochSec {
+			ZeroWords(self.active)
+			ZeroWords(self.prev)
+			self.activeCount = 0
+			self.epochStartSec = nowSec
+			self.rotations += 1u64
+			return
+		}
+		if elapsed >= self.epochSec {
+			let tmp = self.prev
+			self.prev = self.active
+			self.active = tmp
+			ZeroWords(self.active)
+			self.activeCount = 0
+			self.epochStartSec += self.epochSec
+			self.rotations += 1u64
+			return
+		}
+		if self.activeCount >= self.maxItemsPerEpoch {
+			let tmp = self.prev
+			self.prev = self.active
+			self.active = tmp
+			ZeroWords(self.active)
+			self.activeCount = 0
+			self.epochStartSec = nowSec
+			self.rotations += 1u64
+		}
+	}
+
+	fun CheckAndAdd(var self, domain: U8, data: Slice[U8], nowSec: I64) -> Bool {
+		self.MaybeRotate(nowSec)
+		let hashes = HashPair64(self.seed0, self.seed1, domain, data)
+		let h1 = hashes[0]
+		let h2 = hashes[1]
+		let bits = self.bitsPerBucket
+
+		var seenPrev = true
+		var seenActive = true
+		var i: I64 = 0
+		for i < REPLAY_PROBE_COUNT {
+			let iu = i as U64
+			let pos = (h1 + iu * h2 + iu * iu) % bits
+			let wordIdx = (pos >> 6u64) as I64
+			let mask = 1u64 << (pos & 63u64)
+			if (self.prev[wordIdx] & mask) == 0u64 {
+				seenPrev = false
+			}
+			if (self.active[wordIdx] & mask) == 0u64 {
+				seenActive = false
+			}
+			i += 1
+		}
+		if seenPrev || seenActive {
+			self.rejected += 1u64
+			return false
+		}
+
+		i = 0
+		for i < REPLAY_PROBE_COUNT {
+			let iu = i as U64
+			let pos = (h1 + iu * h2 + iu * iu) % bits
+			let wordIdx = (pos >> 6u64) as I64
+			let mask = 1u64 << (pos & 63u64)
+			self.active.Set(wordIdx, self.active[wordIdx] | mask)
+			i += 1
+		}
+		self.activeCount += 1
+		self.accepted += 1u64
+		true
+	}
+}
+
+fun ZeroWords(words: List[U64]) {
+	var i: I64 = 0
+	for i < words.Len() {
+		words.Set(i, 0u64)
+		i += 1
+	}
+}
+
+fun MixHash64(xIn: U64) -> U64 {
+	var x = xIn
+	x ^= x >> 30u64
+	x *= 0xBF58476D1CE4E5B9u64
+	x ^= x >> 27u64
+	x *= 0x94D049BB133111EBu64
+	x ^ (x >> 31u64)
+}
+
+fun HashPair64(seed0: U64, seed1: U64, domain: U8, data: Slice[U8]) -> Array[U64, 2] {
+	let n = data.Len()
+	var h1 = seed0 ^ domain as U64 * 0x9E3779B97F4A7C15u64 ^ (n as U64)
+	var h2 = seed1 ^ domain as U64 * 0xBF58476D1CE4E5B9u64 ^ ((n as U64) << 32u64)
+
+	var i: I64 = 0
+	for i + 8 <= n {
+		let w = ReadU64LE(data, i)
+		h1 = MixHash64(h1 ^ w)
+		h2 = MixHash64(h2 ^ w * 0x94D049BB133111EBu64)
+		i += 8
+	}
+	if i < n {
+		var tail: U64 = 0u64
+		var shift: U64 = 0u64
+		for i < n {
+			tail |= (data[i] as U64) << shift
+			shift += 8u64
+			i += 1
+		}
+		h1 = MixHash64(h1 ^ tail)
+		h2 = MixHash64(h2 ^ tail * 0xBF58476D1CE4E5B9u64)
+	}
+	[MixHash64(h1), MixHash64(h2) | 1u64]
+}

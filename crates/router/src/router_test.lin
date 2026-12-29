@@ -1,0 +1,684 @@
+@file:When(BuildTarget.IS_TEST)
+
+import ip_trie
+import std.testing
+
+const SEP_SIZE: I64 = 16
+
+// ---------------------------------------------------------------------------
+// Minimal synthetic MMDB v2 builder (pure Lin, no external fixtures)
+// ---------------------------------------------------------------------------
+
+struct TestNode {
+	left: I64
+	right: I64
+}
+
+struct TestMmdbBuilder {
+	recordSize: I64
+	ipVersion: I64
+	nodes: List[TestNode]
+	data: List[U8]
+}
+
+def TestMmdbBuilder {
+	fun New(recordSize: I64, ipVersion: I64) -> TestMmdbBuilder {
+		let nodes: List[TestNode] = []
+		nodes.Push(TestNode{ left: -1; right: -1 })
+		TestMmdbBuilder{
+			recordSize: recordSize
+			ipVersion: ipVersion
+			nodes: nodes
+			data: []
+		}
+	}
+
+	fun PushU8(var self, b: U8) {
+		self.data.Push(b)
+	}
+
+	fun PushControl(var self, typeNum: I64, size: I64) {
+		if typeNum <= 7 {
+			if size < 29 {
+				self.PushU8(((typeNum << 5) | size) as U8)
+			} else {
+				self.PushU8(((typeNum << 5) | 29) as U8)
+				self.PushU8((size - 29) as U8)
+			}
+			return
+		}
+		let ext = (typeNum - 7) as U8
+		self.PushU8(size as U8)
+		self.PushU8(ext)
+	}
+
+	fun PushUtf8(var self, s: String) -> I64 {
+		let off = self.data.Len()
+		let bytes = s.Bytes()
+		self.PushControl(2, bytes.Len())
+		var i: I64 = 0
+		for i < bytes.Len() {
+			self.PushU8(bytes[i])
+			i += 1
+		}
+		off
+	}
+
+	fun PushUintBE(var self, typeNum: I64, val: U64, maxBytes: I64) -> I64 {
+		let off = self.data.Len()
+		var n = maxBytes
+		for n > 0 {
+			let shift = ((n - 1) * 8) as U64
+			if ((val >> shift) & 0xFFu64) != 0u64 {
+				break
+			}
+			n -= 1
+		}
+		self.PushControl(typeNum, n)
+		var i = n - 1
+		for i >= 0 {
+			self.PushU8(((val >> ((i * 8) as U64)) & 0xFFu64) as U8)
+			i -= 1
+		}
+		off
+	}
+
+	fun PushCountryMap(var self, iso: String) -> I64 {
+		let off = self.data.Len()
+		self.PushControl(7, 1) // { "country": { "iso_code": iso } }
+		_ = self.PushUtf8("country")
+		self.PushControl(7, 1)
+		_ = self.PushUtf8("iso_code")
+		_ = self.PushUtf8(iso)
+		off
+	}
+
+	fun InsertPrefix(var self, ipBytes: Slice[U8], prefixLen: I64, dataOff: I64) {
+		let sentinel = -(dataOff + 2)
+		var node: I64 = 0
+		var bitIdx: I64 = 0
+		for bitIdx < prefixLen - 1 {
+			let b = ipBytes[bitIdx / 8]
+			let shift = (7 - bitIdx % 8) as U8
+			let bit = ((b >> shift) & 1u8) as I64
+			let cur = self.nodes[node]
+			let next = if bit == 0 { cur.left } else { cur.right }
+			if next >= 0 {
+				node = next
+			} else {
+				let newIdx = self.nodes.Len()
+				self.nodes.Push(TestNode{ left: -1; right: -1 })
+				if bit == 0 {
+					self.nodes[node] = TestNode{ left: newIdx; right: cur.right }
+				} else {
+					self.nodes[node] = TestNode{ left: cur.left; right: newIdx }
+				}
+				node = newIdx
+			}
+			bitIdx += 1
+		}
+		let lastBitIdx = prefixLen - 1
+		let lb = ipBytes[lastBitIdx / 8]
+		let lshift = (7 - lastBitIdx % 8) as U8
+		let lastBit = ((lb >> lshift) & 1u8) as I64
+		let cur = self.nodes[node]
+		if lastBit == 0 {
+			self.nodes[node] = TestNode{ left: sentinel; right: cur.right }
+		} else {
+			self.nodes[node] = TestNode{ left: cur.left; right: sentinel }
+		}
+	}
+
+	fun ResolveRecord(self, raw: I64, nodeCount: I64) -> I64 {
+		if raw >= 0 {
+			return raw
+		}
+		if raw == -1 {
+			return nodeCount
+		}
+		let dataOff = -raw - 2
+		nodeCount + SEP_SIZE + dataOff
+	}
+
+	fun EncodeMetadata(self, nodeCount: I64) -> List[U8] {
+		var mb = TestMmdbBuilder.New(self.recordSize, self.ipVersion)
+		mb.PushControl(7, 8)
+		_ = mb.PushUtf8("node_count")
+		_ = mb.PushUintBE(6, nodeCount as U64, 4)
+		_ = mb.PushUtf8("record_size")
+		_ = mb.PushUintBE(5, self.recordSize as U64, 2)
+		_ = mb.PushUtf8("ip_version")
+		_ = mb.PushUintBE(5, self.ipVersion as U64, 2)
+		_ = mb.PushUtf8("database_type")
+		_ = mb.PushUtf8("Router-Test-Country")
+		_ = mb.PushUtf8("languages")
+		mb.PushControl(11, 1)
+		_ = mb.PushUtf8("en")
+		_ = mb.PushUtf8("binary_format_major_version")
+		_ = mb.PushUintBE(5, 2u64, 2)
+		_ = mb.PushUtf8("binary_format_minor_version")
+		_ = mb.PushUintBE(5, 0u64, 2)
+		_ = mb.PushUtf8("build_epoch")
+		_ = mb.PushUintBE(9, 1735689600u64, 8)
+		mb.data
+	}
+
+	fun Build(self) -> List[U8] {
+		let out: List[U8] = []
+		let nodeCount = self.nodes.Len()
+		var i: I64 = 0
+		for i < nodeCount {
+			let n = self.nodes[i]
+			let leftRec = self.ResolveRecord(n.left, nodeCount)
+			let rightRec = self.ResolveRecord(n.right, nodeCount)
+			out.Push(((leftRec >> 16) & 0xFF) as U8)
+			out.Push(((leftRec >> 8) & 0xFF) as U8)
+			out.Push((leftRec & 0xFF) as U8)
+			out.Push(((rightRec >> 16) & 0xFF) as U8)
+			out.Push(((rightRec >> 8) & 0xFF) as U8)
+			out.Push((rightRec & 0xFF) as U8)
+			i += 1
+		}
+		var s: I64 = 0
+		for s < SEP_SIZE {
+			out.Push(0u8)
+			s += 1
+		}
+		var d: I64 = 0
+		for d < self.data.Len() {
+			out.Push(self.data[d])
+			d += 1
+		}
+		out.Push(0xABu8)
+		out.Push(0xCDu8)
+		out.Push(0xEFu8)
+		let marker = "MaxMind.com".Bytes()
+		var mi: I64 = 0
+		for mi < marker.Len() {
+			out.Push(marker[mi])
+			mi += 1
+		}
+		let meta = self.EncodeMetadata(nodeCount)
+		var ki: I64 = 0
+		for ki < meta.Len() {
+			out.Push(meta[ki])
+			ki += 1
+		}
+		out
+	}
+}
+
+fun MustIp(t: ^testing.Test, s: String) -> ip_trie.IpAddr {
+	match ip_trie.IpAddr.Parse(s) {
+		.Ok(ip) => ip
+		.Err(e) => {
+			t.Fail("unexpected IP parse error for " + s + ": " + e.ToString())
+			ip_trie.IpAddr.FromV4(0u8, 0u8, 0u8, 0u8)
+		}
+	}
+}
+
+fun MustOk(t: ^testing.Test, r: Unit ! RouterError, label: String) {
+	match r {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(label + " failed: " + e.ToString())
+	}
+}
+
+fun BuildSyntheticGeoDb() -> List[U8] {
+	// IPv6 tree (record size 24) containing:
+	// - ::ffff:1.2.4.0/120     -> CN
+	// - ::ffff:8.8.8.0/120     -> US
+	// - 2400:3200::/32         -> CN
+	// - 2606:4700::/32         -> US
+	var b = TestMmdbBuilder.New(24, 6)
+	let cnOff = b.PushCountryMap("CN")
+	let usOff = b.PushCountryMap("US")
+
+	var cnV4 = Array[U8, 16].Zero()
+	cnV4[10] = 0xFFu8
+	cnV4[11] = 0xFFu8
+	cnV4[12] = 1u8
+	cnV4[13] = 2u8
+	cnV4[14] = 4u8
+	cnV4[15] = 0u8
+	b.InsertPrefix(cnV4.AsSlice(), 120, cnOff)
+
+	var usV4 = Array[U8, 16].Zero()
+	usV4[10] = 0xFFu8
+	usV4[11] = 0xFFu8
+	usV4[12] = 8u8
+	usV4[13] = 8u8
+	usV4[14] = 8u8
+	usV4[15] = 0u8
+	b.InsertPrefix(usV4.AsSlice(), 120, usOff)
+
+	var cnV6 = Array[U8, 16].Zero()
+	cnV6[0] = 0x24u8
+	cnV6[1] = 0x00u8
+	cnV6[2] = 0x32u8
+	cnV6[3] = 0x00u8
+	b.InsertPrefix(cnV6.AsSlice(), 32, cnOff)
+
+	var usV6 = Array[U8, 16].Zero()
+	usV6[0] = 0x26u8
+	usV6[1] = 0x06u8
+	usV6[2] = 0x47u8
+	usV6[3] = 0x00u8
+	b.InsertPrefix(usV6.AsSlice(), 32, usOff)
+
+	b.Build()
+}
+
+// ---------------------------------------------------------------------------
+// Domain matching tests
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestDomainNormalizationAndMatching(t: ^testing.Test) {
+	let exact = match DomainMatcher.Exact("API.Example.COM.") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("exact matcher failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(exact.pattern, "api.example.com")
+	t.Equal(exact.Matches("api.example.com"), true)
+	t.Equal(exact.Matches("API.EXAMPLE.COM."), true)
+	t.Equal(exact.Matches("sub.api.example.com"), false)
+	t.Equal(exact.Matches("example.com"), false)
+
+	let suffix = match DomainMatcher.Suffix(".Example.COM.") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("suffix matcher failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(suffix.pattern, "example.com")
+	t.Equal(suffix.Matches("example.com"), true)
+	t.Equal(suffix.Matches("EXAMPLE.COM."), true)
+	t.Equal(suffix.Matches("sub.example.com"), true)
+	t.Equal(suffix.Matches("a.b.c.example.com."), true)
+	// Critical label-boundary checks:
+	t.Equal(suffix.Matches("notexample.com"), false)
+	t.Equal(suffix.Matches("bad-example.com"), false)
+	t.Equal(suffix.Matches("example.com.evil.org"), false)
+	t.Equal(suffix.Matches("example.org"), false)
+
+	let suffixNoDot = match DomainMatcher.Suffix("example.com") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("suffix matcher without leading dot failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(suffixNoDot, suffix)
+	t.Equal(suffixNoDot.Matches("notexample.com"), false)
+
+	let kw = match DomainMatcher.Keyword("GoogleAds") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("keyword matcher failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(kw.pattern, "googleads")
+	t.Equal(kw.Matches("page.googleads.g.doubleclick.net"), true)
+	t.Equal(kw.Matches("GOOGLEADS.EXAMPLE"), true)
+	t.Equal(kw.Matches("example.com"), false)
+}
+
+@Test
+fun TestDomainMalformedInputs(t: ^testing.Test) {
+	t.Equal(NormalizeDomain("").IsErr(), true)
+	t.Equal(NormalizeDomain(".").IsErr(), true)
+	t.Equal(NormalizeDomain("..").IsErr(), true)
+	t.Equal(NormalizeDomain(".example.com").IsErr(), true)
+	t.Equal(NormalizeDomain("example.com..").IsErr(), true)
+	t.Equal(NormalizeDomain("a..b.com").IsErr(), true)
+	t.Equal(NormalizeDomain("bad domain.com").IsErr(), true)
+	t.Equal(NormalizeDomain("https://example.com").IsErr(), true)
+	t.Equal(NormalizeDomain("example.com:443").IsErr(), true)
+	t.Equal(NormalizeDomain("-lead.com").IsErr(), true)
+	t.Equal(NormalizeDomain("trail-.com").IsErr(), true)
+
+	// Overlong label (> 63 bytes)
+	let longLabel = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com"
+	t.Equal(NormalizeDomain(longLabel).IsErr(), true)
+
+	// Invalid suffix and keyword
+	t.Equal(DomainMatcher.Suffix("").IsErr(), true)
+	t.Equal(DomainMatcher.Suffix(".").IsErr(), true)
+	t.Equal(DomainMatcher.Suffix("..example.com").IsErr(), true)
+	t.Equal(DomainMatcher.Keyword("").IsErr(), true)
+	t.Equal(DomainMatcher.Keyword("bad kw").IsErr(), true)
+	t.Equal(DomainMatcher.Keyword("bad\nkw").IsErr(), true)
+
+	// Matches() returns false safely for malformed targets
+	let suffix = match DomainMatcher.Suffix(".example.com") {
+		.Ok(m) => m
+		.Err(_) => {
+			t.Fail("expected valid suffix")
+			return
+		}
+	}
+	t.Equal(suffix.Matches("example.com.."), false)
+	t.Equal(suffix.Matches("bad example.com"), false)
+}
+
+// ---------------------------------------------------------------------------
+// SSRF guard tests
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestSsrfGuardStrictAndIpv4Mapped(t: ^testing.Test) {
+	let guard = SsrfGuard.Default()
+
+	// Blocked IPv4 ranges
+	let blockedV4: List[String] = [
+		"0.0.0.0", "0.1.2.3", "10.0.0.1", "10.255.255.254", "100.64.0.1", "100.127.255.254",
+		"127.0.0.1", "127.255.255.254", "169.254.169.254", "172.16.0.1", "172.31.255.254",
+		"192.0.0.1", "192.0.2.1", "192.168.1.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+		"224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255",
+	]
+	var i: I64 = 0
+	for i < blockedV4.Len() {
+		let s = blockedV4[i]
+		let ip = MustIp(t, s)
+		t.Equal(guard.IsBlocked(ip), true)
+		t.Equal(guard.ValidateIp(ip).IsErr(), true)
+		i += 1
+	}
+
+	// Blocked IPv6 & IPv4-mapped IPv6 ranges
+	let blockedV6: List[String] = [
+		"::", "::1", "::127.0.0.1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:100.64.0.1",
+		"::ffff:169.254.169.254", "::ffff:172.16.5.4", "::ffff:192.168.0.10", "::ffff:224.0.0.1",
+		"64:ff9b::127.0.0.1", "64:ff9b:1::1", "100::1", "2001:db8::1", "2002:7f00:1::", "fc00::1",
+		"fd12:3456:789a::1", "fe80::1", "fec0::1", "ff02::1",
+	]
+	i = 0
+	for i < blockedV6.Len() {
+		let s = blockedV6[i]
+		let ip = MustIp(t, s)
+		t.Equal(guard.IsBlocked(ip), true)
+		i += 1
+	}
+
+	// Verify specific classifications
+	t.Equal(guard.Classify(MustIp(t, "::ffff:127.0.0.1")), .Some(SsrfBlockKind.Loopback))
+	t.Equal(guard.Classify(MustIp(t, "::ffff:169.254.169.254")), .Some(SsrfBlockKind.LinkLocal))
+	t.Equal(guard.Classify(MustIp(t, "100.64.0.5")), .Some(SsrfBlockKind.Cgnat))
+	t.Equal(guard.Classify(MustIp(t, "fd00::1")), .Some(SsrfBlockKind.Ula))
+	t.Equal(guard.Classify(MustIp(t, "224.0.0.251")), .Some(SsrfBlockKind.Multicast))
+
+	// Allowed public IPv4, IPv6, and IPv4-mapped IPv6
+	let allowed: List[String] = [
+		"1.1.1.1", "8.8.8.8", "100.63.255.254", "100.128.0.1", "172.15.255.254", "172.32.0.1",
+		"192.167.1.1", "192.169.1.1", "::ffff:1.1.1.1", "2606:4700:4700::1111", "2400:3200::1",
+	]
+	i = 0
+	for i < allowed.Len() {
+		let ip = MustIp(t, allowed[i])
+		t.Equal(guard.IsBlocked(ip), false)
+		t.Equal(guard.ValidateIp(ip).IsOk(), true)
+		i += 1
+	}
+
+	// Malformed string rejected
+	match guard.IsBlockedStr("not-an-ip") {
+		.Ok(_) => t.Fail("expected InvalidIp error")
+		.Err(e) => t.Equal(e.kind, RouterErrorKind.InvalidIp)
+	}
+	match guard.ValidateIpStr("999.0.0.1") {
+		.Ok(_) => t.Fail("expected InvalidIp error")
+		.Err(e) => t.Equal(e.kind, RouterErrorKind.InvalidIp)
+	}
+}
+
+@Test
+fun TestSsrfGuardAllowLanOptIn(t: ^testing.Test) {
+	let lanGuard = SsrfGuard.New(true)
+
+	// Loopback, RFC 1918 private, and ULA allowed when allowLan = true
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "127.0.0.1")), false)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "::1")), false)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "::ffff:127.0.0.1")), false)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "10.0.0.5")), false)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "172.16.1.2")), false)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "192.168.1.10")), false)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "::ffff:192.168.1.10")), false)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "fd00::1")), false)
+
+	// Cloud metadata link-local, unspecified, CGNAT, multicast, reserved stay BLOCKED
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "169.254.169.254")), true)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "::ffff:169.254.169.254")), true)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "fe80::1")), true)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "0.0.0.0")), true)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "::")), true)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "100.64.0.1")), true)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "224.0.0.1")), true)
+	t.Equal(lanGuard.IsBlocked(MustIp(t, "::127.0.0.1")), true)
+
+	// Switching allowLan back to false blocks loopback again
+	let strict = lanGuard.WithAllowLan(false)
+	t.Equal(strict.IsBlocked(MustIp(t, "127.0.0.1")), true)
+	t.Equal(strict.IsBlocked(MustIp(t, "::ffff:127.0.0.1")), true)
+}
+
+// ---------------------------------------------------------------------------
+// Router integration tests: Domain + CIDR LPM + GeoIP MMDB + Filters + SSRF
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestRouterCidrLpmAndIpv4Mapped(t: ^testing.Test) {
+	var r = Router.New(.Proxy("fallback"))
+	MustOk(t, r.AddCidr("10.0.0.0/8", .Direct), "add 10/8")
+	MustOk(t, r.AddCidr("10.20.0.0/16", .Proxy("corp")), "add 10.20/16")
+	MustOk(t, r.AddCidr("10.20.30.40/32", .Block), "add 10.20.30.40/32")
+	MustOk(t, r.AddCidr("2001:db8::/32", .Direct), "add v6/32")
+	MustOk(t, r.AddCidr("2001:db8:1::/48", .Proxy("v6-corp")), "add v6/48")
+
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "10.1.2.3"), 443u16, .Tcp)), .Direct)
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "10.20.5.6"), 443u16, .Tcp)), .Proxy("corp"))
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "10.20.30.40"), 443u16, .Tcp)), .Block)
+
+	// IPv4-mapped IPv6 must match the exact same LPM CIDR route
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "::ffff:10.20.5.6"), 443u16, .Tcp)), .Proxy("corp"))
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "::ffff:10.20.30.40"), 443u16, .Tcp)), .Block)
+
+	// IPv6 LPM
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "2001:db8:9::1"), 443u16, .Tcp)), .Direct)
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "2001:db8:1::42"), 443u16, .Tcp)), .Proxy("v6-corp"))
+
+	// Unmatched falls back to default
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "8.8.4.4"), 443u16, .Tcp)), .Proxy("fallback"))
+}
+
+@Test
+fun TestRouterGeoIpSyntheticMmdbAndPriority(t: ^testing.Test) {
+	var r = Router.New(.Proxy("default"))
+	let mmdbBytes = BuildSyntheticGeoDb()
+	MustOk(t, r.LoadGeoDbBytes(mmdbBytes.AsSlice()), "load synthetic mmdb")
+
+	// Domain rules first
+	MustOk(t, r.AddDomainExact("direct.example.com", .Direct), "add exact")
+	MustOk(t, r.AddDomainSuffix(".example.com", .Proxy("ex")), "add suffix")
+	MustOk(t, r.AddDomainKeyword("ads-tracker", .Block), "add keyword")
+
+	// Port/network filter: block UDP/443 (QUIC)
+	let quicPort = match PortRange.Single(443u16) {
+		.Ok(p) => p
+		.Err(_) => {
+			t.Fail("expected valid port 443")
+			return
+		}
+	}
+	r.AddPortRule(quicPort, .Udp, .Block)
+
+	// CIDR LPM rule before GeoIP
+	MustOk(t, r.AddCidr("8.8.8.8/32", .Proxy("dns-us")), "add 8.8.8.8/32")
+
+	// GeoIP rules: CN -> Direct, US -> Proxy("us")
+	MustOk(t, r.AddGeoIp("cn", .Direct), "add geoip CN")
+	MustOk(t, r.AddGeoIp("US", .Proxy("us")), "add geoip US")
+
+	// Exact domain wins over suffix
+	t.Equal(r.Decide(RouteRequest.ForDomain("DIRECT.EXAMPLE.COM.", 443u16, .Tcp)), .Direct)
+	// Suffix matches subdomain but NOT notexample.com
+	t.Equal(r.Decide(RouteRequest.ForDomain("api.example.com", 443u16, .Tcp)), .Proxy("ex"))
+	t.Equal(r.Decide(RouteRequest.ForDomain("notexample.com", 443u16, .Tcp)), .Proxy("default"))
+	// Keyword rule
+	t.Equal(r.Decide(RouteRequest.ForDomain("cdn.ads-tracker.net", 443u16, .Tcp)), .Block)
+
+	// UDP/443 blocked while TCP/443 proceeds to GeoIP
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "1.2.4.5"), 443u16, .Udp)), .Block)
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "1.2.4.5"), 443u16, .Tcp)), .Direct)
+
+	// GeoIP CN -> Direct (IPv4 & IPv6)
+	let cnDecision = r.Route(RouteRequest.ForIp(MustIp(t, "1.2.4.99"), 80u16, .Tcp))
+	t.Equal(cnDecision.action, .Direct)
+	t.Equal(cnDecision.matchedBy, "geoip:CN")
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "::ffff:1.2.4.99"), 80u16, .Tcp)), .Direct)
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "2400:3200::1"), 80u16, .Tcp)), .Direct)
+
+	// CIDR LPM overrides GeoIP for 8.8.8.8, while 8.8.8.1 hits GeoIP US
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "8.8.8.8"), 53u16, .Tcp)), .Proxy("dns-us"))
+	let usDecision = r.Route(RouteRequest.ForIp(MustIp(t, "8.8.8.1"), 443u16, .Tcp))
+	t.Equal(usDecision.action, .Proxy("us"))
+	t.Equal(usDecision.matchedBy, "geoip:US")
+	t.Equal(r.Decide(RouteRequest.ForIp(MustIp(t, "2606:4700::1"), 443u16, .Tcp)), .Proxy("us"))
+
+	// Unknown IP falls through to default
+	let defDecision = r.Route(RouteRequest.ForIp(MustIp(t, "9.9.9.9"), 443u16, .Tcp))
+	t.Equal(defDecision.action, .Proxy("default"))
+	t.Equal(defDecision.ruleIndex, -1)
+	t.Equal(defDecision.matchedBy, "default")
+}
+
+@Test
+fun TestRouterSsrfOverrideAndValidationErrors(t: ^testing.Test) {
+	var r = Router.New(.Direct)
+	r.SetSsrfGuard(SsrfGuard.Default())
+	MustOk(t, r.AddDomainExact("internal.example", .Direct), "add internal.example")
+
+	// Even when domain matches Direct, SSRF guard blocks private/loopback resolved IP
+	let blocked = r.Route(RouteRequest.ForTarget(.Some("internal.example"), .Some(MustIp(t, "::ffff:127.0.0.1")), 8080u16, .Tcp))
+	t.Equal(blocked.action, .Block)
+	t.Equal(blocked.ruleIndex, -2)
+	t.Equal(blocked.matchedBy, "ssrf:loopback")
+
+	// Enabling allowLan lets loopback pass through to routing rules
+	r.SetSsrfGuard(SsrfGuard.New(true))
+	let allowed = r.Route(RouteRequest.ForTarget(.Some("internal.example"), .Some(MustIp(t, "127.0.0.1")), 8080u16, .Tcp))
+	t.Equal(allowed.action, .Direct)
+
+	// Invalid configuration & target inputs
+	t.Equal(r.AddCidr("10.0.0.0/33", .Block).IsErr(), true)
+	t.Equal(r.AddCidr("bad-cidr", .Block).IsErr(), true)
+	t.Equal(r.AddGeoIp("USA", .Direct).IsErr(), true)
+	t.Equal(r.AddGeoIp("12", .Direct).IsErr(), true)
+	t.Equal(r.AddDomainExact("", .Direct).IsErr(), true)
+	t.Equal(PortRange.Single(0u16).IsErr(), true)
+	t.Equal(PortRange.New(500u16, 400u16).IsErr(), true)
+
+	let badMmdb: List[U8] = [0x01u8, 0x02u8, 0x03u8]
+	t.Equal(r.LoadGeoDbBytes(badMmdb.AsSlice()).IsErr(), true)
+
+	match r.RouteTarget(.Some("bad domain"), .None, 443u16, .Tcp) {
+		.Ok(_) => t.Fail("expected InvalidDomain")
+		.Err(e) => t.Equal(e.kind, RouterErrorKind.InvalidDomain)
+	}
+	match r.RouteTarget(.None, .Some("999.1.1.1"), 443u16, .Tcp) {
+		.Ok(_) => t.Fail("expected InvalidIp")
+		.Err(e) => t.Equal(e.kind, RouterErrorKind.InvalidIp)
+	}
+}
+
+@Test
+fun TestDomainByteTreeRadixSplitsPriorityAndScale(t: ^testing.Test) {
+	// 1) Direct DomainByteTree radix edge-split, label-boundary, case/trailing-dot, and priority checks.
+	var tree = DomainByteTree[String].New()
+	MustOk(t, tree.InsertSuffix("example.com", 10, "suffix-ex"), "insert suffix example.com")
+	MustOk(t, tree.InsertExact("api.example.com", 5, "exact-api"), "insert exact api.example.com")
+	MustOk(t, tree.InsertSuffix("api.example.com", 20, "suffix-api"), "insert suffix api.example.com")
+	MustOk(t, tree.InsertExact("example.com", 2, "exact-root"), "insert exact example.com")
+	MustOk(t, tree.InsertExact("myexample.com", 3, "exact-myex"), "insert exact myexample.com")
+	MustOk(t, tree.InsertSuffix("co.uk", 8, "suffix-couk"), "insert suffix co.uk")
+	MustOk(t, tree.InsertExact("bbc.co.uk", 12, "exact-bbc"), "insert exact bbc.co.uk")
+	t.Equal(tree.Len(), 7)
+
+	// Priority 2 exact wins over priority 10 suffix on root domain.
+	let mRoot = t.AssertSome(tree.Lookup("EXAMPLE.COM."))
+	t.Equal(mRoot.value, "exact-root")
+	t.Equal(mRoot.priority, 2)
+
+	// Priority 5 exact wins over priority 10 & 20 suffixes on api.example.com.
+	let mApi = t.AssertSome(tree.Lookup("API.example.com"))
+	t.Equal(mApi.value, "exact-api")
+	t.Equal(mApi.priority, 5)
+
+	// Subdomain of api.example.com matches priority 10 (example.com) over priority 20 (api.example.com)!
+	let mSub = t.AssertSome(tree.Lookup("v2.api.example.com."))
+	t.Equal(mSub.value, "suffix-ex")
+	t.Equal(mSub.priority, 10)
+
+	// Label-boundary safety: notexample.com must NOT match suffix example.com.
+	t.Assert(tree.Lookup("notexample.com").IsNone(), "notexample.com must not match suffix example.com")
+	// Distinct exact sibling sharing reversed suffix bytes ("moc.elpmaxeym" vs "moc.elpmaxe").
+	let mMyEx = t.AssertSome(tree.Lookup("myexample.com"))
+	t.Equal(mMyEx.value, "exact-myex")
+
+	// Earlier suffix (prio 8) beats later exact (prio 12).
+	let mBbc = t.AssertSome(tree.Lookup("bbc.co.uk"))
+	t.Equal(mBbc.value, "suffix-couk")
+	t.Equal(mBbc.priority, 8)
+
+	// 2) Interleaved Router rule blocks preserve exact action, ruleIndex, and matchedBy.
+	var r = Router.New(.Proxy("fallback"))
+	MustOk(t, r.AddDomainSuffix("corp.internal", .Direct), "rule 0")
+	MustOk(t, r.AddDomainExact("secret.corp.internal", .Block), "rule 1")
+	MustOk(t, r.AddDomainKeyword("ads", .Block), "rule 2 keyword barrier")
+	MustOk(t, r.AddDomainSuffix("example.org", .Proxy("org-proxy")), "rule 3")
+	MustOk(t, r.AddDomainExact("www.example.org", .Direct), "rule 4")
+
+	// Rule 0 (suffix corp.internal) precedes Rule 1 (exact secret.corp.internal).
+	let d0 = r.Route(RouteRequest.ForDomain("secret.corp.internal", 443u16, .Tcp))
+	t.Equal(d0.action, .Direct)
+	t.Equal(d0.ruleIndex, 0)
+	t.Equal(d0.matchedBy, "domain:suffix:corp.internal")
+
+	// Rule 2 keyword beats Rule 3 suffix for ads.example.org.
+	let d2 = r.Route(RouteRequest.ForDomain("ads.example.org", 443u16, .Tcp))
+	t.Equal(d2.action, .Block)
+	t.Equal(d2.ruleIndex, 2)
+
+	// Rule 3 suffix precedes Rule 4 exact for www.example.org.
+	let d3 = r.Route(RouteRequest.ForDomain("WWW.EXAMPLE.ORG.", 443u16, .Tcp))
+	t.Equal(d3.action, .Proxy("org-proxy"))
+	t.Equal(d3.ruleIndex, 3)
+
+	// 3) Scale check: 1,000 rules in compiled ByteTree block.
+	var big = Router.New(.Proxy("default"))
+	var i: I64 = 0
+	for i < 500 {
+		MustOk(t, big.AddDomainExact("svc-" + i.ToString() + ".prod.example.net", .Direct), "add exact")
+		MustOk(
+			t,
+			big.AddDomainSuffix("zone-" + i.ToString() + ".cloud.test", .Proxy("z-" + i.ToString())),
+			"add suffix",
+		)
+		i += 1
+	}
+	let hitExact = big.Route(RouteRequest.ForDomain("svc-499.prod.example.net", 443u16, .Tcp))
+	t.Equal(hitExact.action, .Direct)
+	t.Equal(hitExact.ruleIndex, 998)
+	let hitSuffix = big.Route(RouteRequest.ForDomain("a.b.zone-321.cloud.test.", 443u16, .Tcp))
+	t.Equal(hitSuffix.action, .Proxy("z-321"))
+	t.Equal(hitSuffix.ruleIndex, 643)
+	let miss = big.Route(RouteRequest.ForDomain("notzone-321.cloud.test", 443u16, .Tcp))
+	t.Equal(miss.action, .Proxy("default"))
+	t.Equal(miss.ruleIndex, -1)
+}

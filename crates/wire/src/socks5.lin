@@ -1,0 +1,345 @@
+//! RFC 1928 SOCKS5 & RFC 1929 Username/Password wire codecs (zero-OS, bounds-checked).
+
+import std.crypto as scrypto
+
+/// RFC 1928 protocol version byte.
+pub const SOCKS5_VERSION: U8 = 0x05u8
+
+/// RFC 1928 §3 authentication methods.
+pub const SOCKS5_METHOD_NO_AUTH: U8 = 0x00u8
+pub const SOCKS5_METHOD_GSSAPI: U8 = 0x01u8
+pub const SOCKS5_METHOD_USER_PASS: U8 = 0x02u8
+pub const SOCKS5_METHOD_NO_ACCEPTABLE: U8 = 0xFFu8
+
+/// RFC 1929 Username/Password subnegotiation constants.
+pub const SOCKS5_USERPASS_VERSION: U8 = 0x01u8
+pub const SOCKS5_AUTH_SUCCESS: U8 = 0x00u8
+pub const SOCKS5_AUTH_FAILURE: U8 = 0x01u8
+
+/// RFC 1928 §4 request commands.
+pub const SOCKS5_CMD_CONNECT: U8 = 0x01u8
+pub const SOCKS5_CMD_BIND: U8 = 0x02u8
+pub const SOCKS5_CMD_UDP_ASSOCIATE: U8 = 0x03u8
+
+/// RFC 1928 §6 reply status codes.
+pub const SOCKS5_REP_SUCCEEDED: U8 = 0x00u8
+pub const SOCKS5_REP_GENERAL_FAILURE: U8 = 0x01u8
+pub const SOCKS5_REP_NOT_ALLOWED: U8 = 0x02u8
+pub const SOCKS5_REP_NETWORK_UNREACHABLE: U8 = 0x03u8
+pub const SOCKS5_REP_HOST_UNREACHABLE: U8 = 0x04u8
+pub const SOCKS5_REP_CONNECTION_REFUSED: U8 = 0x05u8
+pub const SOCKS5_REP_TTL_EXPIRED: U8 = 0x06u8
+pub const SOCKS5_REP_COMMAND_NOT_SUPPORTED: U8 = 0x07u8
+pub const SOCKS5_REP_ADDR_TYPE_NOT_SUPPORTED: U8 = 0x08u8
+
+/// Strict RFC 1928 / RFC 1929 wire bounds.
+pub const SOCKS5_MAX_METHODS: I64 = 255
+pub const SOCKS5_MAX_USERNAME_LEN: I64 = 255
+pub const SOCKS5_MAX_PASSWORD_LEN: I64 = 255
+pub const SOCKS5_MAX_UDP_PACKET_LEN: I64 = 65507
+
+/// Parsed RFC 1928 §3 client method-selection greeting.
+pub struct Socks5Greeting {
+	pub methods: List[U8]
+	pub consumed: I64
+}
+
+def Socks5Greeting {
+	/// Reports whether `method` was offered in the client greeting.
+	pub fun HasMethod(self, method: U8) -> Bool {
+		var i: I64 = 0
+		for i < self.methods.Len() {
+			if self.methods[i] == method {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+}
+
+/// Parsed RFC 1929 Username/Password subnegotiation request.
+pub struct Socks5UserPass {
+	pub username: List[U8]
+	pub password: List[U8]
+	pub consumed: I64
+}
+
+def Socks5UserPass {
+	/// Returns the username bytes as a `String`.
+	pub fun UsernameString(self) -> String {
+		AsciiSliceToString(self.username.AsSlice())
+	}
+
+	/// Returns the password bytes as a `String`.
+	pub fun PasswordString(self) -> String {
+		AsciiSliceToString(self.password.AsSlice())
+	}
+
+	/// Zeroizes credential bytes in memory.
+	pub fun Zeroize(var self) {
+		scrypto.Zeroize(self.username.AsSlice())
+		scrypto.Zeroize(self.password.AsSlice())
+	}
+}
+
+/// Parsed RFC 1928 §4 client command request (`CONNECT` or `UDP ASSOCIATE`).
+pub struct Socks5Request {
+	pub command: U8
+	pub addr: TargetAddr
+	pub consumed: I64
+}
+
+/// Parsed RFC 1928 §6 server command reply.
+pub struct Socks5Reply {
+	pub replyCode: U8
+	pub bindAddr: TargetAddr
+	pub consumed: I64
+}
+
+/// Parsed RFC 1928 §7 UDP datagram header with zero-copy payload offsets into the raw packet.
+pub struct Socks5UdpPacket {
+	pub addr: TargetAddr
+	pub headerLen: I64
+	pub payloadOffset: I64
+	pub payloadLen: I64
+}
+
+def Socks5UdpPacket {
+	/// Returns the zero-copy payload sub-slice from the original `raw` UDP packet.
+	pub fun PayloadSlice(self, raw: Slice[U8]) -> Slice[U8] {
+		raw[self.payloadOffset..self.payloadOffset + self.payloadLen]
+	}
+}
+
+/// Encodes an RFC 1928 §3 client greeting (`VER=0x05, NMETHODS, METHODS...`) into `dst`.
+pub fun EncodeSocks5Greeting(dst: List[U8], methods: Slice[U8]) -> Unit ! WireError {
+	let n = methods.Len()
+	if n == 0 || n > SOCKS5_MAX_METHODS {
+		return .Err(WireError.New(.InvalidHeader, "socks5: greeting must offer 1..255 methods"))
+	}
+	dst.Reserve(2 + n)
+	dst.Push(SOCKS5_VERSION)
+	dst.Push(n as U8)
+	dst.AppendSlice(methods)
+	.Ok(.())
+}
+
+/// Decodes an RFC 1928 §3 client greeting from `raw`.
+pub fun DecodeSocks5Greeting(raw: Slice[U8]) -> Socks5Greeting ! WireError {
+	if raw.Len() < 2 {
+		return .Err(WireError.New(.Truncated, "socks5: truncated greeting header"))
+	}
+	if raw[0] != SOCKS5_VERSION {
+		return .Err(WireError.New(.InvalidVersion, "socks5: unsupported protocol version"))
+	}
+	let nMethods = raw[1] as I64
+	if nMethods == 0 {
+		return .Err(WireError.New(.InvalidHeader, "socks5: zero offered authentication methods"))
+	}
+	let total = 2 + nMethods
+	if raw.Len() < total {
+		return .Err(WireError.New(.Truncated, "socks5: truncated greeting method list"))
+	}
+	let methods = SliceToList(raw[2..total])
+	.Ok(Socks5Greeting{ methods: methods; consumed: total })
+}
+
+/// Selects the RFC 1928 §3 authentication method given server policy (`requireAuth`).
+pub fun SelectSocks5Method(greeting: Socks5Greeting, requireAuth: Bool) -> U8 {
+	if requireAuth {
+		if greeting.HasMethod(SOCKS5_METHOD_USER_PASS) {
+			return SOCKS5_METHOD_USER_PASS
+		}
+		return SOCKS5_METHOD_NO_ACCEPTABLE
+	}
+	if greeting.HasMethod(SOCKS5_METHOD_NO_AUTH) {
+		return SOCKS5_METHOD_NO_AUTH
+	}
+	SOCKS5_METHOD_NO_ACCEPTABLE
+}
+
+/// Encodes the 2-byte RFC 1928 §3 server method-selection response into `dst`.
+pub fun EncodeSocks5MethodSelection(dst: List[U8], method: U8) {
+	dst.Reserve(2)
+	dst.Push(SOCKS5_VERSION)
+	dst.Push(method)
+}
+
+/// Decodes the 2-byte RFC 1928 §3 server method-selection response from `raw`.
+pub fun DecodeSocks5MethodSelection(raw: Slice[U8]) -> U8 ! WireError {
+	if raw.Len() < 2 {
+		return .Err(WireError.New(.Truncated, "socks5: truncated method selection"))
+	}
+	if raw[0] != SOCKS5_VERSION {
+		return .Err(WireError.New(.InvalidVersion, "socks5: invalid method selection version"))
+	}
+	.Ok(raw[1])
+}
+
+/// Encodes an RFC 1929 Username/Password authentication request into `dst`.
+pub fun EncodeSocks5UserPassRequest(dst: List[U8], username: Slice[U8], password: Slice[U8]) -> Unit ! WireError {
+	let uLen = username.Len()
+	let pLen = password.Len()
+	if uLen == 0 || uLen > SOCKS5_MAX_USERNAME_LEN || pLen == 0 || pLen > SOCKS5_MAX_PASSWORD_LEN {
+		return .Err(WireError.New(.InvalidAuth, "socks5: username and password must be 1..255 bytes"))
+	}
+	dst.Reserve(3 + uLen + pLen)
+	dst.Push(SOCKS5_USERPASS_VERSION)
+	dst.Push(uLen as U8)
+	dst.AppendSlice(username)
+	dst.Push(pLen as U8)
+	dst.AppendSlice(password)
+	.Ok(.())
+}
+
+/// Decodes an RFC 1929 Username/Password authentication request from `raw`.
+pub fun DecodeSocks5UserPassRequest(raw: Slice[U8]) -> Socks5UserPass ! WireError {
+	if raw.Len() < 2 {
+		return .Err(WireError.New(.Truncated, "socks5: truncated RFC 1929 header"))
+	}
+	if raw[0] != SOCKS5_USERPASS_VERSION {
+		return .Err(WireError.New(.InvalidVersion, "socks5: unsupported RFC 1929 auth version"))
+	}
+	let uLen = raw[1] as I64
+	if uLen == 0 {
+		return .Err(WireError.New(.InvalidAuth, "socks5: empty RFC 1929 username"))
+	}
+	if raw.Len() < 2 + uLen + 1 {
+		return .Err(WireError.New(.Truncated, "socks5: truncated RFC 1929 username/password length"))
+	}
+	let pLen = raw[2 + uLen] as I64
+	if pLen == 0 {
+		return .Err(WireError.New(.InvalidAuth, "socks5: empty RFC 1929 password"))
+	}
+	let total = 3 + uLen + pLen
+	if raw.Len() < total {
+		return .Err(WireError.New(.Truncated, "socks5: truncated RFC 1929 password"))
+	}
+	let username = SliceToList(raw[2..2 + uLen])
+	let password = SliceToList(raw[3 + uLen..total])
+	.Ok(Socks5UserPass{ username: username; password: password; consumed: total })
+}
+
+/// Encodes the 2-byte RFC 1929 authentication status reply into `dst`.
+pub fun EncodeSocks5UserPassReply(dst: List[U8], status: U8) {
+	dst.Reserve(2)
+	dst.Push(SOCKS5_USERPASS_VERSION)
+	dst.Push(status)
+}
+
+/// Decodes the 2-byte RFC 1929 authentication status reply from `raw`.
+pub fun DecodeSocks5UserPassReply(raw: Slice[U8]) -> U8 ! WireError {
+	if raw.Len() < 2 {
+		return .Err(WireError.New(.Truncated, "socks5: truncated RFC 1929 reply"))
+	}
+	if raw[0] != SOCKS5_USERPASS_VERSION {
+		return .Err(WireError.New(.InvalidVersion, "socks5: invalid RFC 1929 reply version"))
+	}
+	.Ok(raw[1])
+}
+
+/// Encodes an RFC 1928 §4 client request (`CONNECT` or `UDP ASSOCIATE`) into `dst`.
+pub fun EncodeSocks5Request(dst: List[U8], command: U8, addr: TargetAddr) -> Unit ! WireError {
+	if command != SOCKS5_CMD_CONNECT && command != SOCKS5_CMD_UDP_ASSOCIATE {
+		return .Err(WireError.New(.UnsupportedCommand, "socks5: unsupported request command"))
+	}
+	try addr.Validate()
+	dst.Reserve(3 + addr.WireLen())
+	dst.Push(SOCKS5_VERSION)
+	dst.Push(command)
+	dst.Push(0x00u8)
+	EncodeTargetAddr(dst, addr)
+}
+
+/// Decodes an RFC 1928 §4 client request (`CONNECT` or `UDP ASSOCIATE`) from `raw`.
+pub fun DecodeSocks5Request(raw: Slice[U8]) -> Socks5Request ! WireError {
+	if raw.Len() < 4 {
+		return .Err(WireError.New(.Truncated, "socks5: truncated request header"))
+	}
+	if raw[0] != SOCKS5_VERSION {
+		return .Err(WireError.New(.InvalidVersion, "socks5: unsupported request version"))
+	}
+	let cmd = raw[1]
+	if cmd != SOCKS5_CMD_CONNECT && cmd != SOCKS5_CMD_UDP_ASSOCIATE {
+		return .Err(WireError.New(.UnsupportedCommand, "socks5: unsupported command"))
+	}
+	if raw[2] != 0x00u8 {
+		return .Err(WireError.New(.InvalidReserved, "socks5: non-zero request reserved byte"))
+	}
+	let dec = try DecodeTargetAddr(raw[3..raw.Len()])
+	.Ok(Socks5Request{ command: cmd; addr: dec.addr; consumed: 3 + dec.consumed })
+}
+
+/// Encodes an RFC 1928 §6 server reply (`VER, REP, RSV=0, BND.ADDR, BND.PORT`) into `dst`.
+pub fun EncodeSocks5Reply(dst: List[U8], replyCode: U8, bindAddr: TargetAddr) -> Unit ! WireError {
+	try bindAddr.Validate()
+	dst.Reserve(3 + bindAddr.WireLen())
+	dst.Push(SOCKS5_VERSION)
+	dst.Push(replyCode)
+	dst.Push(0x00u8)
+	EncodeTargetAddr(dst, bindAddr)
+}
+
+/// Decodes an RFC 1928 §6 server reply from `raw`.
+pub fun DecodeSocks5Reply(raw: Slice[U8]) -> Socks5Reply ! WireError {
+	if raw.Len() < 4 {
+		return .Err(WireError.New(.Truncated, "socks5: truncated reply header"))
+	}
+	if raw[0] != SOCKS5_VERSION {
+		return .Err(WireError.New(.InvalidVersion, "socks5: unsupported reply version"))
+	}
+	let rep = raw[1]
+	if raw[2] != 0x00u8 {
+		return .Err(WireError.New(.InvalidReserved, "socks5: non-zero reply reserved byte"))
+	}
+	let dec = try DecodeTargetAddr(raw[3..raw.Len()])
+	.Ok(Socks5Reply{ replyCode: rep; bindAddr: dec.addr; consumed: 3 + dec.consumed })
+}
+
+/// Encodes an RFC 1928 §7 UDP datagram header (`RSV=0x0000, FRAG=0x00, ATYP, ADDR, PORT`) into `dst`.
+pub fun EncodeSocks5UdpHeader(dst: List[U8], addr: TargetAddr) -> Unit ! WireError {
+	try addr.Validate()
+	dst.Reserve(3 + addr.WireLen())
+	dst.Push(0x00u8)
+	dst.Push(0x00u8)
+	dst.Push(0x00u8)
+	EncodeTargetAddr(dst, addr)
+}
+
+/// Encodes a complete RFC 1928 §7 UDP datagram (`header || payload`) into `dst`, enforcing max packet bounds.
+pub fun EncodeSocks5UdpPacket(dst: List[U8], addr: TargetAddr, payload: Slice[U8]) -> Unit ! WireError {
+	try addr.Validate()
+	let total = 3 + addr.WireLen() + payload.Len()
+	if total > SOCKS5_MAX_UDP_PACKET_LEN {
+		return .Err(WireError.New(.Oversized, "socks5: UDP packet exceeds 65507 bytes"))
+	}
+	dst.Reserve(total)
+	try EncodeSocks5UdpHeader(dst, addr)
+	dst.AppendSlice(payload)
+	.Ok(.())
+}
+
+/// Decodes an RFC 1928 §7 UDP datagram header from `raw`, rejecting non-zero `RSV` or `FRAG != 0`.
+pub fun DecodeSocks5UdpPacket(raw: Slice[U8]) -> Socks5UdpPacket ! WireError {
+	if raw.Len() > SOCKS5_MAX_UDP_PACKET_LEN {
+		return .Err(WireError.New(.Oversized, "socks5: UDP packet exceeds 65507 bytes"))
+	}
+	if raw.Len() < 4 {
+		return .Err(WireError.New(.Truncated, "socks5: truncated UDP datagram header"))
+	}
+	if raw[0] != 0x00u8 || raw[1] != 0x00u8 {
+		return .Err(WireError.New(.InvalidReserved, "socks5: non-zero UDP reserved bytes"))
+	}
+	if raw[2] != 0x00u8 {
+		return .Err(WireError.New(.UnsupportedFragment, "socks5: UDP fragmentation is not supported"))
+	}
+	let dec = try DecodeTargetAddr(raw[3..raw.Len()])
+	let hdrLen = 3 + dec.consumed
+	.Ok(Socks5UdpPacket{
+		addr: dec.addr
+		headerLen: hdrLen
+		payloadOffset: hdrLen
+		payloadLen: raw.Len() - hdrLen
+	})
+}

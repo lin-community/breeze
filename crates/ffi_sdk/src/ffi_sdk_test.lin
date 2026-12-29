@@ -1,0 +1,479 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.sync
+import std.testing
+import wire
+
+@Test
+fun TestAbiVersionAndLayout(t: ^testing.Test) {
+	t.Equal(BreezeAbiVersion(), BREEZE_ABI_VERSION)
+	t.Equal(SizeOf[BreezeAddrView](), 48)
+	t.Equal(OffsetOf[BreezeAddrView]("port"), 2)
+	t.Equal(OffsetOf[BreezeAddrView]("addrLen"), 4)
+	t.Equal(OffsetOf[BreezeAddrView]("addrOffset"), 8)
+	t.Equal(OffsetOf[BreezeAddrView]("consumed"), 16)
+	t.Equal(OffsetOf[BreezeAddrView]("addrPtr"), 24)
+	t.Equal(OffsetOf[BreezeAddrView]("ipBytes"), 32)
+
+	t.Equal(SizeOf[BreezeUdpHeader](), 80)
+	t.Equal(OffsetOf[BreezeUdpHeader]("headerLen"), 48)
+	t.Equal(OffsetOf[BreezeUdpHeader]("payloadOffset"), 56)
+	t.Equal(OffsetOf[BreezeUdpHeader]("payloadLen"), 64)
+	t.Equal(OffsetOf[BreezeUdpHeader]("payloadPtr"), 72)
+
+	t.Equal(SizeOf[BreezeRouteResult](), 32)
+	t.Equal(OffsetOf[BreezeRouteResult]("tagBuf"), 8)
+	t.Equal(OffsetOf[BreezeRouteResult]("tagCap"), 16)
+	t.Equal(OffsetOf[BreezeRouteResult]("tagLen"), 24)
+
+	t.Equal(SizeOf[BreezeUdpSealParams](), 80)
+	t.Equal(SizeOf[BreezeUdpOpenOutput](), 88)
+}
+
+@Test
+fun TestAllocAndFree(t: ^testing.Test) {
+	let nullPtr = BreezeAlloc(0)
+	t.Assert(nullPtr as USize == 0 as USize, "alloc(0) must return NULL")
+	let negPtr = BreezeAlloc(-16)
+	t.Assert(negPtr as USize == 0 as USize, "alloc(-16) must return NULL")
+	BreezeFree(nullPtr, 0)
+
+	let p = BreezeAlloc(128)
+	t.Assert(p as USize != 0 as USize, "alloc(128) must succeed")
+	unsafe {
+		t.Equal(p[0], 0u8)
+		t.Equal(p[127], 0u8)
+		p[0] = 0xABu8
+		p[127] = 0xCDu8
+		t.Equal(p[0], 0xABu8)
+		t.Equal(p[127], 0xCDu8)
+	}
+	BreezeFree(p, 128)
+}
+
+@Test
+fun TestStatelessCodecs(t: ^testing.Test) {
+	// 1. PeekProtocol
+	var s5: Array[U8, 3] = [0x05u8, 0x01u8, 0x00u8]
+	var http: Array[U8, 7] = [0x43u8, 0x4Fu8, 0x4Eu8, 0x4Eu8, 0x45u8, 0x43u8, 0x54u8]
+	var unk: Array[U8, 2] = [0x16u8, 0x03u8]
+	unsafe {
+		t.Equal(BreezePeekProtocol(&s5[0], 3), BREEZE_PROTO_SOCKS5)
+		t.Equal(BreezePeekProtocol(&http[0], 7), BREEZE_PROTO_HTTP)
+		t.Equal(BreezePeekProtocol(&unk[0], 2), BREEZE_PROTO_UNKNOWN)
+		t.Equal(BreezePeekProtocol(0 as USize as *U8, 0), BREEZE_PROTO_UNKNOWN)
+		t.Equal(BreezePeekProtocol(0 as USize as *U8, 4), BREEZE_ERR_INVALID_ARG)
+	}
+
+	// 2. ParseTargetAddr (IPv4, Domain with trailing dot, numeric IPv4 as domain, IPv6)
+	var v4Wire: Array[U8, 7] = [0x01u8, 8u8, 8u8, 4u8, 4u8, 0x00u8, 0x35u8]
+	var view = BreezeAddrView{
+		atyp: 0u8
+		_pad0: 0u8
+		port: 0u16
+		addrLen: 0u32
+		addrOffset: 0
+		consumed: 0
+		addrPtr: unsafe 0 as USize as *U8
+		ipBytes: Array.Zero()
+	}
+	unsafe {
+		t.Equal(BreezeParseTargetAddr(&v4Wire[0], 7, &view), BREEZE_OK)
+	}
+	t.Equal(view.atyp, BREEZE_ATYP_IPV4)
+	t.Equal(view.port, 53u16)
+	t.Equal(view.consumed, 7)
+	t.Equal(view.ipBytes[0], 8u8)
+	t.Equal(view.ipBytes[3], 4u8)
+
+	let domBytes = "example.com.".Bytes()
+	let domWire = List[U8].WithCapacity(4 + domBytes.Len())
+	domWire.Push(0x03u8)
+	domWire.Push(domBytes.Len() as U8)
+	domWire.AppendSlice(domBytes)
+	domWire.Push(0x01u8)
+	domWire.Push(0xBBu8)
+	var domArr: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < domWire.Len() {
+		domArr[i] = domWire[i]
+		i += 1
+	}
+	unsafe {
+		t.Equal(BreezeParseTargetAddr(&domArr[0], domWire.Len(), &view), BREEZE_OK)
+	}
+	t.Equal(view.atyp, BREEZE_ATYP_DOMAIN)
+	t.Equal(view.addrLen, 11u32)
+	t.Equal(view.port, 443u16)
+	t.Equal(view.consumed, domWire.Len())
+
+	// 3. Trojan SHA-224 hex password hash parity with wire.TrojanHashPassword
+	let pw = "s3cr3t-trojan-pw"
+	let expectedHash = wire.TrojanHashPassword(pw)
+	let pwBytes = pw.Bytes()
+	var pwArr: Array[U8, 32] = Array.Zero()
+	i = 0
+	for i < pwBytes.Len() {
+		pwArr[i] = pwBytes[i]
+		i += 1
+	}
+	var gotHash: Array[U8, 56] = Array.Zero()
+	unsafe {
+		t.Equal(BreezeTrojanHashPassword(&pwArr[0], pwBytes.Len(), &gotHash[0]), BREEZE_OK)
+	}
+	i = 0
+	for i < 56 {
+		t.Equal(gotHash[i], expectedHash[i])
+		i += 1
+	}
+
+	// 4. SS2022 session key derivation parity with wire.DeriveSs2022SessionSubkey
+	var psk16: Array[U8, 16] = [
+		0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Au8, 0x0Bu8,
+		0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0x10u8,
+	]
+	var salt16: Array[U8, 16] = [
+		0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8, 0x18u8, 0x19u8, 0x1Au8,
+		0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+	]
+	var outKey: Array[U8, 32] = Array.Zero()
+	let wantSubkey = match wire.DeriveSs2022SessionSubkey(psk16.AsSlice(), salt16.AsSlice()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("DeriveSs2022SessionSubkey failed: " + e.ToString())
+			return
+		}
+	}
+	unsafe {
+		t.Equal(
+			BreezeSs2022DeriveSessionKey(BREEZE_SS2022_AES_128_GCM, &psk16[0], 16, &salt16[0], 16, &outKey[0], 32),
+			16,
+		)
+		t.Equal(
+			BreezeSs2022DeriveSessionKey(BREEZE_SS2022_AES_128_GCM, &psk16[0], 16, &salt16[0], 16, &outKey[0], 8),
+			BREEZE_ERR_BUFFER_TOO_SMALL,
+		)
+	}
+	i = 0
+	for i < 16 {
+		t.Equal(outKey[i], wantSubkey[i])
+		i += 1
+	}
+
+	// 5. SOCKS5 UDP header decode
+	var udpPkt: Array[U8, 15] = [
+		0x00u8, 0x00u8, 0x00u8, 0x01u8, 1u8, 1u8, 1u8, 1u8, 0x00u8, 0x35u8, 0xDEu8, 0xADu8, 0xBEu8,
+		0xEFu8, 0x42u8,
+	]
+	var udpHdr = BreezeUdpHeader{
+		addr: view
+		headerLen: 0
+		payloadOffset: 0
+		payloadLen: 0
+		payloadPtr: unsafe 0 as USize as *U8
+	}
+	unsafe {
+		t.Equal(BreezeSocks5DecodeUdpHeader(&udpPkt[0], 15, &udpHdr), BREEZE_OK)
+		t.Equal(udpHdr.headerLen, 10)
+		t.Equal(udpHdr.payloadOffset, 10)
+		t.Equal(udpHdr.payloadLen, 5)
+		t.Equal(udpHdr.addr.addrOffset, 4)
+		t.Equal(udpHdr.addr.port, 53u16)
+		t.Equal(udpHdr.payloadPtr[0], 0xDEu8)
+		t.Equal(udpHdr.payloadPtr[4], 0x42u8)
+	}
+
+	// 6. SSRF check IP
+	var pubIp: Array[U8, 7] = [0x31u8, 0x2Eu8, 0x31u8, 0x2Eu8, 0x31u8, 0x2Eu8, 0x31u8] // 1.1.1.1
+	var lanIp: Array[U8, 9] = [ // 127.0.0.1
+		0x31u8, 0x32u8, 0x37u8, 0x2Eu8, 0x30u8, 0x2Eu8, 0x30u8, 0x2Eu8, 0x31u8,
+	]
+	var metaIp: Array[U8, 15] = [
+		0x31u8, 0x36u8, 0x39u8, 0x2Eu8, 0x32u8, 0x35u8, 0x34u8, 0x2Eu8, 0x31u8, 0x36u8, 0x39u8,
+		0x2Eu8, 0x32u8, 0x35u8, 0x34u8,
+	]
+	// 169.254.169.254
+	unsafe {
+		t.Equal(BreezeSsrfCheckIp(0, &pubIp[0], 7), BREEZE_SSRF_ALLOWED)
+		t.Equal(BreezeSsrfCheckIp(0, &lanIp[0], 9), BREEZE_SSRF_BLOCKED)
+		t.Equal(BreezeSsrfCheckIp(1, &lanIp[0], 9), BREEZE_SSRF_ALLOWED)
+		t.Equal(BreezeSsrfCheckIp(1, &metaIp[0], 15), BREEZE_SSRF_BLOCKED)
+	}
+}
+
+@Test
+fun TestStatefulHandlesAndLeakFreedom(t: ^testing.Test) {
+	let baseline = ActiveHandleCount()
+
+	// Router handle lifecycle
+	let rules = """
+		DOMAIN-SUFFIX,google.com,PROXY:us-west
+		DOMAIN,blocked.example,BLOCK
+		IP-CIDR,1.1.1.0/24,DIRECT
+
+		"""
+	let rBytes = rules.Bytes()
+	var rBuf: Array[U8, 128] = Array.Zero()
+	var i: I64 = 0
+	for i < rBytes.Len() {
+		rBuf[i] = rBytes[i]
+		i += 1
+	}
+	let rHandle = unsafe BreezeRouterNew(&rBuf[0], rBytes.Len(), BREEZE_ACTION_DIRECT, 1, 0)
+	t.Assert(rHandle != 0u64, "router handle must be non-zero")
+
+	var tagOut: Array[U8, 32] = Array.Zero()
+	var routeRes = BreezeRouteResult{
+		action: 0
+		ruleIndex: 0
+		tagBuf: unsafe &tagOut[0]
+		tagCap: 32
+		tagLen: 0
+	}
+	let dStr = "mail.google.com"
+	let dBytes = dStr.Bytes()
+	var dArr: Array[U8, 32] = Array.Zero()
+	i = 0
+	for i < dBytes.Len() {
+		dArr[i] = dBytes[i]
+		i += 1
+	}
+	unsafe {
+		t.Equal(BreezeRouterMatchDomain(rHandle, &dArr[0], dBytes.Len(), 443u16, BREEZE_NET_TCP, &routeRes), BREEZE_OK)
+	}
+	t.Equal(routeRes.action, BREEZE_ACTION_PROXY)
+	t.Equal(routeRes.ruleIndex, 0)
+	t.Equal(routeRes.tagLen, 7)
+
+	let privStr = "10.0.0.1"
+	let pBytes = privStr.Bytes()
+	var pArr: Array[U8, 16] = Array.Zero()
+	i = 0
+	for i < pBytes.Len() {
+		pArr[i] = pBytes[i]
+		i += 1
+	}
+	unsafe {
+		t.Equal(BreezeRouterMatchIp(rHandle, &pArr[0], pBytes.Len(), 80u16, BREEZE_NET_TCP, &routeRes), BREEZE_OK)
+	}
+	t.Equal(routeRes.action, BREEZE_ACTION_BLOCK)
+	t.Equal(routeRes.ruleIndex, -2)
+
+	// Cross-type handle rejection
+	t.Equal(BreezeReplayFree(rHandle), BREEZE_ERR_INVALID_HANDLE)
+	t.Equal(BreezeSs2022UdpFree(rHandle), BREEZE_ERR_INVALID_HANDLE)
+	t.Equal(BreezeRouterFree(rHandle), BREEZE_OK)
+	t.Equal(BreezeRouterFree(rHandle), BREEZE_ERR_INVALID_HANDLE)
+
+	// ReplayCache handle lifecycle
+	let repHandle = BreezeReplayNew(256, 30, 1700000000)
+	t.Assert(repHandle != 0u64, "replay handle must be non-zero")
+	var salt: Array[U8, 16] = [
+		0xA1u8, 0xA2u8, 0xA3u8, 0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8, 0xA8u8, 0xB1u8, 0xB2u8, 0xB3u8,
+		0xB4u8, 0xB5u8, 0xB6u8, 0xB7u8, 0xB8u8,
+	]
+	unsafe {
+		t.Equal(BreezeReplayCheckSalt(repHandle, &salt[0], 16, 1700000005), BREEZE_REPLAY_FRESH)
+		t.Equal(BreezeReplayCheckSalt(repHandle, &salt[0], 16, 1700000006), BREEZE_REPLAY_DUPLICATE)
+	}
+	t.Equal(BreezeReplayFree(repHandle), BREEZE_OK)
+	t.Equal(BreezeReplayFree(repHandle), BREEZE_ERR_INVALID_HANDLE)
+
+	// Ss2022UdpCodec handle lifecycle (AES-256-GCM + ChaCha20-Poly1305)
+	var psk32: Array[U8, 32] = Array.Zero()
+	i = 0
+	for i < 32 {
+		psk32[i] = (0x20 + i) as U8
+		i += 1
+	}
+	let udpHandle = unsafe BreezeSs2022UdpNew(BREEZE_SS2022_AES_256_GCM, &psk32[0], 32, 0)
+	t.Assert(udpHandle != 0u64, "udp handle must be non-zero")
+
+	var targetWire: Array[U8, 7] = [0x01u8, 8u8, 8u8, 8u8, 8u8, 0x00u8, 0x35u8]
+	var payloadIn: Array[U8, 12] = [
+		0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x2Du8, 0x73u8, 0x73u8, 0x32u8, 0x30u8, 0x32u8,
+		0x32u8,
+	]
+	var pktOut: Array[U8, 256] = Array.Zero()
+	var sealParams = BreezeUdpSealParams{
+		sessionId: 0x1122334455667788u64
+		packetId: 42u64
+		clientSessionId: 0u64
+		timestamp: 1700000100u64
+		targetWire: unsafe &targetWire[0]
+		targetWireLen: 7
+		padding: unsafe 0 as USize as *U8
+		paddingLen: 0
+		nonce24: unsafe 0 as USize as *U8
+		nonce24Len: 0
+	}
+	let sealedLen = unsafe BreezeSs2022UdpSeal(udpHandle, &sealParams, &payloadIn[0], 12, &pktOut[0], 256)
+	t.Assert(sealedLen > 32, "sealed packet length must exceed header + tag")
+
+	var decTargetBuf: Array[U8, 32] = Array.Zero()
+	var decPayloadBuf: Array[U8, 64] = Array.Zero()
+	var openOut = BreezeUdpOpenOutput{
+		sessionId: 0u64
+		packetId: 0u64
+		clientSessionId: 0u64
+		timestamp: 0u64
+		paddingLen: 0u16
+		targetPort: 0u16
+		targetAtyp: 0u8
+		_pad0: 0u8
+		_pad1: 0u16
+		targetWireBuf: unsafe &decTargetBuf[0]
+		targetWireCap: 32
+		targetWireLen: 0
+		payloadBuf: unsafe &decPayloadBuf[0]
+		payloadCap: 64
+		payloadLen: 0
+	}
+	let openedLen = unsafe BreezeSs2022UdpOpen(udpHandle, &pktOut[0], sealedLen as I64, 1700000105, &openOut)
+	t.Equal(openedLen, 12)
+	t.Equal(openOut.sessionId, 0x1122334455667788u64)
+	t.Equal(openOut.packetId, 42u64)
+	t.Equal(openOut.targetPort, 53u16)
+	t.Equal(openOut.targetAtyp, BREEZE_ATYP_IPV4)
+	t.Equal(openOut.targetWireLen, 7)
+	i = 0
+	for i < 12 {
+		t.Equal(decPayloadBuf[i], payloadIn[i])
+		i += 1
+	}
+
+	t.Equal(BreezeSs2022UdpFree(udpHandle), BREEZE_OK)
+	t.Equal(BreezeSs2022UdpFree(udpHandle), BREEZE_ERR_INVALID_HANDLE)
+	t.Equal(ActiveHandleCount(), baseline)
+}
+
+@Test
+fun TestConcurrentRaceSafety(t: ^testing.Test) {
+	let baseline = ActiveHandleCount()
+	let rules = "DOMAIN-SUFFIX,example.org,PROXY:eu\nIP-CIDR,8.8.8.0/24,DIRECT\n"
+	let rBytes = rules.Bytes()
+	var rBuf: Array[U8, 128] = Array.Zero()
+	var i: I64 = 0
+	for i < rBytes.Len() {
+		rBuf[i] = rBytes[i]
+		i += 1
+	}
+	let rHandle = unsafe BreezeRouterNew(&rBuf[0], rBytes.Len(), BREEZE_ACTION_DIRECT, 1, 0)
+	let repHandle = BreezeReplayNew(4096, 60, 1700000000)
+	var psk32: Array[U8, 32] = Array.Zero()
+	i = 0
+	for i < 32 {
+		psk32[i] = (0x50 + i) as U8
+		i += 1
+	}
+	let udpHandle = unsafe BreezeSs2022UdpNew(BREEZE_SS2022_CHACHA20_POLY1305, &psk32[0], 32, 0)
+
+	let wg = sync.WaitGroup.New()
+	let errors = Mutex[I64].New(0)
+	let workers: I64 = 8
+	let iters: I64 = 50
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		wg.Add(1)
+		_ = spawn {
+			defer {
+				wg.Done()
+			}
+			var k: I64 = 0
+			for k < iters {
+				// Concurrent Router match
+				var dom: Array[U8, 15] = [
+					0x61u8, 0x70u8, 0x69u8, 0x2Eu8, 0x65u8, 0x78u8, 0x61u8, 0x6Du8, 0x70u8, 0x6Cu8,
+					0x65u8, 0x2Eu8, 0x6Fu8, 0x72u8, 0x67u8,
+				]
+				// api.example.org
+				var tagBuf: Array[U8, 16] = Array.Zero()
+				var rr = BreezeRouteResult{
+					action: 0
+					ruleIndex: 0
+					tagBuf: unsafe &tagBuf[0]
+					tagCap: 16
+					tagLen: 0
+				}
+				let rcR = unsafe BreezeRouterMatchDomain(rHandle, &dom[0], 15, 443u16, BREEZE_NET_TCP, &rr)
+				if rcR != BREEZE_OK || rr.action != BREEZE_ACTION_PROXY {
+					errors.With { e =>
+						*e += 1
+					}
+				}
+
+				// Concurrent ReplayCache unique salt check + duplicate check
+				var salt: Array[U8, 16] = Array.Zero()
+				salt[0] = (wid & 0xFF) as U8
+				salt[1] = (k & 0xFF) as U8
+				salt[2] = ((k >> 8) & 0xFF) as U8
+				salt[15] = 0x7Au8
+				let r1 = unsafe BreezeReplayCheckSalt(repHandle, &salt[0], 16, 1700000010)
+				let r2 = unsafe BreezeReplayCheckSalt(repHandle, &salt[0], 16, 1700000010)
+				if r1 != BREEZE_REPLAY_FRESH || r2 != BREEZE_REPLAY_DUPLICATE {
+					errors.With { e =>
+						*e += 1
+					}
+				}
+
+				// Concurrent SS2022 UDP ChaCha20 seal + open roundtrip
+				var target: Array[U8, 7] = [0x01u8, 1u8, 1u8, 1u8, 1u8, 0x01u8, 0xBBu8]
+				var pay: Array[U8, 8] = [
+					(wid & 0xFF) as U8, (k & 0xFF) as U8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8,
+					0x66u8,
+				]
+				var pkt: Array[U8, 256] = Array.Zero()
+				var sp = BreezeUdpSealParams{
+					sessionId: wid as U64 + 1u64
+					packetId: k as U64
+					clientSessionId: 0u64
+					timestamp: 1700000010u64
+					targetWire: unsafe &target[0]
+					targetWireLen: 7
+					padding: unsafe 0 as USize as *U8
+					paddingLen: 0
+					nonce24: unsafe 0 as USize as *U8
+					nonce24Len: 0
+				}
+				let sl = unsafe BreezeSs2022UdpSeal(udpHandle, &sp, &pay[0], 8, &pkt[0], 256)
+				var outT: Array[U8, 16] = Array.Zero()
+				var outP: Array[U8, 32] = Array.Zero()
+				var oo = BreezeUdpOpenOutput{
+					sessionId: 0u64
+					packetId: 0u64
+					clientSessionId: 0u64
+					timestamp: 0u64
+					paddingLen: 0u16
+					targetPort: 0u16
+					targetAtyp: 0u8
+					_pad0: 0u8
+					_pad1: 0u16
+					targetWireBuf: unsafe &outT[0]
+					targetWireCap: 16
+					targetWireLen: 0
+					payloadBuf: unsafe &outP[0]
+					payloadCap: 32
+					payloadLen: 0
+				}
+				let ol = unsafe BreezeSs2022UdpOpen(udpHandle, &pkt[0], sl as I64, 1700000012, &oo)
+				if ol != 8 || outP[0] != pay[0] || outP[1] != pay[1] {
+					errors.With { e =>
+						*e += 1
+					}
+				}
+				k += 1
+			}
+		}
+
+		w += 1
+	}
+	wg.Wait()
+
+	let errCount = errors.With(e => *e)
+	t.Equal(errCount, 0)
+	t.Equal(BreezeRouterFree(rHandle), BREEZE_OK)
+	t.Equal(BreezeReplayFree(repHandle), BREEZE_OK)
+	t.Equal(BreezeSs2022UdpFree(udpHandle), BREEZE_OK)
+	t.Equal(ActiveHandleCount(), baseline)
+}

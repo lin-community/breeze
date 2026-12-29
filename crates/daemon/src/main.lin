@@ -1,0 +1,208 @@
+//! CLI entry point for `breeze` (清风) open-source multi-protocol proxy daemon.
+//!
+//! Subcommands:
+//! - `serve -c <config>`       Run proxy daemon with JSON/TOML/YAML config
+//! - `client -c <config>`      Run client-side proxy daemon with JSON/TOML/YAML config
+//! - `inspect <proto> <hex>`   Decode & inspect a hex wire packet (`socks5`, `http`, `trojan`, `addr`, `ss2022`)
+//! - `version`                 Print daemon version and supported protocols/transports
+
+import std.os
+import std.runtime
+import std.time
+import wire
+
+pub const DAEMON_VERSION: String = "0.1.0"
+
+/// Default soft GC memory limit (64 MiB) applied when neither `LIN_MEMLIMIT` nor
+/// `limits.memory_limit_mb` is explicitly configured, keeping daemon RSS bounded under heavy TLS/relay churn
+/// without inducing GC pacing stalls on high-concurrency streams.
+pub const DEFAULT_DAEMON_MEMORY_LIMIT_BYTES: I64 = 64 * 1024 * 1024
+
+/// Applies the GC soft memory limit via `std.runtime.SetMemoryLimit`, honoring an explicit
+/// `LIN_MEMLIMIT` environment override first, then `cfg.limits.memoryLimitMb`, then the 64 MiB default.
+/// Returns the active memory limit in bytes.
+pub fun ApplyDaemonMemoryLimit(cfg: RelayConfig) -> I64 {
+	let current = runtime.SetMemoryLimit(-1)
+	if current >= 0 && current < 0x7FFFFFFFFFFFFFFF {
+		return current
+	}
+	let target = if cfg.limits.memoryLimitMb > 0 {
+		cfg.limits.memoryLimitMb * 1024 * 1024
+	} else {
+		DEFAULT_DAEMON_MEMORY_LIMIT_BYTES
+	}
+	_ = runtime.SetMemoryLimit(target)
+	target
+}
+
+/// Decodes a hex-encoded wire packet for `proto` (`socks5`, `http`, `trojan`, `addr`, `ss2022`)
+/// and returns a structured human-readable inspection summary.
+pub fun InspectWireHex(proto: String, hexPayload: String) -> String ! String {
+	let raw = match DecodeHexBytes(hexPayload) {
+		.Ok(b) => b
+		.Err(e) => return .Err("inspect: invalid hex: " + e.ToString())
+	}
+	let p = AsciiLowerString(proto)
+	if p == "addr" {
+		let dec = match wire.DecodeTargetAddr(raw.AsSlice()) {
+			.Ok(d) => d
+			.Err(e) => return .Err("inspect addr: " + e.ToString())
+		}
+		return .Ok("addr authority=" + dec.addr.AuthorityString() + " consumed=" + dec.consumed.ToString())
+	}
+	if p == "socks5" {
+		if let .Ok(req) = wire.DecodeSocks5Request(raw.AsSlice()) {
+			return .Ok("socks5 request cmd=" + (req.command as I64).ToString() + " target=" +
+				req.addr.AuthorityString() + " consumed=" + req.consumed.ToString())
+		}
+		if let .Ok(g) = wire.DecodeSocks5Greeting(raw.AsSlice()) {
+			return .Ok("socks5 greeting methods=" + g.methods.Len().ToString() + " consumed=" + g.consumed.ToString())
+		}
+		return .Err("inspect socks5: unrecognized SOCKS5 greeting or request")
+	}
+	if p == "http" || p == "http_connect" {
+		let req = match wire.ParseHttpConnectRequest(raw.AsSlice(), wire.HTTP_DEFAULT_MAX_HEADER_BYTES) {
+			.Ok(r) => r
+			.Err(e) => return .Err("inspect http: " + e.ToString())
+		}
+		let authFlag = match req.proxyAuth {
+			.Some(_) => "present"
+			.None => "none"
+		}
+		return .Ok("http CONNECT target=" + req.target.AuthorityString() + " http=1." +
+			(req.versionMinor as I64).ToString() + " host=" + req.host + " auth=" + authFlag +
+			" headerLen=" + req.headerLen.ToString())
+	}
+	if p == "trojan" {
+		let hdr = match wire.DecodeTrojanRequestHeader(raw.AsSlice()) {
+			.Ok(h) => h
+			.Err(e) => return .Err("inspect trojan: " + e.ToString())
+		}
+		return .Ok("trojan cmd=" + (hdr.command as I64).ToString() + " target=" +
+			hdr.addr.AuthorityString() + " consumed=" + hdr.consumed.ToString())
+	}
+	if p == "ss2022" {
+		if raw.Len() < 16 {
+			return .Err("inspect ss2022: packet shorter than minimum 16-byte salt/header")
+		}
+		return .Ok("ss2022 raw_len=" + raw.Len().ToString() + " prefix16=" + EncodeHexBytes(raw.AsSlice()[0..16]))
+	}
+	.Err("inspect: unsupported protocol '" + proto + "' (expected: socks5, http, trojan, addr, ss2022)")
+}
+
+fun PrintUsage() {
+	os.WriteStdout("breeze " + DAEMON_VERSION + "\n")
+	os.WriteStdout("Usage:\n")
+	os.WriteStdout("  breeze serve -c <config.{json,toml,yaml}>\n")
+	os.WriteStdout("  breeze client -c <config.{json,toml,yaml}>\n")
+	os.WriteStdout("  breeze inspect <socks5|http|trojan|addr|ss2022> <hex>\n")
+	os.WriteStdout("  breeze version\n")
+}
+
+fun ParseConfigFlag(args: List[String], startIdx: I64) -> ?String {
+	var i = startIdx
+	for i < args.Len() {
+		let a = args[i]
+		if (a == "-c" || a == "--config") && i + 1 < args.Len() {
+			return .Some(args[i + 1])
+		}
+		i += 1
+	}
+	.None
+}
+
+fun RunDaemonCli(configPath: String) {
+	let cfg = match LoadConfigFile(configPath) {
+		.Ok(c) => c
+		.Err(e) => {
+			os.WriteStderr("error: " + e.ToString() + "\n")
+			os.Exit(1)
+		}
+	}
+	_ = ApplyDaemonMemoryLimit(cfg)
+	let rt = match DaemonRuntime.New(cfg) {
+		.Ok(r) => r
+		.Err(e) => {
+			os.WriteStderr("error: " + e.ToString() + "\n")
+			os.Exit(1)
+		}
+	}
+	if let .Err(e) = rt.Start() {
+		os.WriteStderr("error: " + e + "\n")
+		rt.Stop()
+		os.Exit(1)
+	}
+	for ib in cfg.inbounds {
+		if let .Some(p) = rt.BoundPort(ib.tag) {
+			let udpSuffix = match rt.BoundUdpPort(ib.tag) {
+				.Some(up) => " udp_addr=" + ib.listen + ":" + up.ToString()
+				.None => ""
+			}
+			os.WriteStdout("listening inbound=" + ib.tag + " type=" + ib.kind + " addr=" + ib.listen + ":" +
+				p.ToString() + udpSuffix + "\n")
+		}
+	}
+	os.FlushStdout()
+	match os.ShutdownSignal() {
+		.Ok(sigSub) => {
+			var sub = sigSub
+			defer {
+				sub.Close()
+			}
+			if let .Some(sig) = sub.Wait() {
+				os.WriteStderr("received " + sig.ToString() + ", draining active connections...\n")
+			}
+			rt.GracefulStop(cfg.limits.drainTimeoutMs)
+		}
+		.Err(_) => {
+			for {
+				time.SleepMillis(1_000)
+			}
+		}
+	}
+}
+
+pub fun Main() {
+	let args = os.Args()
+	if args.Len() < 2 {
+		PrintUsage()
+		os.Exit(1)
+	}
+	let cmd = AsciiLowerString(args[1])
+	if cmd == "version" || cmd == "-v" || cmd == "--version" {
+		os.WriteStdout("breeze " + DAEMON_VERSION +
+			" (protocols: socks5,http,mixed,ss2022,trojan,breeze-mux; transports: raw,tls,ws,h2,smux)\n")
+		return
+	}
+	if cmd == "help" || cmd == "-h" || cmd == "--help" {
+		PrintUsage()
+		return
+	}
+	if cmd == "serve" || cmd == "client" {
+		match ParseConfigFlag(args, 2) {
+			.Some(path) => RunDaemonCli(path)
+			.None => {
+				os.WriteStderr("error: missing -c <config> flag\n")
+				os.Exit(1)
+			}
+		}
+		return
+	}
+	if cmd == "inspect" {
+		if args.Len() < 4 {
+			os.WriteStderr("usage: breeze inspect <proto> <hex>\n")
+			os.Exit(1)
+		}
+		match InspectWireHex(args[2], args[3]) {
+			.Ok(summary) => os.WriteStdout(summary + "\n")
+			.Err(e) => {
+				os.WriteStderr("error: " + e + "\n")
+				os.Exit(1)
+			}
+		}
+		return
+	}
+	os.WriteStderr("error: unknown command '" + args[1] + "'\n")
+	PrintUsage()
+	os.Exit(1)
+}

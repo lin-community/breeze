@@ -1,0 +1,759 @@
+//! Strict RFC 9110 HTTP CONNECT request/response codecs, Basic Proxy-Authorization, and Mixed-Port PeekProtocol.
+
+import std.crypto as scrypto
+
+/// Default maximum HTTP header block size in bytes (16 KiB).
+pub const HTTP_DEFAULT_MAX_HEADER_BYTES: I64 = 16384
+
+/// Maximum number of header fields permitted in a single CONNECT request/response.
+pub const HTTP_MAX_HEADERS: I64 = 64
+
+/// Protocol classification from peeking the initial byte(s) of a mixed-port stream.
+pub enum PeekedProtocol {
+	Socks5
+	Http
+	Unknown
+}
+
+/// Classifies an incoming mixed-port stream from its leading byte(s).
+/// - `0x05` -> `Socks5`
+/// - RFC 9110 HTTP method lead bytes (`C`, `D`, `G`, `H`, `O`, `P`, `T`) -> `Http`
+/// - empty or any other byte -> `Unknown`
+pub fun PeekProtocol(lead: Slice[U8]) -> PeekedProtocol {
+	if lead.Len() == 0 {
+		return .Unknown
+	}
+	let b = lead[0]
+	if b == SOCKS5_VERSION {
+		return .Socks5
+	}
+	if b == 0x43u8 || b == 0x44u8 || b == 0x47u8 || b == 0x48u8 || b == 0x4Fu8 || b == 0x50u8 || b == 0x54u8 {
+		return .Http
+	}
+	.Unknown
+}
+
+/// A single validated HTTP header name/value pair.
+pub struct HttpHeader {
+	pub name: String
+	pub value: String
+}
+
+/// Decoded HTTP Basic `Proxy-Authorization` credentials.
+pub struct BasicCredentials {
+	pub username: String
+	pub password: String
+}
+
+/// Parsed RFC 9110 `CONNECT host:port HTTP/1.x` request.
+pub struct HttpConnectRequest {
+	pub target: TargetAddr
+	pub versionMinor: U8
+	pub host: String
+	pub proxyAuth: Option[String]
+	pub headers: List[HttpHeader]
+	pub headerLen: I64
+}
+
+/// Parsed RFC 9110 HTTP CONNECT response.
+pub struct HttpConnectResponse {
+	pub versionMinor: U8
+	pub statusCode: U16
+	pub reason: String
+	pub headers: List[HttpHeader]
+	pub headerLen: I64
+}
+
+const B64_STD_ALPHA: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Encodes raw bytes using standard RFC 4648 Base64 with `=` padding.
+pub fun Base64StdEncode(data: Slice[U8]) -> String {
+	let alpha = B64_STD_ALPHA.Bytes()
+	let n = data.Len()
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i + 3 <= n {
+		let v = ((data[i] as U32) << 16u32) | ((data[i + 1] as U32) << 8u32) | (data[i + 2] as U32)
+		sb.AppendByte(alpha[((v >> 18u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[((v >> 12u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[((v >> 6u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[(v & 0x3Fu32) as I64])
+		i += 3
+	}
+	let rem = n - i
+	if rem == 1 {
+		let v = (data[i] as U32) << 16u32
+		sb.AppendByte(alpha[((v >> 18u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[((v >> 12u32) & 0x3Fu32) as I64])
+		sb.AppendByte(0x3Du8)
+		sb.AppendByte(0x3Du8)
+	} else if rem == 2 {
+		let v = ((data[i] as U32) << 16u32) | ((data[i + 1] as U32) << 8u32)
+		sb.AppendByte(alpha[((v >> 18u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[((v >> 12u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[((v >> 6u32) & 0x3Fu32) as I64])
+		sb.AppendByte(0x3Du8)
+	}
+	sb.Build()
+}
+
+fun Base64CharVal(c: U8) -> I64 {
+	if c >= 0x41u8 && c <= 0x5Au8 {
+		return (c - 0x41u8) as I64
+	}
+	if c >= 0x61u8 && c <= 0x7Au8 {
+		return (c - 0x61u8) as I64 + 26
+	}
+	if c >= 0x30u8 && c <= 0x39u8 {
+		return (c - 0x30u8) as I64 + 52
+	}
+	if c == 0x2Bu8 {
+		return 62
+	}
+	if c == 0x2Fu8 {
+		return 63
+	}
+	-1
+}
+
+/// Strictly decodes RFC 4648 standard Base64 (rejecting whitespace, invalid padding, and non-zero pad bits).
+pub fun Base64StdDecode(encoded: String) -> List[U8] ! WireError {
+	let b = encoded.Bytes()
+	let n = b.Len()
+	if n == 0 {
+		return .Ok([])
+	}
+	if n % 4 != 0 {
+		return .Err(WireError.New(.InvalidAuth, "http: invalid base64 length"))
+	}
+	let out = List[U8].WithCapacity(n / 4 * 3)
+	var i: I64 = 0
+	for i < n {
+		let c0 = b[i]
+		let c1 = b[i + 1]
+		let c2 = b[i + 2]
+		let c3 = b[i + 3]
+		let isLast = i + 4 == n
+
+		let v0 = Base64CharVal(c0)
+		let v1 = Base64CharVal(c1)
+		if v0 < 0 || v1 < 0 {
+			return .Err(WireError.New(.InvalidAuth, "http: invalid base64 character"))
+		}
+
+		if c2 == 0x3Du8 {
+			if !isLast || c3 != 0x3Du8 {
+				return .Err(WireError.New(.InvalidAuth, "http: invalid base64 padding"))
+			}
+			if (v1 & 0x0F) != 0 {
+				return .Err(WireError.New(.InvalidAuth, "http: non-zero base64 padding bits"))
+			}
+			out.Push((((v0 << 2) | (v1 >> 4)) & 0xFF) as U8)
+		} else if c3 == 0x3Du8 {
+			if !isLast {
+				return .Err(WireError.New(.InvalidAuth, "http: invalid base64 padding"))
+			}
+			let v2 = Base64CharVal(c2)
+			if v2 < 0 {
+				return .Err(WireError.New(.InvalidAuth, "http: invalid base64 character"))
+			}
+			if (v2 & 0x03) != 0 {
+				return .Err(WireError.New(.InvalidAuth, "http: non-zero base64 padding bits"))
+			}
+			out.Push((((v0 << 2) | (v1 >> 4)) & 0xFF) as U8)
+			out.Push((((v1 << 4) | (v2 >> 2)) & 0xFF) as U8)
+		} else {
+			let v2 = Base64CharVal(c2)
+			let v3 = Base64CharVal(c3)
+			if v2 < 0 || v3 < 0 {
+				return .Err(WireError.New(.InvalidAuth, "http: invalid base64 character"))
+			}
+			out.Push((((v0 << 2) | (v1 >> 4)) & 0xFF) as U8)
+			out.Push((((v1 << 4) | (v2 >> 2)) & 0xFF) as U8)
+			out.Push((((v2 << 6) | v3) & 0xFF) as U8)
+		}
+		i += 4
+	}
+	.Ok(out)
+}
+
+/// Encodes `username` and `password` into a `Basic <base64>` `Proxy-Authorization` header value.
+/// Rejects empty username, `:` in username, or control/CR/LF bytes in either field.
+pub fun EncodeBasicAuthHeader(username: String, password: String) -> String ! WireError {
+	let ub = username.Bytes()
+	let pb = password.Bytes()
+	if ub.Len() == 0 {
+		return .Err(WireError.New(.InvalidAuth, "http: basic auth username cannot be empty"))
+	}
+	if HasControlBytes(ub) || HasControlBytes(pb) {
+		return .Err(WireError.New(.HeaderInjection, "http: control bytes in basic auth credentials"))
+	}
+	var i: I64 = 0
+	for i < ub.Len() {
+		if ub[i] == 0x3Au8 {
+			return .Err(WireError.New(.InvalidAuth, "http: basic auth username cannot contain colon"))
+		}
+		i += 1
+	}
+	let raw = List[U8].WithCapacity(ub.Len() + 1 + pb.Len())
+	raw.AppendSlice(ub)
+	raw.Push(0x3Au8)
+	raw.AppendSlice(pb)
+	let b64 = Base64StdEncode(raw.AsSlice())
+	scrypto.Zeroize(raw.AsSlice())
+	let sb = StringBuilder.New()
+	sb.Append("Basic ")
+	sb.Append(b64)
+	.Ok(sb.Build())
+}
+
+/// Decodes a `Proxy-Authorization: Basic <base64>` header value into `BasicCredentials`.
+pub fun DecodeBasicAuthHeader(headerValue: String) -> BasicCredentials ! WireError {
+	let b = headerValue.Bytes()
+	if b.Len() <= 6 {
+		return .Err(WireError.New(.InvalidAuth, "http: malformed Basic Proxy-Authorization header"))
+	}
+	if !AsciiEqualsIgnoreCase(b[0..5], "basic".Bytes()) || b[5] != 0x20u8 {
+		return .Err(WireError.New(.InvalidAuth, "http: expected Basic Proxy-Authorization scheme"))
+	}
+	let tokenSlice = b[6..b.Len()]
+	if tokenSlice.Len() == 0 {
+		return .Err(WireError.New(.InvalidAuth, "http: empty Basic credentials token"))
+	}
+	let decoded = try Base64StdDecode(AsciiSliceToString(tokenSlice))
+	let ds = decoded.AsSlice()
+	var colonIdx: I64 = -1
+	var i: I64 = 0
+	for i < ds.Len() {
+		if ds[i] == 0x3Au8 {
+			colonIdx = i
+			break
+		}
+		i += 1
+	}
+	if colonIdx <= 0 {
+		scrypto.Zeroize(decoded.AsSlice())
+		return .Err(WireError.New(.InvalidAuth, "http: Basic credentials missing username or colon"))
+	}
+	let userSlice = ds[0..colonIdx]
+	let passSlice = ds[colonIdx + 1..ds.Len()]
+	if HasControlBytes(userSlice) || HasControlBytes(passSlice) {
+		scrypto.Zeroize(decoded.AsSlice())
+		return .Err(WireError.New(.HeaderInjection, "http: control bytes in decoded Basic credentials"))
+	}
+	let user = AsciiSliceToString(userSlice)
+	let pass = AsciiSliceToString(passSlice)
+	scrypto.Zeroize(decoded.AsSlice())
+	.Ok(BasicCredentials{ username: user; password: pass })
+}
+
+/// Strictly parses an RFC 9110 `CONNECT host:port HTTP/1.1` (or `HTTP/1.0`) request header block.
+///
+/// Enforces:
+/// - Maximum header block size (`maxHeaderBytes`, defaults to 16 KiB if `<= 0`).
+/// - Strict `\r\n` line endings (rejects bare LF, bare CR, and obs-fold).
+/// - Strict RFC 9110 `tchar` header names (no whitespace before `:`).
+/// - Rejects `Transfer-Encoding`, `Content-Length`, duplicate `Host`, and duplicate `Proxy-Authorization`.
+/// - Rejects NUL/CTL header injection and requires `Host` for HTTP/1.1.
+pub fun ParseHttpConnectRequest(raw: Slice[U8], maxHeaderBytes: I64) -> HttpConnectRequest ! WireError {
+	let limit = if maxHeaderBytes > 0 {
+		maxHeaderBytes
+	} else {
+		HTTP_DEFAULT_MAX_HEADER_BYTES
+	}
+	let headerLen = try LocateHttpHeaderEnd(raw, limit)
+	let block = raw[0..headerLen]
+
+	// Parse request line up to first CRLF.
+	let firstCrlf = match FindCrlf(block, 0) {
+		.Some(idx) => idx
+		.None => return .Err(WireError.New(.InvalidHeader, "http: missing request line CRLF"))
+	}
+	let reqLine = block[0..firstCrlf]
+	if reqLine.Len() == 0 || HasIllegalLineBytes(reqLine) {
+		return .Err(WireError.New(.HeaderInjection, "http: illegal byte in request line"))
+	}
+
+	// Strictly split `<METHOD> <TARGET> <VERSION>` by single SP (0x20).
+	let sp1 = FindByte(reqLine, 0x20u8, 0)
+	if sp1 <= 0 {
+		return .Err(WireError.New(.InvalidHeader, "http: malformed request line"))
+	}
+	let sp2 = FindByte(reqLine, 0x20u8, sp1 + 1)
+	if sp2 <= sp1 + 1 || sp2 + 1 >= reqLine.Len() {
+		return .Err(WireError.New(.InvalidHeader, "http: malformed request line"))
+	}
+	if FindByte(reqLine, 0x20u8, sp2 + 1) >= 0 {
+		return .Err(WireError.New(.RequestSmuggling, "http: unexpected extra spaces in request line"))
+	}
+
+	let methodSlice = reqLine[0..sp1]
+	let targetSlice = reqLine[sp1 + 1..sp2]
+	let versionSlice = reqLine[sp2 + 1..reqLine.Len()]
+
+	if !SliceEquals(methodSlice, "CONNECT".Bytes()) {
+		return .Err(WireError.New(.UnsupportedCommand, "http: only CONNECT method is supported"))
+	}
+
+	var versionMinor: U8 = 1u8
+	if SliceEquals(versionSlice, "HTTP/1.1".Bytes()) {
+		versionMinor = 1u8
+	} else if SliceEquals(versionSlice, "HTTP/1.0".Bytes()) {
+		versionMinor = 0u8
+	} else {
+		return .Err(WireError.New(.InvalidVersion, "http: unsupported HTTP version"))
+	}
+
+	let target = try ParseAuthority(AsciiSliceToString(targetSlice))
+
+	// Parse header fields.
+	let headers: List[HttpHeader] = []
+	var host = ""
+	var seenHost = false
+	var proxyAuth: Option[String] = .None
+	var seenProxyAuth = false
+
+	var pos = firstCrlf + 2
+	let bodyEnd = headerLen - 2
+	for pos < bodyEnd {
+		let nextCrlf = match FindCrlf(block, pos) {
+			.Some(idx) => idx
+			.None => return .Err(WireError.New(.InvalidCrlf, "http: missing header CRLF"))
+		}
+		let line = block[pos..nextCrlf]
+		pos = nextCrlf + 2
+		if line.Len() == 0 {
+			break
+		}
+		if headers.Len() >= HTTP_MAX_HEADERS {
+			return .Err(WireError.New(.Oversized, "http: too many header fields"))
+		}
+		if line[0] == 0x20u8 || line[0] == 0x09u8 {
+			return .Err(WireError.New(.RequestSmuggling, "http: obsolete line folding rejected"))
+		}
+		let colon = FindByte(line, 0x3Au8, 0)
+		if colon <= 0 {
+			return .Err(WireError.New(.InvalidHeader, "http: header missing colon"))
+		}
+		let nameSlice = line[0..colon]
+		if !IsValidHttpToken(nameSlice) {
+			return .Err(WireError.New(.RequestSmuggling, "http: invalid header field name"))
+		}
+		let rawVal = line[colon + 1..line.Len()]
+		if HasIllegalHeaderValueBytes(rawVal) {
+			return .Err(WireError.New(.HeaderInjection, "http: illegal control byte in header value"))
+		}
+		let trimmedVal = TrimOws(rawVal)
+
+		if AsciiEqualsIgnoreCase(nameSlice, "transfer-encoding".Bytes()) {
+			return .Err(WireError.New(.RequestSmuggling, "http: Transfer-Encoding forbidden on CONNECT"))
+		}
+		if AsciiEqualsIgnoreCase(nameSlice, "content-length".Bytes()) {
+			return .Err(WireError.New(.RequestSmuggling, "http: Content-Length forbidden on CONNECT"))
+		}
+		let nameStr = AsciiSliceToString(nameSlice)
+		let valStr = AsciiSliceToString(trimmedVal)
+		if AsciiEqualsIgnoreCase(nameSlice, "host".Bytes()) {
+			if seenHost {
+				return .Err(WireError.New(.RequestSmuggling, "http: duplicate Host header"))
+			}
+			if trimmedVal.Len() == 0 || HasWhitespace(trimmedVal) {
+				return .Err(WireError.New(.InvalidHeader, "http: invalid Host header value"))
+			}
+			seenHost = true
+			host = valStr
+		}
+		if AsciiEqualsIgnoreCase(nameSlice, "proxy-authorization".Bytes()) {
+			if seenProxyAuth {
+				return .Err(WireError.New(.RequestSmuggling, "http: duplicate Proxy-Authorization header"))
+			}
+			seenProxyAuth = true
+			proxyAuth = .Some(valStr)
+		}
+		headers.Push(HttpHeader{ name: nameStr; value: valStr })
+	}
+
+	if versionMinor == 1u8 && !seenHost {
+		return .Err(WireError.New(.InvalidHeader, "http: HTTP/1.1 CONNECT requires Host header"))
+	}
+
+	.Ok(HttpConnectRequest{
+		target: target
+		versionMinor: versionMinor
+		host: host
+		proxyAuth: proxyAuth
+		headers: headers
+		headerLen: headerLen
+	})
+}
+
+/// Strictly parses an RFC 9110 HTTP CONNECT response header block.
+pub fun ParseHttpConnectResponse(raw: Slice[U8], maxHeaderBytes: I64) -> HttpConnectResponse ! WireError {
+	let limit = if maxHeaderBytes > 0 {
+		maxHeaderBytes
+	} else {
+		HTTP_DEFAULT_MAX_HEADER_BYTES
+	}
+	let headerLen = try LocateHttpHeaderEnd(raw, limit)
+	let block = raw[0..headerLen]
+
+	let firstCrlf = match FindCrlf(block, 0) {
+		.Some(idx) => idx
+		.None => return .Err(WireError.New(.InvalidHeader, "http: missing status line CRLF"))
+	}
+	let statusLine = block[0..firstCrlf]
+	if statusLine.Len() < 12 || HasIllegalHeaderValueBytes(statusLine) {
+		return .Err(WireError.New(.InvalidHeader, "http: malformed status line"))
+	}
+
+	var versionMinor: U8 = 1u8
+	if SliceEquals(statusLine[0..8], "HTTP/1.1".Bytes()) {
+		versionMinor = 1u8
+	} else if SliceEquals(statusLine[0..8], "HTTP/1.0".Bytes()) {
+		versionMinor = 0u8
+	} else {
+		return .Err(WireError.New(.InvalidVersion, "http: unsupported response HTTP version"))
+	}
+	if statusLine[8] != 0x20u8 {
+		return .Err(WireError.New(.InvalidHeader, "http: missing space after response version"))
+	}
+
+	let d0 = statusLine[9]
+	let d1 = statusLine[10]
+	let d2 = statusLine[11]
+	if d0 < 0x31u8 || d0 > 0x35u8 || d1 < 0x30u8 || d1 > 0x39u8 || d2 < 0x30u8 || d2 > 0x39u8 {
+		return .Err(WireError.New(.InvalidHeader, "http: invalid HTTP status code"))
+	}
+	let statusCode = ((d0 - 0x30u8) as I64 * 100 + (d1 - 0x30u8) as I64 * 10 + (d2 - 0x30u8) as I64) as U16
+
+	var reason = ""
+	if statusLine.Len() > 12 {
+		if statusLine[12] != 0x20u8 {
+			return .Err(WireError.New(.InvalidHeader, "http: missing space after status code"))
+		}
+		reason = AsciiSliceToString(statusLine[13..statusLine.Len()])
+	}
+
+	let headers: List[HttpHeader] = []
+	var pos = firstCrlf + 2
+	let bodyEnd = headerLen - 2
+	for pos < bodyEnd {
+		let nextCrlf = match FindCrlf(block, pos) {
+			.Some(idx) => idx
+			.None => return .Err(WireError.New(.InvalidCrlf, "http: missing response header CRLF"))
+		}
+		let line = block[pos..nextCrlf]
+		pos = nextCrlf + 2
+		if line.Len() == 0 {
+			break
+		}
+		if headers.Len() >= HTTP_MAX_HEADERS {
+			return .Err(WireError.New(.Oversized, "http: too many response headers"))
+		}
+		if line[0] == 0x20u8 || line[0] == 0x09u8 {
+			return .Err(WireError.New(.RequestSmuggling, "http: obsolete line folding in response"))
+		}
+		let colon = FindByte(line, 0x3Au8, 0)
+		if colon <= 0 {
+			return .Err(WireError.New(.InvalidHeader, "http: response header missing colon"))
+		}
+		let nameSlice = line[0..colon]
+		if !IsValidHttpToken(nameSlice) {
+			return .Err(WireError.New(.RequestSmuggling, "http: invalid response header name"))
+		}
+		let rawVal = line[colon + 1..line.Len()]
+		if HasIllegalHeaderValueBytes(rawVal) {
+			return .Err(WireError.New(.HeaderInjection, "http: illegal control byte in response header"))
+		}
+		if statusCode >= 200u16 && statusCode < 300u16 {
+			if AsciiEqualsIgnoreCase(nameSlice, "transfer-encoding".Bytes()) ||
+					AsciiEqualsIgnoreCase(nameSlice, "content-length".Bytes()) {
+				return .Err(WireError.New(.RequestSmuggling, "http: framing headers forbidden on 2xx CONNECT response"))
+			}
+		}
+		headers.Push(HttpHeader{
+			name: AsciiSliceToString(nameSlice)
+			value: AsciiSliceToString(TrimOws(rawVal))
+		})
+	}
+
+	.Ok(HttpConnectResponse{
+		versionMinor: versionMinor
+		statusCode: statusCode
+		reason: reason
+		headers: headers
+		headerLen: headerLen
+	})
+}
+
+/// Builds a strict RFC 9110 `CONNECT host:port HTTP/1.1` request with optional Basic auth and extra headers.
+pub fun BuildHttpConnectRequest(
+	target: TargetAddr,
+	auth: Option[BasicCredentials],
+	extraHeaders: Slice[HttpHeader],
+) -> List[U8] ! WireError {
+	if target.port == 0u16 {
+		return .Err(WireError.New(.InvalidAddress, "http: CONNECT target port must be non-zero"))
+	}
+	try target.Validate()
+	let authority = target.AuthorityString()
+
+	var authHeader = ""
+	var hasAuth = false
+	match auth {
+		.Some(creds) => {
+			authHeader = try EncodeBasicAuthHeader(creds.username, creds.password)
+			hasAuth = true
+		}
+		.None => {}
+	}
+
+	let sb = StringBuilder.New()
+	sb.Append("CONNECT ")
+	sb.Append(authority)
+	sb.Append(" HTTP/1.1\r\nHost: ")
+	sb.Append(authority)
+	sb.Append("\r\n")
+	if hasAuth {
+		sb.Append("Proxy-Authorization: ")
+		sb.Append(authHeader)
+		sb.Append("\r\n")
+	}
+
+	var i: I64 = 0
+	for i < extraHeaders.Len() {
+		let h = extraHeaders[i]
+		let nb = h.name.Bytes()
+		let vb = h.value.Bytes()
+		if !IsValidHttpToken(nb) {
+			return .Err(WireError.New(.HeaderInjection, "http: invalid extra header name"))
+		}
+		if HasIllegalHeaderValueBytes(vb) {
+			return .Err(WireError.New(.HeaderInjection, "http: illegal control byte in extra header value"))
+		}
+		if AsciiEqualsIgnoreCase(nb, "transfer-encoding".Bytes()) ||
+				AsciiEqualsIgnoreCase(nb, "content-length".Bytes()) {
+			return .Err(WireError.New(.RequestSmuggling, "http: forbidden framing header on CONNECT"))
+		}
+		if AsciiEqualsIgnoreCase(nb, "host".Bytes()) {
+			i += 1
+			continue
+		}
+		if hasAuth && AsciiEqualsIgnoreCase(nb, "proxy-authorization".Bytes()) {
+			i += 1
+			continue
+		}
+		sb.Append(h.name)
+		sb.Append(": ")
+		sb.Append(h.value)
+		sb.Append("\r\n")
+		i += 1
+	}
+	sb.Append("\r\n")
+	.Ok(SliceToList(sb.Build().Bytes()))
+}
+
+/// Builds the canonical `HTTP/1.1 200 Connection Established\r\n\r\n` response.
+pub fun BuildHttpConnectResponse200() -> List[U8] {
+	SliceToList("HTTP/1.1 200 Connection Established\r\n\r\n".Bytes())
+}
+
+/// Builds a `407 Proxy Authentication Required` response with a validated Basic `realm`.
+pub fun BuildHttpConnectResponse407(realm: String) -> List[U8] ! WireError {
+	let rb = realm.Bytes()
+	var i: I64 = 0
+	for i < rb.Len() {
+		let c = rb[i]
+		if c < 0x20u8 || c >= 0x7Fu8 || c == 0x22u8 || c == 0x5Cu8 {
+			return .Err(WireError.New(.HeaderInjection, "http: invalid character in auth realm"))
+		}
+		i += 1
+	}
+	let sb = StringBuilder.New()
+	sb.Append("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"")
+	sb.Append(realm)
+	sb.Append("\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+	.Ok(SliceToList(sb.Build().Bytes()))
+}
+
+/// Builds an HTTP/1.1 error response (e.g., 400, 403, 431, 502) with `Connection: close`.
+pub fun BuildHttpConnectErrorResponse(statusCode: U16, reason: String) -> List[U8] ! WireError {
+	if statusCode < 100u16 || statusCode > 599u16 {
+		return .Err(WireError.New(.InvalidHeader, "http: status code out of range 100..599"))
+	}
+	if HasIllegalHeaderValueBytes(reason.Bytes()) {
+		return .Err(WireError.New(.HeaderInjection, "http: illegal control byte in reason phrase"))
+	}
+	let sb = StringBuilder.New()
+	sb.Append("HTTP/1.1 ")
+	AppendU16Decimal(sb, statusCode)
+	sb.AppendByte(0x20u8)
+	sb.Append(reason)
+	sb.Append("\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+	.Ok(SliceToList(sb.Build().Bytes()))
+}
+
+fun LocateHttpHeaderEnd(raw: Slice[U8], limit: I64) -> I64 ! WireError {
+	let n = raw.Len()
+	if n == 0 {
+		return .Err(WireError.New(.Truncated, "http: empty header buffer"))
+	}
+	let scanLimit = if n < limit { n } else { limit }
+	match FindDoubleCrlf(raw[0..scanLimit], 0) {
+		.Some(idx) => {
+			let headerLen = idx + 4
+			if HasBareCrOrLf(raw[0..headerLen]) {
+				return .Err(WireError.New(.InvalidCrlf, "http: bare CR or LF in header block"))
+			}
+			.Ok(headerLen)
+		}
+		.None => {
+			// Check for bare CR/LF in received prefix before reporting Truncated or Oversized.
+			var i: I64 = 0
+			for i < scanLimit {
+				let b = raw[i]
+				if b == 0x0Au8 {
+					if i == 0 || raw[i - 1] != 0x0Du8 {
+						return .Err(WireError.New(.InvalidCrlf, "http: bare LF rejected"))
+					}
+				} else if b == 0x0Du8 {
+					if i + 1 < scanLimit && raw[i + 1] != 0x0Au8 {
+						return .Err(WireError.New(.InvalidCrlf, "http: bare CR rejected"))
+					}
+				}
+				i += 1
+			}
+			if n >= limit {
+				return .Err(WireError.New(.Oversized, "http: header block exceeds maxHeaderBytes"))
+			}
+			.Err(WireError.New(.Truncated, "http: incomplete header block"))
+		}
+	}
+}
+
+fun FindByte(s: Slice[U8], target: U8, start: I64) -> I64 {
+	var i = start
+	for i < s.Len() {
+		if s[i] == target {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun SliceEquals(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun AsciiLower(c: U8) -> U8 {
+	if c >= 0x41u8 && c <= 0x5Au8 {
+		return c + 0x20u8
+	}
+	c
+}
+
+fun AsciiEqualsIgnoreCase(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if AsciiLower(a[i]) != AsciiLower(b[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun IsValidHttpToken(s: Slice[U8]) -> Bool {
+	let n = s.Len()
+	if n == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		let c = s[i]
+		let ok = (c >= 0x30u8 && c <= 0x39u8) || (c >= 0x41u8 && c <= 0x5Au8) ||
+			(c >= 0x61u8 && c <= 0x7Au8) || c == 0x21u8 || c == 0x23u8 || c == 0x24u8 ||
+			c == 0x25u8 || c == 0x26u8 || c == 0x27u8 || c == 0x2Au8 || c == 0x2Bu8 ||
+			c == 0x2Du8 || c == 0x2Eu8 || c == 0x5Eu8 || c == 0x5Fu8 || c == 0x60u8 ||
+			c == 0x7Cu8 || c == 0x7Eu8
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun HasControlBytes(s: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s[i]
+		if c < 0x20u8 || c == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun HasIllegalLineBytes(s: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s[i]
+		if c < 0x20u8 || c >= 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun HasIllegalHeaderValueBytes(s: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s[i]
+		if (c < 0x20u8 && c != 0x09u8) || c == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun HasWhitespace(s: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s[i]
+		if c == 0x20u8 || c == 0x09u8 || c == 0x0Du8 || c == 0x0Au8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun TrimOws(s: Slice[U8]) -> Slice[U8] {
+	var start: I64 = 0
+	var end = s.Len()
+	for start < end && (s[start] == 0x20u8 || s[start] == 0x09u8) {
+		start += 1
+	}
+	for end > start && (s[end - 1] == 0x20u8 || s[end - 1] == 0x09u8) {
+		end -= 1
+	}
+	s[start..end]
+}

@@ -1,0 +1,87 @@
+//! Structured error types for the `router` crate.
+
+/// Machine-readable error category returned by routing, domain, CIDR, and SSRF APIs.
+pub enum RouterErrorKind {
+	InvalidDomain
+	InvalidKeyword
+	InvalidIp
+	InvalidCidr
+	InvalidPortRange
+	InvalidGeoCode
+	InvalidMmdb
+	SsrfBlocked
+}
+
+def RouterErrorKind: Eq, ToString {
+	pub fun Eq(self, other: RouterErrorKind) -> Bool {
+		match self {
+			.InvalidDomain => match other {
+				.InvalidDomain => true
+				_ => false
+			}
+			.InvalidKeyword => match other {
+				.InvalidKeyword => true
+				_ => false
+			}
+			.InvalidIp => match other {
+				.InvalidIp => true
+				_ => false
+			}
+			.InvalidCidr => match other {
+				.InvalidCidr => true
+				_ => false
+			}
+			.InvalidPortRange => match other {
+				.InvalidPortRange => true
+				_ => false
+			}
+			.InvalidGeoCode => match other {
+				.InvalidGeoCode => true
+				_ => false
+			}
+			.InvalidMmdb => match other {
+				.InvalidMmdb => true
+				_ => false
+			}
+			.SsrfBlocked => match other {
+				.SsrfBlocked => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidDomain => "invalid_domain"
+			.InvalidKeyword => "invalid_keyword"
+			.InvalidIp => "invalid_ip"
+			.InvalidCidr => "invalid_cidr"
+			.InvalidPortRange => "invalid_port_range"
+			.InvalidGeoCode => "invalid_geo_code"
+			.InvalidMmdb => "invalid_mmdb"
+			.SsrfBlocked => "ssrf_blocked"
+		}
+	}
+}
+
+/// Structured error returned by `router` parsers, validators, and SSRF checks.
+pub struct RouterError {
+	pub kind: RouterErrorKind
+	pub message: String
+}
+
+def RouterError {
+	pub fun New(kind: RouterErrorKind, message: String) -> RouterError {
+		RouterError{ kind: kind; message: message }
+	}
+}
+
+def RouterError: Eq, ToString {
+	pub fun Eq(self, other: RouterError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

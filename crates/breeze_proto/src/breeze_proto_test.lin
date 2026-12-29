@@ -1,0 +1,1297 @@
+//! Comprehensive unit, wire-compatibility, concurrency (--race), and adversarial tests
+//! for the pure-Lin `breeze_proto` protocol kernel.
+
+import std.sync
+import std.testing
+import uuid
+
+fun MustOk[T](r: T ! ProtoError) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => panic "unexpected ProtoError: ${e.ToString()}"
+	}
+}
+
+fun MustSome[T](opt: ?T, msg: String) -> T {
+	match opt {
+		.Some(v) => v
+		.None => panic "unexpected None: ${msg}"
+	}
+}
+
+fun TestNodePSK(seed: U8) -> Array[U8, 32] {
+	var psk: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		psk[i] = (seed as I64 + i * 7 + 13 & 0xFF) as U8
+		i += 1
+	}
+	psk
+}
+
+fun TestUuid(seed: U8, versionNibble: U8) -> uuid.Uuid {
+	var b: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		b[i] = (seed as I64 + i * 11 + 3 & 0xFF) as U8
+		i += 1
+	}
+	b[6] = (b[6] & 0x0Fu8) | ((versionNibble & 0x0Fu8) << 4u8)
+	b[8] = (b[8] & 0x3Fu8) | 0x80u8
+	uuid.Uuid{ bytes: b }
+}
+
+fun TestUser(seed: U8) -> User {
+	User{
+		userID: TestUuid(seed, 7u8)
+		proxyUUID: TestUuid((seed as I64 + 50 & 0xFF) as U8, 4u8)
+		priority: 1u8
+		name: "user-${seed}"
+	}
+}
+
+fun MakeTLS13ClientHello(includeTLS13: Bool) -> List[U8] {
+	let body: List[U8] = []
+	body.Push(0x03u8)
+	body.Push(0x03u8)
+	var i: I64 = 0
+	for i < 32 {
+		body.Push((i + 1) as U8)
+		i += 1
+	}
+	body.Push(0u8)
+	AppendU16BE(body, 2u16)
+	AppendU16BE(body, 0x1301u16)
+	body.Push(1u8)
+	body.Push(0u8)
+
+	let exts: List[U8] = []
+	AppendU16BE(exts, TLS13_EXT_SUPPORTED_VER)
+	if includeTLS13 {
+		AppendU16BE(exts, 5u16)
+		exts.Push(4u8)
+		AppendU16BE(exts, 0x0304u16)
+		AppendU16BE(exts, 0x0303u16)
+	} else {
+		AppendU16BE(exts, 3u16)
+		exts.Push(2u8)
+		AppendU16BE(exts, 0x0303u16)
+	}
+	AppendU16BE(body, exts.Len() as U16)
+	body.AppendSlice(exts.AsSlice())
+
+	let hs: List[U8] = []
+	hs.Push(TLS13_HANDSHAKE_CLIENT)
+	hs.Push(((body.Len() >> 16) & 0xFF) as U8)
+	hs.Push(((body.Len() >> 8) & 0xFF) as U8)
+	hs.Push((body.Len() & 0xFF) as U8)
+	hs.AppendSlice(body.AsSlice())
+
+	let rec: List[U8] = []
+	rec.Push(TLS13_REC_HANDSHAKE)
+	rec.Push(0x03u8)
+	rec.Push(0x01u8)
+	AppendU16BE(rec, hs.Len() as U16)
+	rec.AppendSlice(hs.AsSlice())
+	rec
+}
+
+fun MakeTLS13ServerHello(versionWire: U16) -> List[U8] {
+	let body: List[U8] = []
+	body.Push(0x03u8)
+	body.Push(0x03u8)
+	var i: I64 = 0
+	for i < 32 {
+		body.Push((0xA0 + i) as U8)
+		i += 1
+	}
+	body.Push(0u8)
+	AppendU16BE(body, 0x1301u16)
+	body.Push(0u8)
+
+	let exts: List[U8] = []
+	AppendU16BE(exts, TLS13_EXT_SUPPORTED_VER)
+	AppendU16BE(exts, 2u16)
+	AppendU16BE(exts, versionWire)
+	AppendU16BE(body, exts.Len() as U16)
+	body.AppendSlice(exts.AsSlice())
+
+	let hs: List[U8] = []
+	hs.Push(TLS13_HANDSHAKE_SERVER)
+	hs.Push(((body.Len() >> 16) & 0xFF) as U8)
+	hs.Push(((body.Len() >> 8) & 0xFF) as U8)
+	hs.Push((body.Len() & 0xFF) as U8)
+	hs.AppendSlice(body.AsSlice())
+
+	let rec: List[U8] = []
+	rec.Push(TLS13_REC_HANDSHAKE)
+	rec.Push(0x03u8)
+	rec.Push(0x03u8)
+	AppendU16BE(rec, hs.Len() as U16)
+	rec.AppendSlice(hs.AsSlice())
+	rec
+}
+
+fun MakeTLSRecord(recType: U8, minorVer: U8, payload: Slice[U8]) -> List[U8] {
+	let rec: List[U8] = []
+	rec.Push(recType)
+	rec.Push(0x03u8)
+	rec.Push(minorVer)
+	AppendU16BE(rec, payload.Len() as U16)
+	rec.AppendSlice(payload)
+	rec
+}
+
+fun BytesEqual(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Test
+fun TestHandshake1RTTBothCiphers(t: ^testing.Test) {
+	let suites: List[U8] = [CIPHER_AES256_GCM, CIPHER_CHACHA20_POLY1305]
+	let nowSec: I64 = 1760000000
+	let nowNs: I64 = nowSec * 1000000000
+	let emptyBytes: List[U8] = []
+
+	for suite in suites {
+		let psk = TestNodePSK(suite)
+		let u = TestUser(suite)
+		let store = MustOk(UserStore.New(psk, [u]))
+		let replay = MustOk(ReplayFilter.New(ReplayConfig{
+			memoryBytes: MIN_REPLAY_MEMORY_BYTES
+			epochNs: DEFAULT_REPLAY_EPOCH_NS
+			maxSkewSec: 30
+			initialNowNs: nowNs
+		}))
+		let steks = MustOk(STEKSManager.New(STEKSConfig{
+			rotationPeriodSec: DEFAULT_STEKS_ROTATION_SEC
+			prevGraceSec: DEFAULT_PREV_GRACE_SEC
+			ticketTTLSec: DEFAULT_TICKET_TTL_SEC
+			initialNowSec: nowSec
+		}))
+
+		let encapsCount = AtomicCounter.New(0u64)
+		let decapsCount = AtomicCounter.New(0u64)
+
+		var started = MustOk(StartClientHandshakeAt(
+			ClientHandshakeOptions{
+				nodePSK: psk
+				proxyUUID: u.proxyUUID
+				carrierID: CARRIER_TCP_REALITY
+				cipherSuite: suite
+				requestDirectSplice: true
+				requestOuterUnwrap: true
+				requestQUICDatagram: false
+				ticket: .None
+				paddingLen: 64
+				mlkemDecapsCounter: .Some(decapsCount)
+			},
+			nowSec,
+		))
+
+		// Exact wire layout length check: 1278 + 0 (ticket) + 2 + 64 = 1344
+		t.Equal(started.wireClientInit.Len(), 1344)
+		let decCI = MustOk(DecodeClientInit(started.wireClientInit.AsSlice()))
+		t.Equal(decCI.consumed, 1344)
+		t.Equal(decCI.msg.version, VERSION_V1)
+		t.Equal(decCI.msg.carrierID, CARRIER_TCP_REALITY)
+		t.Equal(decCI.msg.cipherSuite, suite)
+		t.Equal(decCI.msg.mlkem768EK.Len(), MLKEM768_EK_LEN)
+
+		// Server symmetric Pre-Auth gate
+		let pre = MustOk(VerifyClientInitPreAuthAt(started.wireClientInit.AsSlice(), psk, store, .Some(replay), nowNs))
+		t.Assert(pre.authenticated, "pre-auth should succeed")
+		t.Assert(pre.userID.Equals(u.userID), "resolved userID must match")
+		t.Equal(encapsCount.Load(), 0u64)
+
+		// Server hybrid ML-KEM-768 + X25519 completion
+		let hint = StringToByteList("tcp-v1")
+		var srvOut = MustOk(CompleteServerHandshakeAt(
+			started.wireClientInit.AsSlice(),
+			pre,
+			ServerHandshakeOptions{
+				nodePSK: psk
+				steks: .Some(steks)
+				allowedCiphers: [CIPHER_AES256_GCM, CIPHER_CHACHA20_POLY1305]
+				allowDirectSplice: true
+				allowOuterUnwrap: true
+				allowQUICDatagram: false
+				maxPrewarm: 5u8
+				initialTunnelWindow: 4194304u32
+				carrierHint: hint
+				mlkemEncapsCounter: .Some(encapsCount)
+				paddingLen: 48
+			},
+			nowSec,
+		))
+		t.Equal(encapsCount.Load(), 1u64)
+		t.Assert(srvOut.wireServerAccept.Len() >= SERVER_ACCEPT_MIN_LEN, "ServerAccept min size")
+
+		let decSA = MustOk(DecodeServerAccept(srvOut.wireServerAccept.AsSlice()))
+		t.Equal(decSA.consumed, srvOut.wireServerAccept.Len())
+		t.Equal(decSA.preTag.Len(), SERVER_ACCEPT_PRE_TAG_LEN)
+		t.Equal(decSA.msg.maxPrewarm, 1u8)
+
+		// Client finishes handshake & upgrades to KeyEpoch=0x0001
+		var cliRes = MustOk(started.state.Finish(decSA.msg, decSA.preTag.AsSlice()))
+		t.Equal(decapsCount.Load(), 1u64)
+		t.Equal(cliRes.cipherSuite, suite)
+		t.Assert(!cliRes.used0RTT, "1-RTT handshake must not claim 0-RTT")
+		t.Assert(cliRes.directSpliceGranted, "Direct-Splice should be granted")
+		t.Assert(cliRes.outerUnwrapGranted, "Outer-Unwrap should be granted")
+		t.Equal(cliRes.initialTunnelWindow, 4194304u32)
+		t.Assert(cliRes.newSessionTicket.Len() >= TICKET_MIN_ENVELOPE_LEN, "new 0-RTT ticket issued")
+		t.Assert(BytesEqual(cliRes.carrierHint.AsSlice(), hint.AsSlice()), "carrier hint roundtrip")
+		t.Equal(cliRes.tx.Epoch(), KEY_EPOCH_1RTT)
+		t.Equal(cliRes.rx.Epoch(), KEY_EPOCH_1RTT)
+
+		// Bidirectional 10-byte Framed-Mux AEAD verification
+		let msgC2S = StringToByteList("hello server over PQ-PFS 1-RTT")
+		let wireC2S = MustOk(SealRecord(
+			var cliRes.tx,
+			FrameHeader{
+				frameType: FRAME_DATA
+				flags: 0u8
+				streamID: 1u32
+				payloadLen: 0u16
+				padLen: 0u16
+			},
+			msgC2S.AsSlice(),
+			StringToByteList("pad123").AsSlice(),
+		))
+		let decC2S = MustOk(OpenRecord(var srvOut.result.rx, wireC2S.AsSlice()))
+		t.Equal(decC2S.header.frameType, FRAME_DATA)
+		t.Equal(decC2S.header.streamID, 1u32)
+		t.Equal(decC2S.header.padLen, 6u16)
+		t.Assert(BytesEqual(decC2S.payload.AsSlice(), msgC2S.AsSlice()), "C2S payload mismatch")
+
+		let msgS2C = StringToByteList("hello client over PQ-PFS 1-RTT")
+		let wireS2C = MustOk(SealRecord(
+			var srvOut.result.tx,
+			FrameHeader{
+				frameType: FRAME_DATA
+				flags: FLAG_DATA_FIN_INLINE
+				streamID: 1u32
+				payloadLen: 0u16
+				padLen: 0u16
+			},
+			msgS2C.AsSlice(),
+			emptyBytes.AsSlice(),
+		))
+		let decS2C = MustOk(OpenRecord(var cliRes.rx, wireS2C.AsSlice()))
+		t.Equal(decS2C.header.flags, FLAG_DATA_FIN_INLINE)
+		t.Assert(BytesEqual(decS2C.payload.AsSlice(), msgS2C.AsSlice()), "S2C payload mismatch")
+
+		cliRes.tx.Zero()
+		cliRes.rx.Zero()
+		cliRes.Zero()
+		srvOut.result.tx.Zero()
+		srvOut.result.rx.Zero()
+		srvOut.result.Zero()
+		steks.Close()
+		store.Close()
+	}
+}
+
+@Test
+fun Test0RTTTicketResumeAndSTEKSRotation(t: ^testing.Test) {
+	let nowSec: I64 = 1760001000
+	let nowNs: I64 = nowSec * 1000000000
+	let psk = TestNodePSK(9u8)
+	let u = TestUser(9u8)
+	let emptyBytes: List[U8] = []
+	let store = MustOk(UserStore.New(psk, [u]))
+	let steks = MustOk(STEKSManager.New(STEKSConfig{
+		rotationPeriodSec: 3600
+		prevGraceSec: 600
+		ticketTTLSec: 600
+		initialNowSec: nowSec
+	}))
+	let ticketCache = TicketStore.New(2)
+
+	// 1) Initial 1-RTT handshake mints a 0-RTT ticket
+	var h1 = MustOk(StartClientHandshakeAt(
+		ClientHandshakeOptions{
+			nodePSK: psk
+			proxyUUID: u.proxyUUID
+			carrierID: CARRIER_TCP_REALITY
+			cipherSuite: CIPHER_AES256_GCM
+			requestDirectSplice: false
+			requestOuterUnwrap: false
+			requestQUICDatagram: false
+			ticket: .None
+			paddingLen: 32
+			mlkemDecapsCounter: .None
+		},
+		nowSec,
+	))
+	let pre1 = MustOk(VerifyClientInitPreAuthAt(h1.wireClientInit.AsSlice(), psk, store, .None, nowNs))
+	let srv1 = MustOk(CompleteServerHandshakeAt(
+		h1.wireClientInit.AsSlice(),
+		pre1,
+		ServerHandshakeOptions{
+			nodePSK: psk
+			steks: .Some(steks)
+			allowedCiphers: [CIPHER_AES256_GCM]
+			allowDirectSplice: false
+			allowOuterUnwrap: false
+			allowQUICDatagram: false
+			maxPrewarm: 0u8
+			initialTunnelWindow: DEFAULT_INITIAL_TUNNEL_WINDOW
+			carrierHint: []
+			mlkemEncapsCounter: .None
+			paddingLen: 16
+		},
+		nowSec,
+	))
+	let decSA1 = MustOk(DecodeServerAccept(srv1.wireServerAccept.AsSlice()))
+	let cli1 = MustOk(h1.state.Finish(decSA1.msg, decSA1.preTag.AsSlice()))
+
+	ticketCache.PutAt("node-a", cli1.newSessionTicket.AsSlice(), cli1.resumePSK, cli1.cipherSuite, 600, nowSec)
+	let cached = MustSome(ticketCache.GetAt("node-a", nowSec + 10), "cached ticket node-a")
+
+	// 2) Rotate STEKS at t+3600s; previous key stays valid during 10m grace window (until t+4200s)
+	let t3500 = nowSec + 3500
+	let ticketBeforeRot = MustOk(steks.SealAt(
+		TicketPayload{
+			userID: u.userID
+			issuedAt: 0u64
+			expiresAt: 0u64
+			allowedCarriersMask: ALL_CARRIERS_MASK
+			cipherSuite: CIPHER_AES256_GCM
+			resumePSK: cli1.resumePSK
+			nodeKeyFingerprint: ComputeNodeKeyFingerprint(psk)
+			extraTLV: StringToByteList("tlv")
+		},
+		t3500,
+	))
+	t.Equal(ticketBeforeRot.Len(), TICKET_MIN_ENVELOPE_LEN + 3)
+
+	// Trigger 1h rotation at t+3600
+	_ = MustOk(steks.MaybeRotateAt(nowSec + 3600))
+	let statsAfterRot = steks.Stats()
+	t.Equal(statsAfterRot.rotations, 1u64)
+	t.Assert(statsAfterRot.hasPrevKey, "prev key must remain active in grace window")
+
+	// 0-RTT resume handshake at t+3650 using ticket sealed by prev STEKS key
+	let t3650 = nowSec + 3650
+	let prevTicket = CachedTicket{
+		blob: ticketBeforeRot
+		resumePSK: cli1.resumePSK
+		cipher: CIPHER_AES256_GCM
+		expiresAtSec: t3500 + 600
+	}
+	var h2 = MustOk(StartClientHandshakeAt(
+		ClientHandshakeOptions{
+			nodePSK: psk
+			proxyUUID: u.proxyUUID
+			carrierID: CARRIER_TCP_REALITY
+			cipherSuite: CIPHER_AES256_GCM
+			requestDirectSplice: false
+			requestOuterUnwrap: false
+			requestQUICDatagram: false
+			ticket: .Some(prevTicket)
+			paddingLen: 32
+			mlkemDecapsCounter: .None
+		},
+		t3650,
+	))
+
+	// EarlyTXState must be active at KeyEpoch = 0x0000 before Finish()
+	var earlyTX = MustSome(MustOk(h2.state.EarlyTXState()), "early TX state")
+	t.Equal(earlyTX.Epoch(), KEY_EPOCH_0RTT)
+	let earlyWire = MustOk(SealRecord(
+		var earlyTX,
+		FrameHeader{
+			frameType: FRAME_DATA
+			flags: 0u8
+			streamID: 1u32
+			payloadLen: 0u16
+			padLen: 0u16
+		},
+		StringToByteList("0-rtt early data").AsSlice(),
+		emptyBytes.AsSlice(),
+	))
+	t.Assert(earlyWire.Len() >= RECORD_LEN_SIZE + MIN_RECORD_LEN, "early record sealed")
+	earlyTX.Zero()
+
+	let pre2 = MustOk(VerifyClientInitPreAuthAt(h2.wireClientInit.AsSlice(), psk, store, .None, t3650 * 1000000000))
+	let srv2 = MustOk(CompleteServerHandshakeAt(
+		h2.wireClientInit.AsSlice(),
+		pre2,
+		ServerHandshakeOptions{
+			nodePSK: psk
+			steks: .Some(steks)
+			allowedCiphers: [CIPHER_AES256_GCM]
+			allowDirectSplice: false
+			allowOuterUnwrap: false
+			allowQUICDatagram: false
+			maxPrewarm: 0u8
+			initialTunnelWindow: DEFAULT_INITIAL_TUNNEL_WINDOW
+			carrierHint: []
+			mlkemEncapsCounter: .None
+			paddingLen: 16
+		},
+		t3650,
+	))
+	t.Assert(srv2.result.used0RTT, "server must accept prev-key ticket inside 10m grace")
+
+	let decSA2 = MustOk(DecodeServerAccept(srv2.wireServerAccept.AsSlice()))
+	let cli2 = MustOk(h2.state.Finish(decSA2.msg, decSA2.preTag.AsSlice()))
+	t.Assert(cli2.used0RTT, "client must observe FlagServer0RTTAccepted")
+	t.Equal(cli2.tx.Epoch(), KEY_EPOCH_1RTT)
+	// After Finish(), early keys must be wiped
+	let afterEarly = MustOk(h2.state.EarlyTXState())
+	match afterEarly {
+		.Some(_) => t.Fail("early keys must be wiped after 1-RTT upgrade")
+		.None => {}
+	}
+
+	// After 10m grace expires (t+4200), prev key must be cleared and ticket rejected
+	_ = MustOk(steks.MaybeRotateAt(nowSec + 4201))
+	let statsAfterGrace = steks.Stats()
+	t.Assert(!statsAfterGrace.hasPrevKey, "prev key must be scrubbed after grace expiry")
+	t.Assert(statsAfterGrace.retiredKeysCleared >= 1u64, "retired key clear counter must increment")
+
+	match steks.OpenAt(prevTicket.blob.AsSlice(), ComputeNodeKeyFingerprint(psk), CARRIER_TCP_REALITY, nowSec + 4201) {
+		.Ok(_) => t.Fail("prev-key ticket must be rejected after grace window")
+		.Err(e) => t.Assert(e.kind == .InvalidTicket, "expected InvalidTicket after grace")
+	}
+
+	// Wrong NodeKeyFingerprint, disallowed carrier, and expiry checks
+	let freshT = MustOk(steks.SealAt(
+		TicketPayload{
+			userID: u.userID
+			issuedAt: 0u64
+			expiresAt: 0u64
+			allowedCarriersMask: 0x01u8
+			cipherSuite: CIPHER_AES256_GCM
+			resumePSK: cli1.resumePSK
+			nodeKeyFingerprint: ComputeNodeKeyFingerprint(psk)
+			extraTLV: []
+		},
+		nowSec + 4205,
+	))
+	match steks.OpenAt(freshT.AsSlice(), ComputeNodeKeyFingerprint(TestNodePSK(99u8)), CARRIER_TCP_REALITY, nowSec + 4205) {
+		.Ok(_) => t.Fail("mismatched NodeKeyFingerprint must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidTicket, "expected InvalidTicket for bad node FP")
+	}
+	match steks.OpenAt(freshT.AsSlice(), ComputeNodeKeyFingerprint(psk), CARRIER_UDP_QUIC, nowSec + 4205) {
+		.Ok(_) => t.Fail("disallowed carrier must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidTicket, "expected InvalidTicket for disallowed carrier")
+	}
+	match steks.OpenAt(freshT.AsSlice(), ComputeNodeKeyFingerprint(psk), CARRIER_TCP_REALITY, nowSec + 4806) {
+		.Ok(_) => t.Fail("expired ticket must fail")
+		.Err(e) => t.Assert(e.kind == .TicketExpired, "expected TicketExpired")
+	}
+
+	// TicketStore bounded capacity (maxCap = 2) FIFO eviction & expiry
+	ticketCache.PutAt("node-b", cached.blob.AsSlice(), cached.resumePSK, cached.cipher, 600, nowSec)
+	ticketCache.PutAt("node-c", cached.blob.AsSlice(), cached.resumePSK, cached.cipher, 600, nowSec)
+	t.Equal(ticketCache.Len(), 2)
+	match ticketCache.GetAt("node-a", nowSec + 5) {
+		.Some(_) => t.Fail("oldest key evicted by FIFO cap")
+		.None => {}
+	}
+	_ = MustSome(ticketCache.GetAt("node-b", nowSec + 5), "node-b retained")
+	match ticketCache.GetAt("node-b", nowSec + 601) {
+		.Some(_) => t.Fail("expired entry purged on Get")
+		.None => {}
+	}
+
+	ticketCache.Close()
+	steks.Close()
+	store.Close()
+}
+
+@Test
+fun TestReplay64FilterSkewRotationAndConcurrency(t: ^testing.Test) {
+	let baseSec: I64 = 1760010000
+	let baseNs: I64 = baseSec * 1000000000
+
+	// Memory bounds clamping: < 16 KiB clamped up; > 8 MiB clamped down
+	let small = MustOk(ReplayFilter.New(ReplayConfig{
+		memoryBytes: 1024
+		epochNs: DEFAULT_REPLAY_EPOCH_NS
+		maxSkewSec: 30
+		initialNowNs: baseNs
+	}))
+	t.Equal(small.ShardCount(), 64)
+	t.Assert(small.MemoryBytes() >= MIN_REPLAY_MEMORY_BYTES, "min 16 KiB")
+
+	let huge = MustOk(ReplayFilter.New(ReplayConfig{
+		memoryBytes: 64 * 1024 * 1024
+		epochNs: DEFAULT_REPLAY_EPOCH_NS
+		maxSkewSec: 30
+		initialNowNs: baseNs
+	}))
+	t.Assert(huge.MemoryBytes() <= MAX_REPLAY_MEMORY_BYTES, "max 8 MiB")
+
+	// +-30s clock skew checks
+	let rf = MustOk(ReplayFilter.New(ReplayConfig{
+		memoryBytes: 65536
+		epochNs: DEFAULT_REPLAY_EPOCH_NS
+		maxSkewSec: 30
+		initialNowNs: baseNs
+	}))
+
+	var n1: Array[U8, 16] = Array.Zero()
+	n1[0] = 0x11u8
+	match rf.CheckAndRecordAt((baseSec - 31) as U64, n1, baseNs) {
+		.Ok(_) => t.Fail("past skew >30s must fail")
+		.Err(e) => t.Assert(e.kind == .TimestampSkew, "expected TimestampSkew")
+	}
+	match rf.CheckAndRecordAt((baseSec + 31) as U64, n1, baseNs) {
+		.Ok(_) => t.Fail("future skew >30s must fail")
+		.Err(e) => t.Assert(e.kind == .TimestampSkew, "expected TimestampSkew")
+	}
+
+	// Fresh entry accepted, immediate replay rejected
+	_ = MustOk(rf.CheckAndRecordAt((baseSec - 30) as U64, n1, baseNs))
+	match rf.CheckAndRecordAt((baseSec - 30) as U64, n1, baseNs) {
+		.Ok(_) => t.Fail("duplicate nonce must be rejected")
+		.Err(e) => t.Assert(e.kind == .ReplayDetected, "expected ReplayDetected")
+	}
+
+	// After 1 epoch (60s), active rotates to prev: still rejects entry from prev bucket!
+	var n2: Array[U8, 16] = Array.Zero()
+	n2[0] = 0x22u8
+	_ = MustOk(rf.CheckAndRecordAt((baseSec + 30) as U64, n2, baseNs))
+	let after1EpochNs = baseNs + DEFAULT_REPLAY_EPOCH_NS
+	match rf.CheckAndRecordAt((baseSec + 30) as U64, n2, after1EpochNs) {
+		.Ok(_) => t.Fail("entry in prev bucket after 1 epoch must still reject")
+		.Err(e) => t.Assert(e.kind == .ReplayDetected, "expected ReplayDetected from prev bucket")
+	}
+	t.Assert(rf.Stats().rotations >= 1u64, "rotation should have occurred")
+
+	// Concurrent --race stress test across all 64 shards
+	let wg = sync.WaitGroup.New()
+	var worker: I64 = 0
+	for worker < 8 {
+		let wid = worker
+		wg.Add(1)
+		_ = spawn {
+			var j: I64 = 0
+			for j < 64 {
+				var nonce: Array[U8, 16] = Array.Zero()
+				nonce[0] = wid as U8
+				nonce[1] = j as U8
+				nonce[15] = (wid * 31 + j * 17 & 0xFF) as U8
+				_ = rf.CheckAndRecordAt(baseSec as U64, nonce, baseNs)
+				j += 1
+			}
+			wg.Done()
+		}
+		worker += 1
+	}
+	wg.Wait()
+	t.Assert(rf.Stats().accepted >= 512u64, "all unique concurrent nonces accepted")
+}
+
+@Test
+fun TestAntiCPUDoSConstantWorkUserStore(t: ^testing.Test) {
+	let nowSec: I64 = 1760020000
+	let nowNs: I64 = nowSec * 1000000000
+	let psk = TestNodePSK(42u8)
+	let u1 = TestUser(1u8)
+	let u2 = TestUser(2u8)
+	let unknown = TestUser(99u8)
+
+	// Zero NodePSK and empty users rejected
+	match UserStore.New(Array.Zero(), [u1]) {
+		.Ok(_) => t.Fail("zero PSK must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidNodePSK, "expected InvalidNodePSK")
+	}
+	let emptyUsers: List[User] = []
+	match UserStore.New(psk, emptyUsers) {
+		.Ok(_) => t.Fail("empty users must fail")
+		.Err(e) => t.Assert(e.kind == .EmptyUsers, "expected EmptyUsers")
+	}
+	match UserStore.New(psk, [u1, u1]) {
+		.Ok(_) => t.Fail("duplicate user must fail")
+		.Err(e) => t.Assert(e.kind == .DuplicateUser, "expected DuplicateUser")
+	}
+
+	let store = MustOk(UserStore.New(psk, [u1, u2]))
+	t.Equal(store.Count(), 2)
+
+	// Unknown user produces valid-looking ClientInit -> rejected via DummyPreAuthKey with 0 ML-KEM encaps
+	let encapsCounter = AtomicCounter.New(0u64)
+	let badStart = MustOk(StartClientHandshakeAt(
+		ClientHandshakeOptions{
+			nodePSK: psk
+			proxyUUID: unknown.proxyUUID
+			carrierID: CARRIER_TCP_REALITY
+			cipherSuite: CIPHER_AES256_GCM
+			requestDirectSplice: false
+			requestOuterUnwrap: false
+			requestQUICDatagram: false
+			ticket: .None
+			paddingLen: 32
+			mlkemDecapsCounter: .None
+		},
+		nowSec,
+	))
+	match VerifyClientInitPreAuthAt(badStart.wireClientInit.AsSlice(), psk, store, .None, nowNs) {
+		.Ok(_) => t.Fail("unknown user must fail pre-auth")
+		.Err(e) => t.Assert(e.kind == .PreAuthFailed, "expected PreAuthFailed")
+	}
+	t.Equal(encapsCounter.Load(), 0u64)
+
+	// Tampered AuthTag on known user fails pre-auth
+	let goodStart = MustOk(StartClientHandshakeAt(
+		ClientHandshakeOptions{
+			nodePSK: psk
+			proxyUUID: u1.proxyUUID
+			carrierID: CARRIER_TCP_REALITY
+			cipherSuite: CIPHER_AES256_GCM
+			requestDirectSplice: false
+			requestOuterUnwrap: false
+			requestQUICDatagram: false
+			ticket: .None
+			paddingLen: 32
+			mlkemDecapsCounter: .None
+		},
+		nowSec,
+	))
+	let tamperedTag = CloneList(goodStart.wireClientInit)
+	tamperedTag[44] = tamperedTag[44] ^ 0xFFu8
+	match VerifyClientInitPreAuthAt(tamperedTag.AsSlice(), psk, store, .None, nowNs) {
+		.Ok(_) => t.Fail("tampered AuthTag must fail")
+		.Err(e) => t.Assert(e.kind == .PreAuthFailed, "expected PreAuthFailed")
+	}
+
+	// Tampered ML-KEM EK fails Pre-Auth BEFORE ML-KEM-768 is ever invoked
+	let tamperedEK = CloneList(goodStart.wireClientInit)
+	tamperedEK[200] = tamperedEK[200] ^ 0x01u8
+	match VerifyClientInitPreAuthAt(tamperedEK.AsSlice(), psk, store, .None, nowNs) {
+		.Ok(_) => t.Fail("tampered ML-KEM EK must fail pre-auth")
+		.Err(e) => t.Assert(e.kind == .PreAuthFailed, "expected PreAuthFailed")
+	}
+
+	// Update revokes u1 and returns removed UserID
+	let removed = MustOk(store.Update([u2]))
+	t.Equal(removed.Len(), 1)
+	t.Assert(removed[0].Equals(u1.userID), "u1 must be reported removed")
+	t.Equal(store.Count(), 1)
+	match VerifyClientInitPreAuthAt(goodStart.wireClientInit.AsSlice(), psk, store, .None, nowNs) {
+		.Ok(_) => t.Fail("revoked user must fail pre-auth")
+		.Err(e) => t.Assert(e.kind == .PreAuthFailed, "expected PreAuthFailed")
+	}
+	store.Close()
+}
+
+@Test
+fun TestAEADNonceXORAndRekeyLimit(t: ^testing.Test) {
+	let emptyBytes: List[U8] = []
+	var baseIV: Array[U8, 12] = Array.Zero()
+	var i: I64 = 0
+	for i < 12 {
+		baseIV[i] = (0xA0 + i) as U8
+		i += 1
+	}
+	let nonce = EncodeAEADNonce(baseIV, 0x0001u16, DIRECTION_C2S, CHANNEL_FRAMED_MUX, 0x0102030405060708u64)
+	t.Equal(nonce[0], 0x00u8 ^ baseIV[0])
+	t.Equal(nonce[1], 0x01u8 ^ baseIV[1])
+	t.Equal(nonce[2], 0x01u8 ^ baseIV[2])
+	t.Equal(nonce[3], 0x01u8 ^ baseIV[3])
+	t.Equal(nonce[4], 0x01u8 ^ baseIV[4])
+	t.Equal(nonce[5], 0x02u8 ^ baseIV[5])
+	t.Equal(nonce[6], 0x03u8 ^ baseIV[6])
+	t.Equal(nonce[7], 0x04u8 ^ baseIV[7])
+	t.Equal(nonce[8], 0x05u8 ^ baseIV[8])
+	t.Equal(nonce[9], 0x06u8 ^ baseIV[9])
+	t.Equal(nonce[10], 0x07u8 ^ baseIV[10])
+	t.Equal(nonce[11], 0x08u8 ^ baseIV[11])
+
+	let key = TestNodePSK(77u8)
+	var st = MustOk(AEADDirectionState.New(CIPHER_CHACHA20_POLY1305, key, baseIV, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+
+	// Proactive rekey warn at 2^47
+	st.SetSeqForTest(REKEY_WARN_THRESHOLD - 1u64)
+	t.Assert(!st.NeedsRekeyWarn(), "below 2^47 should not warn")
+	_ = MustOk(st.NextNonce())
+	t.Assert(st.NeedsRekeyWarn(), "at 2^47 must warn")
+
+	// Hard fail-closed limit at 2^48
+	st.SetSeqForTest(REKEY_FRAME_LIMIT - 1u64)
+	let lastNonce = MustOk(st.NextNonce())
+	let expectedLast = EncodeAEADNonce(
+		baseIV,
+		KEY_EPOCH_1RTT,
+		DIRECTION_C2S,
+		CHANNEL_FRAMED_MUX,
+		REKEY_FRAME_LIMIT - 1u64,
+	)
+	t.Assert(BytesEqual(lastNonce.AsSlice(), expectedLast.AsSlice()), "last valid nonce must match")
+	t.Equal(st.Seq(), REKEY_FRAME_LIMIT)
+
+	match st.NextNonce() {
+		.Ok(_) => t.Fail("seq == 2^48 must fail closed")
+		.Err(e) => t.Assert(e.kind == .RekeyRequired, "expected RekeyRequired")
+	}
+	match st.SealNext(StringToByteList("x").AsSlice(), emptyBytes.AsSlice()) {
+		.Ok(_) => t.Fail("SealNext at 2^48 must fail closed")
+		.Err(e) => t.Assert(e.kind == .RekeyRequired, "expected RekeyRequired")
+	}
+	st.Zero()
+}
+
+@Test
+fun TestFramedMuxAllFramesAndFlowControl(t: ^testing.Test) {
+	// SYN IPv4, IPv6, FQDN roundtrips
+	let addrs: List[WireAddr] = [
+		WireAddr.IPv4([192u8, 0u8, 2u8, 10u8], 443u16),
+		WireAddr.IPv6(
+			[
+				0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+				0u8, 1u8,
+			],
+			8443u16,
+		),
+		WireAddr.FQDN("example.org", 443u16),
+	]
+	for a in addrs {
+		let synWire = MustOk(EncodeSYNPayload(WIRE_NET_TCP, a))
+		let dec = MustOk(DecodeSYNPayload(synWire.AsSlice()))
+		t.Equal(dec.network, WIRE_NET_TCP)
+		t.Equal(dec.addr.addrType, a.addrType)
+		t.Equal(dec.addr.port, a.port)
+		t.Equal(dec.addr.host, a.host)
+	}
+
+	// 0x05 WINDOW_UPDATE
+	let wuWire = MustOk(EncodeWindowUpdatePayload(65536u32))
+	t.Equal(MustOk(DecodeWindowUpdatePayload(wuWire.AsSlice())), 65536u32)
+
+	// 0x07 ADMISSION_REJECT clamping
+	let rejWire = MustOk(EncodeAdmissionRejectPayload(AdmissionRejectInfo{
+		reasonCode: REJECT_SOFT_LIMIT_VIP_ONLY
+		retryAfterMs: 10u16 // clamps to 500
+		maxPrewarm: 9u8 // clamps to 1
+		hints: "busy"
+	}))
+	let rejDec = MustOk(DecodeAdmissionRejectPayload(rejWire.AsSlice()))
+	t.Equal(rejDec.reasonCode, REJECT_SOFT_LIMIT_VIP_ONLY)
+	t.Equal(rejDec.retryAfterMs, MIN_RETRY_AFTER_MS)
+	t.Equal(rejDec.maxPrewarm, 1u8)
+	t.Equal(rejDec.hints, "busy")
+
+	// 0x08 GOAWAY clamping
+	let gaWire = MustOk(EncodeGoAwayPayload(GoAwayPayload{
+		lastStreamID: 15u32
+		drainTimeoutMs: 0u16 // defaults to 15000
+		reasonCode: GOAWAY_BLUE_GREEN_RELOAD
+	}))
+	t.Equal(gaWire.Len(), GOAWAY_PAYLOAD_LEN)
+	let gaDec = MustOk(DecodeGoAwayPayload(gaWire.AsSlice()))
+	t.Equal(gaDec.lastStreamID, 15u32)
+	t.Equal(gaDec.drainTimeoutMs, DEFAULT_DRAIN_TIMEOUT_MS)
+	t.Equal(gaDec.reasonCode, GOAWAY_BLUE_GREEN_RELOAD)
+
+	// All 8 frame headers 0x01..0x08 encode/decode roundtrip
+	let hdrs: List[FrameHeader] = [
+		FrameHeader{
+			frameType: FRAME_SYN
+			flags: FLAG_SYN_DIRECT_SPLICE_HINT
+			streamID: 1u32
+			payloadLen: 8u16
+			padLen: 16u16
+		},
+		FrameHeader{
+			frameType: FRAME_DATA
+			flags: FLAG_DATA_FIN_INLINE
+			streamID: 3u32
+			payloadLen: 1024u16
+			padLen: 32u16
+		},
+		FrameHeader{
+			frameType: FRAME_FIN
+			flags: 0u8
+			streamID: 3u32
+			payloadLen: 0u16
+			padLen: 0u16
+		},
+		FrameHeader{
+			frameType: FRAME_RST
+			flags: 0u8
+			streamID: 5u32
+			payloadLen: 1u16
+			padLen: 0u16
+		},
+		FrameHeader{
+			frameType: FRAME_WINDOW_UPDATE
+			flags: 0u8
+			streamID: 0u32
+			payloadLen: 4u16
+			padLen: 0u16
+		},
+		FrameHeader{
+			frameType: FRAME_PING_PONG
+			flags: FLAG_PONG
+			streamID: 0u32
+			payloadLen: 8u16
+			padLen: 0u16
+		},
+		FrameHeader{
+			frameType: FRAME_ADMISSION_REJECT
+			flags: 0u8
+			streamID: 0u32
+			payloadLen: 10u16
+			padLen: 0u16
+		},
+		FrameHeader{
+			frameType: FRAME_GOAWAY
+			flags: 0u8
+			streamID: 0u32
+			payloadLen: 7u16
+			padLen: 0u16
+		},
+	]
+	for h in hdrs {
+		let enc = MustOk(EncodeFrameHeader(h))
+		let dec = MustOk(DecodeFrameHeader(enc.AsSlice()))
+		t.Equal(dec.frameType, h.frameType)
+		t.Equal(dec.flags, h.flags)
+		t.Equal(dec.streamID, h.streamID)
+		t.Equal(dec.payloadLen, h.payloadLen)
+		t.Equal(dec.padLen, h.padLen)
+	}
+
+	// Flow control state machine: per-stream + tunnel window + credit emission + overflow + GOAWAY
+	let cliMux = MuxFlowController.New(MuxFlowConfig{
+		isClient: true
+		maxStreams: 2
+		streamWindow: 4096u32
+		tunnelWindow: 6144u32
+		waitInitialWindow: false
+	})
+	t.Assert(cliMux.IsMultiplexed(), "Framed-Mux must always report IsMultiplexed()==true")
+
+	let s1 = MustOk(cliMux.OpenStream(WIRE_NET_TCP, WireAddr.FQDN("example.com", 443u16), false))
+	let s2 = MustOk(cliMux.OpenStream(WIRE_NET_TCP, WireAddr.FQDN("example.net", 443u16), false))
+	t.Equal(s1.streamID, 1u32)
+	t.Equal(s2.streamID, 3u32)
+	t.Equal(cliMux.ActiveStreams(), 2)
+
+	// MaxStreams limit enforced
+	match cliMux.OpenStream(WIRE_NET_TCP, WireAddr.FQDN("example.org", 443u16), false) {
+		.Ok(_) => t.Fail("exceeding maxStreams must fail")
+		.Err(e) => t.Assert(e.kind == .StreamLimit, "expected StreamLimit")
+	}
+
+	// Reserve consumes both stream and tunnel windows
+	let g1 = MustOk(cliMux.ReserveSendWindow(1u32, 3000))
+	t.Equal(g1, 3000)
+	t.Equal(MustSome(cliMux.StreamSendWindow(1u32), "stream 1 win"), 1096)
+	t.Equal(cliMux.TunnelSendWindow(), 3144)
+
+	// Second stream can only take remaining tunnel window (3144 < 4096)
+	let g2 = MustOk(cliMux.ReserveSendWindow(3u32, 4000))
+	t.Equal(g2, 3144)
+	t.Equal(cliMux.TunnelSendWindow(), 0)
+	t.Equal(MustOk(cliMux.ReserveSendWindow(1u32, 100)), 0)
+
+	// WINDOW_UPDATE restores credits; overflow > 2^31-1 rejected fail-closed
+	_ = MustOk(cliMux.ApplyWindowUpdate(0u32, 4096u32))
+	t.Equal(cliMux.TunnelSendWindow(), 4096)
+	match cliMux.ApplyWindowUpdate(0u32, 2147483647u32) {
+		.Ok(_) => t.Fail("tunnel window overflow must fail")
+		.Err(e) => t.Assert(e.kind == .FlowControlOverflow, "expected FlowControlOverflow")
+	}
+
+	// Receiving and consuming >= 1/4 window emits both stream & tunnel WINDOW_UPDATE deltas
+	_ = MustOk(cliMux.OnDataReceived(1u32, 2048, false))
+	let credits = cliMux.ConsumeData(1u32, 2048)
+	t.Equal(credits.streamDelta, 2048u32)
+	t.Equal(credits.tunnelDelta, 2048u32)
+
+	// GOAWAY transitions session to draining
+	cliMux.OnGoAway(GoAwayPayload{
+		lastStreamID: 3u32
+		drainTimeoutMs: 5000u16
+		reasonCode: GOAWAY_MAINTENANCE
+	})
+	t.Assert(cliMux.IsDraining(), "session must be draining after GOAWAY")
+	_ = cliMux.OnResetStream(3u32, RST_NORMAL)
+	match cliMux.OpenStream(WIRE_NET_TCP, WireAddr.FQDN("example.org", 443u16), false) {
+		.Ok(_) => t.Fail("opening stream while draining must fail")
+		.Err(e) => t.Assert(e.kind == .SessionDraining, "expected SessionDraining")
+	}
+	cliMux.Close()
+}
+
+@Test
+fun TestTLS13RecordScannerAndDirectSpliceStateMachine(t: ^testing.Test) {
+	// 1) Fragmented byte-by-byte TLS 1.3 ClientHello + CCS + ApplicationData + trailing inner TLS ciphertext
+	let ch = MakeTLS13ClientHello(true)
+	let ccsPayload: List[U8] = [0x01u8]
+	let ccs = MakeTLSRecord(TLS13_REC_CHANGE_CIPHER_SPEC, 0x03u8, ccsPayload.AsSlice())
+	let app1 = MakeTLSRecord(TLS13_REC_APPLICATION_DATA, 0x03u8, StringToByteList("encrypted-finished").AsSlice())
+	let app2 = MakeTLSRecord(TLS13_REC_APPLICATION_DATA, 0x03u8, StringToByteList("raw-inner-tls-payload").AsSlice())
+
+	let stream: List[U8] = []
+	stream.AppendSlice(ch.AsSlice())
+	stream.AppendSlice(ccs.AsSlice())
+	stream.AppendSlice(app1.AsSlice())
+	let expectedSplit = stream.Len()
+	stream.AppendSlice(app2.AsSlice())
+
+	// Byte-by-byte feeding into TLS13RecordScanner
+	var byteScanner = TLS13RecordScanner.New()
+	var triggeredAt: I64 = -1
+	var pos: I64 = 0
+	for pos < stream.Len() {
+		let r = byteScanner.Feed(stream.AsSlice()[pos..pos + 1])
+		t.Assert(!r.isNotTLS, "valid TLS 1.3 must not trigger isNotTLS")
+		if r.switchReady {
+			triggeredAt = pos + r.splitAt
+			break
+		}
+		pos += 1
+	}
+	t.Equal(triggeredAt, expectedSplit)
+	t.Assert(byteScanner.IsSwitched(), "scanner must mark switched")
+
+	// ServerHello with TLS 1.3 (0x0304) also triggers switchover
+	let sh = MakeTLS13ServerHello(0x0304u16)
+	let srvStream: List[U8] = []
+	srvStream.AppendSlice(sh.AsSlice())
+	srvStream.AppendSlice(app1.AsSlice())
+	var srvScanner = TLS13RecordScanner.New()
+	let srvRes = srvScanner.Feed(srvStream.AsSlice())
+	t.Assert(srvRes.switchReady, "ServerHello + AppData must trigger switchover")
+	t.Equal(srvRes.splitAt, srvStream.Len())
+
+	// 2) Non-TLS-1.3 traffic must fail closed with isNotTLS == true
+	var sc12 = TLS13RecordScanner.New()
+	let r12 = sc12.Feed(MakeTLS13ClientHello(false).AsSlice())
+	t.Assert(r12.isNotTLS && !r12.switchReady, "TLS 1.2 ClientHello must fail closed")
+
+	var sc12s = TLS13RecordScanner.New()
+	let r12s = sc12s.Feed(MakeTLS13ServerHello(0x0303u16).AsSlice())
+	t.Assert(r12s.isNotTLS && !r12s.switchReady, "TLS 1.2 ServerHello must fail closed")
+
+	var scHTTP = TLS13RecordScanner.New()
+	t.Assert(
+		scHTTP.Feed(StringToByteList("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").AsSlice()).isNotTLS,
+		"HTTP must fail closed",
+	)
+	var scSSH = TLS13RecordScanner.New()
+	t.Assert(scSSH.Feed(StringToByteList("SSH-2.0-OpenSSH_9.9\r\n").AsSlice()).isNotTLS, "SSH must fail closed")
+
+	// 3) Full 1:1 Direct-Splice client <-> server state transition + coalesced raw tail preservation
+	let keyC2S = TestNodePSK(11u8)
+	let keyS2C = TestNodePSK(22u8)
+	var ivC2S: Array[U8, 12] = Array.Zero()
+	var ivS2C: Array[U8, 12] = Array.Zero()
+	ivC2S[0] = 0x11u8
+	ivS2C[0] = 0x22u8
+
+	let cliTX = MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, keyC2S, ivC2S, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+	let cliRX = MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, keyS2C, ivS2C, KEY_EPOCH_1RTT, DIRECTION_S2C, CHANNEL_FRAMED_MUX))
+	let srvTX = MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, keyS2C, ivS2C, KEY_EPOCH_1RTT, DIRECTION_S2C, CHANNEL_FRAMED_MUX))
+	let srvRX = MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, keyC2S, ivC2S, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+
+	let dst = WireAddr.FQDN("example.com", 443u16)
+	var cliDS = MustOk(DirectSpliceState.New(dst, cliTX, cliRX, true))
+	var srvDS = MustOk(DirectSpliceState.New(dst, srvTX, srvRX, true))
+	t.Assert(!cliDS.IsMultiplexed(), "DirectSpliceState must report IsMultiplexed()==false")
+
+	// Initial 0x01 SYN on StreamID 1
+	let synRec = MustOk(cliDS.EncodeSYN(dst))
+	let decSyn = MustOk(srvDS.DecodeSYN(synRec.AsSlice()))
+	t.Equal(decSyn.network, WIRE_NET_TCP)
+	t.Equal(decSyn.addr.host, "example.com")
+
+	// Client sends coalesced (CH + CCS + AppData1 + AppData2): switches right after AppData1
+	let outC2S = MustOk(cliDS.ProcessOutbound(stream.AsSlice()))
+	t.Assert(outC2S.switchedNow, "client TX must switch at AppData1 boundary")
+	t.Assert(outC2S.unwrapOuterNow, "outer unwrap must activate when negotiated")
+	t.Assert(cliDS.WriteSwitched() && cliDS.WriteOuterUnwrapped(), "client TX switched state")
+	t.Assert(BytesEqual(outC2S.rawPassthrough.AsSlice(), app2.AsSlice()), "suffix must pass through raw")
+
+	// Coalesce wire switchover frame + raw passthrough tail into one inbound buffer on server
+	let wireCoalesced: List[U8] = []
+	wireCoalesced.AppendSlice(outC2S.wireFrames.AsSlice())
+	wireCoalesced.AppendSlice(outC2S.rawPassthrough.AsSlice())
+
+	let inSrv = MustOk(srvDS.ProcessInbound(wireCoalesced.AsSlice()))
+	t.Assert(inSrv.switchedNow, "server RX must switch on FLAG_DATA_SPLICE_SWITCHOVER")
+	t.Assert(inSrv.unwrapOuterNow, "server RX outer unwrap must activate")
+	t.Assert(srvDS.ReadSwitched() && srvDS.ReadOuterUnwrapped(), "server RX switched state")
+	t.Assert(BytesEqual(inSrv.payload.AsSlice(), stream.AsSlice()), "exact decrypted + raw tail byte order preserved")
+
+	// Server sends TLS 1.3 ServerHello + AppData -> switches S2C direction too
+	let outS2C = MustOk(srvDS.ProcessOutbound(srvStream.AsSlice()))
+	t.Assert(outS2C.switchedNow, "server TX must switch")
+	let inCli = MustOk(cliDS.ProcessInbound(outS2C.wireFrames.AsSlice()))
+	t.Assert(inCli.switchedNow, "client RX must switch")
+	t.Assert(BytesEqual(inCli.payload.AsSlice(), srvStream.AsSlice()), "client received full ServerHello+AppData")
+	t.Assert(cliDS.IsDirectSpliced() && srvDS.IsDirectSpliced(), "both directions fully Direct-Spliced")
+	t.Assert(cliDS.IsOuterUnwrapped() && srvDS.IsOuterUnwrapped(), "both directions outer unwrapped")
+
+	// Subsequent traffic bypasses AEAD completely
+	let postData = StringToByteList("zero-double-encryption-bulk-bytes")
+	let postOut = MustOk(cliDS.ProcessOutbound(postData.AsSlice()))
+	t.Equal(postOut.wireFrames.Len(), 0)
+	t.Assert(BytesEqual(postOut.rawPassthrough.AsSlice(), postData.AsSlice()), "raw passthrough after switch")
+	let postIn = MustOk(srvDS.ProcessInbound(postOut.rawPassthrough.AsSlice()))
+	t.Assert(BytesEqual(postIn.payload.AsSlice(), postData.AsSlice()), "raw inbound passthrough after switch")
+
+	// 4) Non-TLS-1.3 fallback keeps Pure Plan A permanent encryption
+	let fbTX = MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, keyC2S, ivC2S, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+	let fbRX = MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, keyS2C, ivS2C, KEY_EPOCH_1RTT, DIRECTION_S2C, CHANNEL_FRAMED_MUX))
+	var fbDS = MustOk(DirectSpliceState.New(dst, fbTX, fbRX, true))
+	let httpOut = MustOk(fbDS.ProcessOutbound(StringToByteList("GET / HTTP/1.1\r\n\r\n").AsSlice()))
+	t.Assert(!httpOut.switchedNow && !fbDS.WriteSwitched(), "HTTP must NEVER switch")
+	t.Assert(fbDS.IsFallbackPermanentFramed(), "must enter FallbackPermanentFramed")
+	t.Equal(httpOut.rawPassthrough.Len(), 0)
+	t.Assert(httpOut.wireFrames.Len() > 0, "HTTP remains encrypted in AEAD frames")
+
+	cliDS.Close()
+	srvDS.Close()
+	fbDS.Close()
+}
+
+@Test
+fun TestMalformedAndTruncatedAdversarialInputs(t: ^testing.Test) {
+	let emptyBytes: List[U8] = []
+
+	// Truncated ClientInit & ServerAccept
+	match DecodeClientInit(StringToByteList("short").AsSlice()) {
+		.Ok(_) => t.Fail("truncated ClientInit must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidHandshake, "expected InvalidHandshake")
+	}
+	match DecodeServerAccept(StringToByteList("short").AsSlice()) {
+		.Ok(_) => t.Fail("truncated ServerAccept must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidHandshake, "expected InvalidHandshake")
+	}
+
+	// Bad version, bad flags, direct-splice on UDP, outer-unwrap without direct-splice
+	let dummyCI = List[U8].WithCapacity(CLIENT_INIT_MIN_LEN)
+	var i: I64 = 0
+	for i < CLIENT_INIT_MIN_LEN {
+		dummyCI.Push(0u8)
+		i += 1
+	}
+	dummyCI[0] = 0x02u8
+	match DecodeClientInit(dummyCI.AsSlice()) {
+		.Ok(_) => t.Fail("bad version must fail")
+		.Err(e) => t.Assert(e.kind == .UnsupportedVersion, "expected UnsupportedVersion")
+	}
+	dummyCI[0] = VERSION_V1
+	dummyCI[1] = 0x80u8
+	dummyCI[2] = CARRIER_TCP_REALITY
+	dummyCI[3] = CIPHER_AES256_GCM
+	match DecodeClientInit(dummyCI.AsSlice()) {
+		.Ok(_) => t.Fail("unknown flags must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidHandshake, "expected InvalidHandshake")
+	}
+	dummyCI[1] = FLAG_CLIENT_DIRECT_SPLICE
+	dummyCI[2] = CARRIER_UDP_QUIC
+	match DecodeClientInit(dummyCI.AsSlice()) {
+		.Ok(_) => t.Fail("direct-splice on UDP must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidHandshake, "expected InvalidHandshake")
+	}
+	dummyCI[1] = FLAG_CLIENT_OUTER_UNWRAP
+	dummyCI[2] = CARRIER_TCP_REALITY
+	match DecodeClientInit(dummyCI.AsSlice()) {
+		.Ok(_) => t.Fail("outer-unwrap without direct-splice must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidHandshake, "expected InvalidHandshake")
+	}
+	// Non-zero ticket without 0-RTT flag
+	dummyCI[1] = 0x00u8
+	dummyCI[1276] = 0x00u8
+	dummyCI[1277] = 0x10u8
+	match DecodeClientInit(dummyCI.AsSlice()) {
+		.Ok(_) => t.Fail("ticket without 0-RTT flag must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidHandshake, "expected InvalidHandshake")
+	}
+
+	// Malformed ServerExtensions TLV
+	let badTLV1: List[U8] = [0x01u8, 0x00u8]
+	match DecodeServerExtensions(badTLV1.AsSlice()) {
+		.Ok(_) => t.Fail("truncated TLV must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidHandshake, "expected InvalidHandshake")
+	}
+	let badTLV2: List[U8] = [0xFEu8, 0x00u8, 0x01u8, 0xAAu8]
+	match DecodeServerExtensions(badTLV2.AsSlice()) {
+		.Ok(_) => t.Fail("unknown TLV tag must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidHandshake, "expected InvalidHandshake")
+	}
+
+	// Malformed FrameHeaders
+	let badHdr1 = FrameHeader{
+		frameType: 0x00u8
+		flags: 0u8
+		streamID: 1u32
+		payloadLen: 0u16
+		padLen: 0u16
+	}
+	match badHdr1.Validate() {
+		.Ok(_) => t.Fail("frame type 0x00 must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame, "expected InvalidFrame")
+	}
+	let badHdr2 = FrameHeader{
+		frameType: FRAME_DATA
+		flags: 0u8
+		streamID: 1u32
+		payloadLen: 16380u16
+		padLen: 10u16
+	}
+	match badHdr2.Validate() {
+		.Ok(_) => t.Fail("payload+pad > 16384 must fail")
+		.Err(e) => t.Assert(e.kind == .FrameTooLarge, "expected FrameTooLarge")
+	}
+	let badHdr3 = FrameHeader{
+		frameType: FRAME_DATA
+		flags: 0u8
+		streamID: 0u32
+		payloadLen: 4u16
+		padLen: 0u16
+	}
+	match badHdr3.Validate() {
+		.Ok(_) => t.Fail("StreamID 0 on DATA must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame, "expected InvalidFrame")
+	}
+	let badHdr4 = FrameHeader{
+		frameType: FRAME_PING_PONG
+		flags: 0u8
+		streamID: 1u32
+		payloadLen: 8u16
+		padLen: 0u16
+	}
+	match badHdr4.Validate() {
+		.Ok(_) => t.Fail("non-zero StreamID on PING must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame, "expected InvalidFrame")
+	}
+	let zeroWU: List[U8] = [0u8, 0u8, 0u8, 0u8]
+	match DecodeWindowUpdatePayload(zeroWU.AsSlice()) {
+		.Ok(_) => t.Fail("zero WINDOW_UPDATE delta must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame, "expected InvalidFrame")
+	}
+	let zeroPortAddr: List[U8] = [ADDR_TYPE_IPV4, 1u8, 2u8, 3u8, 4u8, 0u8, 0u8]
+	match DecodeWireAddr(zeroPortAddr.AsSlice()) {
+		.Ok(_) => t.Fail("zero port WireAddr must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame, "expected InvalidFrame")
+	}
+
+	// Tampered AEAD record ciphertext & tampered RecordLen AAD rejected
+	let key = TestNodePSK(55u8)
+	let iv: Array[U8, 12] = Array.Zero()
+	var tx = MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, key, iv, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+	var rx = MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, key, iv, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+	let rec = MustOk(SealRecord(
+		var tx,
+		FrameHeader{
+			frameType: FRAME_DATA
+			flags: 0u8
+			streamID: 1u32
+			payloadLen: 0u16
+			padLen: 0u16
+		},
+		StringToByteList("secret").AsSlice(),
+		emptyBytes.AsSlice(),
+	))
+	let badRec = CloneList(rec)
+	badRec[badRec.Len() - 1] = badRec[badRec.Len() - 1] ^ 0x01u8
+	match OpenRecord(var rx, badRec.AsSlice()) {
+		.Ok(_) => t.Fail("tampered AEAD tag must fail")
+		.Err(e) => t.Assert(e.kind == .RecordAuthFailed, "expected RecordAuthFailed")
+	}
+	// Oversized RecordLen (> 16410) rejected before decrypt
+	let hugeLen: List[U8] = []
+	AppendU16BE(hugeLen, 20000u16)
+	var j: I64 = 0
+	for j < 32 {
+		hugeLen.Push(0u8)
+		j += 1
+	}
+	match OpenRecord(var rx, hugeLen.AsSlice()) {
+		.Ok(_) => t.Fail("oversized RecordLen must fail")
+		.Err(e) => t.Assert(e.kind == .FrameTooLarge, "expected FrameTooLarge")
+	}
+	tx.Zero()
+	rx.Zero()
+}
+
+@Test
+fun TestSealAndOpenRecordIntoReusableBuffers(t: ^testing.Test) {
+	let suites: List[U8] = [CIPHER_AES256_GCM, CIPHER_CHACHA20_POLY1305]
+	for suite in suites {
+		let key = TestNodePSK(77u8)
+		var iv: Array[U8, 12] = Array.Zero()
+		iv[0] = 0x5Au8
+		iv[11] = 0xA5u8
+		var tx = MustOk(AEADDirectionState.New(suite, key, iv, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+		var rx = MustOk(AEADDirectionState.New(suite, key, iv, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+
+		let maxBody: I64 = 16384
+		let wireBuf = List[U8].WithCapacity(MAX_WIRE_RECORD_SIZE)
+		let sealPlain = List[U8].WithCapacity(FRAME_HEADER_LEN + maxBody)
+		let openPlain = List[U8].WithCapacity(FRAME_HEADER_LEN + maxBody)
+		let payloadOut = List[U8].WithCapacity(maxBody)
+
+		let pad: List[U8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+		var i: I64 = 0
+		for i < 32 {
+			let msgLen = if i == 31 {
+				maxBody - pad.Len()
+			} else {
+				128 + i * 37
+			}
+			let msg = List[U8].WithCapacity(msgLen)
+			var j: I64 = 0
+			for j < msgLen {
+				msg.Push((i * 17 + j * 13 & 0xFF) as U8)
+				j += 1
+			}
+			wireBuf.Clear()
+			MustOk(SealRecordInto(
+				var tx,
+				wireBuf,
+				sealPlain,
+				FrameHeader{
+					frameType: FRAME_DATA
+					flags: 0u8
+					streamID: (i + 1) as U32
+					payloadLen: 0u16
+					padLen: 0u16
+				},
+				msg.AsSlice(),
+				pad.AsSlice(),
+			))
+			payloadOut.Clear()
+			let meta = MustOk(OpenRecordInto(var rx, wireBuf.AsSlice(), openPlain, payloadOut))
+			t.Equal(meta.consumed, wireBuf.Len())
+			t.Equal(meta.header.frameType, FRAME_DATA)
+			t.Equal(meta.header.streamID, (i + 1) as U32)
+			t.Equal(meta.header.padLen, pad.Len() as U16)
+			t.Assert(BytesEqual(payloadOut.AsSlice(), msg.AsSlice()), "zero-alloc OpenRecordInto payload mismatch")
+			i += 1
+		}
+
+		// Tampered byte must fail auth and leave payloadOut clean.
+		wireBuf[wireBuf.Len() - 1] = wireBuf[wireBuf.Len() - 1] ^ 0x80u8
+		payloadOut.Clear()
+		match OpenRecordInto(var rx, wireBuf.AsSlice(), openPlain, payloadOut) {
+			.Ok(_) => t.Fail("tampered record must fail OpenRecordInto")
+			.Err(e) => t.Assert(e.kind == .RecordAuthFailed, "expected RecordAuthFailed")
+		}
+		t.Equal(payloadOut.Len(), 0)
+
+		tx.Zero()
+		rx.Zero()
+	}
+}

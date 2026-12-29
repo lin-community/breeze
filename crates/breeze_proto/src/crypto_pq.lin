@@ -1,0 +1,801 @@
+//! Post-quantum hybrid key schedule (X25519 + ML-KEM-768), Pre-Auth HKDF/HMAC,
+//! and AEAD (AES-256-GCM / ChaCha20-Poly1305) with 96-bit nonce XOR and 2^48 rekey enforcement.
+
+import pqc
+import std.crypto
+
+/// Exact cryptographic wire sizes and domain-separation constants.
+pub const NODE_PSK_LEN: I64 = 32
+pub const PRE_AUTH_KEY_LEN: I64 = 32
+pub const HINT_MASK_LEN: I64 = 16
+pub const AUTH_TAG_LEN: I64 = 16
+pub const CLIENT_NONCE_LEN: I64 = 16
+pub const SERVER_NONCE_LEN: I64 = 16
+pub const PRE_AUTH_INPUT_LEN: I64 = 108
+pub const X25519_PUB_LEN: I64 = 32
+pub const X25519_SHARED_LEN: I64 = 32
+pub const MLKEM768_EK_LEN: I64 = 1184
+pub const MLKEM768_DK_LEN: I64 = 2400
+pub const MLKEM768_CT_LEN: I64 = 1088
+pub const MLKEM768_SHARED_LEN: I64 = 32
+pub const AEAD_KEY_LEN: I64 = 32
+pub const AEAD_NONCE_LEN: I64 = 12
+pub const AEAD_TAG_LEN: I64 = 16
+pub const NODE_KEY_FP_LEN: I64 = 8
+
+/// AEAD 96-bit Nonce Direction & ChannelKind prefixes.
+pub const DIRECTION_C2S: U8 = 0x01u8
+pub const DIRECTION_S2C: U8 = 0x02u8
+pub const CHANNEL_FRAMED_MUX: U8 = 0x01u8
+pub const CHANNEL_QUIC_DATAGRAM: U8 = 0x02u8
+pub const CHANNEL_ENCRYPTED_EXT: U8 = 0x03u8
+
+/// KeyEpoch milestones.
+pub const KEY_EPOCH_0RTT: U16 = 0x0000u16
+pub const KEY_EPOCH_1RTT: U16 = 0x0001u16
+pub const KEY_EPOCH_MAX: U16 = 0xFFFFu16
+
+/// Exact ASCII domain-separation labels matching wire specification.
+pub const LABEL_PRE_AUTH_SALT: String = "breeze-mux-v1-preauth-salt"
+pub const LABEL_PRE_AUTH_INFO: String = "breeze-mux-v1-preauth"
+pub const LABEL_HINT_PREFIX: String = "breeze-mux-v1-hint"
+pub const LABEL_SALT_PREFIX: String = "breeze-mux-v1-salt"
+pub const LABEL_HS_KEY: String = "breeze-mux-v1-hs"
+pub const LABEL_C2S_KEY: String = "breeze-mux-v1-c2s"
+pub const LABEL_S2C_KEY: String = "breeze-mux-v1-s2c"
+pub const LABEL_BASE_IV: String = "breeze-mux-v1-iv"
+pub const LABEL_RESUME_PSK: String = "breeze-mux-v1-resume"
+pub const LABEL_EARLY_C2S_KEY: String = "breeze-mux-v1-early-c2s"
+pub const LABEL_EARLY_BASE_IV: String = "breeze-mux-v1-early-iv"
+
+/// Derives the 32-byte per-user symmetric Pre-Auth key:
+/// `HKDF-SHA256(IKM=NodePSK(32B)||UserProxyUUID(16B), salt="breeze-mux-v1-preauth-salt", info="breeze-mux-v1-preauth", L=32)`
+pub fun DerivePreAuthKey(nodePSK: Array[U8, 32], userProxyUUID: Array[U8, 16]) -> Array[U8, 32] ! ProtoError {
+	let ikm = List[U8].WithCapacity(NODE_PSK_LEN + 16)
+	ikm.AppendSlice(nodePSK.AsSlice())
+	ikm.AppendSlice(userProxyUUID.AsSlice())
+
+	let saltBytes = StringToByteList(LABEL_PRE_AUTH_SALT)
+	let infoBytes = StringToByteList(LABEL_PRE_AUTH_INFO)
+
+	var prk = crypto.HkdfExtractSha256(saltBytes.AsSlice(), ikm.AsSlice())
+	ZeroizeList(ikm)
+
+	let derived = match crypto.HkdfExpandSha256(prk.AsSlice(), infoBytes.AsSlice(), PRE_AUTH_KEY_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeArr32(var prk)
+			return .Err(ProtoError.New(.CryptoFailure, "breeze-mux: derive preauth key: ${e.ToString()}"))
+		}
+	}
+	ZeroizeArr32(var prk)
+	let out = SliceToArr32(derived.AsSlice(), 0)
+	ZeroizeList(derived)
+	.Ok(out)
+}
+
+/// Returns `Trunc64(SHA256(NodePSK))` used to bind 0-RTT tickets to NodePSK.
+pub fun ComputeNodeKeyFingerprint(nodePSK: Array[U8, 32]) -> Array[U8, 8] {
+	var sum = crypto.Sha256(nodePSK.AsSlice())
+	let fp = SliceToArr8(sum.AsSlice(), 0)
+	ZeroizeArr32(var sum)
+	fp
+}
+
+/// Computes the 16-byte single-use UserID mask:
+/// `Trunc128(HMAC-SHA256(NodePSK, "breeze-mux-v1-hint" || Timestamp(8B BE) || ClientNonce(16B)))`
+pub fun ComputeHintMask(nodePSK: Array[U8, 32], timestamp: U64, clientNonce: Array[U8, 16]) -> Array[U8, 16] {
+	let msg = List[U8].WithCapacity(LABEL_HINT_PREFIX.Len() + 8 + CLIENT_NONCE_LEN)
+	AppendStringBytes(msg, LABEL_HINT_PREFIX)
+	AppendU64BE(msg, timestamp)
+	msg.AppendSlice(clientNonce.AsSlice())
+
+	var full = crypto.HmacSha256(nodePSK.AsSlice(), msg.AsSlice())
+	ZeroizeList(msg)
+	let out = SliceToArr16(full.AsSlice(), 0)
+	ZeroizeArr32(var full)
+	out
+}
+
+/// Computes `a XOR b` on 16-byte arrays.
+pub fun Xor16(a: Array[U8, 16], b: Array[U8, 16]) -> Array[U8, 16] {
+	var out: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		out[i] = a[i] ^ b[i]
+		i += 1
+	}
+	out
+}
+
+/// Computes `SHA256(X25519_Pub(32B) || MLKEM768_EK(1184B))`.
+pub fun ComputeKeyShareDigest(x25519Pub: Array[U8, 32], mlkemEK: Slice[U8]) -> Array[U8, 32] ! ProtoError {
+	if mlkemEK.Len() != MLKEM768_EK_LEN {
+		return .Err(ProtoError.New(.InvalidHandshake, "breeze-mux: invalid ML-KEM-768 EK length"))
+	}
+	let buf = List[U8].WithCapacity(X25519_PUB_LEN + MLKEM768_EK_LEN)
+	buf.AppendSlice(x25519Pub.AsSlice())
+	buf.AppendSlice(mlkemEK)
+	.Ok(crypto.Sha256(buf.AsSlice()))
+}
+
+/// Computes `SHA256(TicketLen(2B BE) || TicketBlob)`.
+pub fun ComputeTicketDigest(ticketBlob: Slice[U8]) -> Array[U8, 32] {
+	let n = if ticketBlob.Len() > MAX_TICKET_LEN {
+		MAX_TICKET_LEN
+	} else {
+		ticketBlob.Len()
+	}
+	let buf = List[U8].WithCapacity(2 + n)
+	AppendU16BE(buf, n as U16)
+	if n > 0 {
+		buf.AppendSlice(ticketBlob[0..n])
+	}
+	crypto.Sha256(buf.AsSlice())
+}
+
+/// Assembles the exact 108-byte PreAuthInput.
+pub fun BuildPreAuthInput(
+	version: U8,
+	flags: U8,
+	carrierID: U8,
+	cipherSuite: U8,
+	timestamp: U64,
+	clientNonce: Array[U8, 16],
+	maskedUserID: Array[U8, 16],
+	keyShareDigest: Array[U8, 32],
+	ticketDigest: Array[U8, 32],
+) -> Array[U8, 108] {
+	var out: Array[U8, 108] = Array.Zero()
+	out[0] = version
+	out[1] = flags
+	out[2] = carrierID
+	out[3] = cipherSuite
+	out[4] = ((timestamp >> 56u64) & 0xFFu64) as U8
+	out[5] = ((timestamp >> 48u64) & 0xFFu64) as U8
+	out[6] = ((timestamp >> 40u64) & 0xFFu64) as U8
+	out[7] = ((timestamp >> 32u64) & 0xFFu64) as U8
+	out[8] = ((timestamp >> 24u64) & 0xFFu64) as U8
+	out[9] = ((timestamp >> 16u64) & 0xFFu64) as U8
+	out[10] = ((timestamp >> 8u64) & 0xFFu64) as U8
+	out[11] = (timestamp & 0xFFu64) as U8
+	var i: I64 = 0
+	for i < 16 {
+		out[12 + i] = clientNonce[i]
+		out[28 + i] = maskedUserID[i]
+		i += 1
+	}
+	i = 0
+	for i < 32 {
+		out[44 + i] = keyShareDigest[i]
+		out[76 + i] = ticketDigest[i]
+		i += 1
+	}
+	out
+}
+
+/// Computes the 16-byte truncated HMAC-SHA256 Pre-Auth AuthTag.
+pub fun ComputePreAuthTag(preAuthKey: Array[U8, 32], input: Array[U8, 108]) -> Array[U8, 16] {
+	var full = crypto.HmacSha256(preAuthKey.AsSlice(), input.AsSlice())
+	let out = SliceToArr16(full.AsSlice(), 0)
+	ZeroizeArr32(var full)
+	out
+}
+
+/// Verifies `received` against `HMAC-SHA256(preAuthKey, input)[:16]` in constant time.
+pub fun VerifyPreAuthTag(preAuthKey: Array[U8, 32], input: Array[U8, 108], received: Array[U8, 16]) -> Bool {
+	var expected = ComputePreAuthTag(preAuthKey, input)
+	let ok = crypto.ConstantTimeEq(expected.AsSlice(), received.AsSlice())
+	ZeroizeArr16(var expected)
+	ok
+}
+
+/// Computes `Trunc128(HMAC-SHA256(hsKey, transcriptHash))`.
+pub fun ComputeServerAuthTag(hsKey: Array[U8, 32], transcriptHash: Array[U8, 32]) -> Array[U8, 16] {
+	var full = crypto.HmacSha256(hsKey.AsSlice(), transcriptHash.AsSlice())
+	let out = SliceToArr16(full.AsSlice(), 0)
+	ZeroizeArr32(var full)
+	out
+}
+
+/// Verifies `ServerAccept.ServerAuthTag` in constant time.
+pub fun VerifyServerAuthTag(hsKey: Array[U8, 32], transcriptHash: Array[U8, 32], received: Array[U8, 16]) -> Bool {
+	var expected = ComputeServerAuthTag(hsKey, transcriptHash)
+	let ok = crypto.ConstantTimeEq(expected.AsSlice(), received.AsSlice())
+	ZeroizeArr16(var expected)
+	ok
+}
+
+/// Computes `SHA256(ClientInit[0..1278+TicketLen] || ServerAccept[0..1140])`.
+pub fun ComputeTranscriptHash(clientInitTranscript: Slice[U8], serverAcceptPreTag: Slice[U8]) -> Array[U8, 32] {
+	let buf = List[U8].WithCapacity(clientInitTranscript.Len() + serverAcceptPreTag.Len())
+	buf.AppendSlice(clientInitTranscript)
+	buf.AppendSlice(serverAcceptPreTag)
+	crypto.Sha256(buf.AsSlice())
+}
+
+/// Shared secrets returned by hybrid X25519 + ML-KEM-768 decapsulation.
+pub struct HybridSharedSecrets {
+	pub x25519SS: Array[U8, 32]
+	pub mlkemSS: Array[U8, 32]
+}
+
+def HybridSharedSecrets {
+	pub fun Zero(var self) {
+		ZeroizeArr32(var self.x25519SS)
+		ZeroizeArr32(var self.mlkemSS)
+	}
+}
+
+/// Output of server-side hybrid X25519 + ML-KEM-768 encapsulation.
+pub struct HybridEncapsResult {
+	pub serverX25519Pub: Array[U8, 32]
+	pub mlkemCT: List[U8]
+	pub x25519SS: Array[U8, 32]
+	pub mlkemSS: Array[U8, 32]
+}
+
+def HybridEncapsResult {
+	pub fun ZeroSecrets(var self) {
+		ZeroizeArr32(var self.x25519SS)
+		ZeroizeArr32(var self.mlkemSS)
+	}
+}
+
+/// Ephemeral client X25519 + ML-KEM-768 keypair.
+pub struct HybridKeyPair {
+	x25519Scalar: Array[U8, 32]
+	x25519Pub: Array[U8, 32]
+	mlkemEK: List[U8]
+	mlkemDK: List[U8]
+	valid: Bool
+}
+
+def HybridKeyPair {
+	/// Generates a fresh ephemeral X25519 + FIPS 203 ML-KEM-768 keypair.
+	pub fun Generate() -> HybridKeyPair ! ProtoError {
+		let scalar = try RandomArr32()
+		let xPub = crypto.X25519Basepoint(scalar)
+		let kemKP = match pqc.MlKemKeyGen(pqc.MlKemParams.MlKem768()) {
+			.Ok(kp) => kp
+			.Err(e) => {
+				var s = scalar
+				ZeroizeArr32(var s)
+				return .Err(ProtoError.New(.CryptoFailure, "breeze-mux: mlkem768 keygen: ${e.ToString()}"))
+			}
+		}
+		.Ok(HybridKeyPair{
+			x25519Scalar: scalar
+			x25519Pub: xPub
+			mlkemEK: kemKP.ek
+			mlkemDK: kemKP.dk
+			valid: true
+		})
+	}
+
+	pub fun X25519Pub(self) -> Array[U8, 32] {
+		self.x25519Pub
+	}
+
+	pub fun MlkemEK(self) -> List[U8] {
+		CloneList(self.mlkemEK)
+	}
+
+	/// Completes hybrid key exchange on the client against server X25519 pubkey and ML-KEM-768 ciphertext.
+	pub fun Decapsulate(self, serverX25519Pub: Array[U8, 32], mlkemCT: Slice[U8]) -> HybridSharedSecrets ! ProtoError {
+		if !self.valid || mlkemCT.Len() != MLKEM768_CT_LEN {
+			return .Err(ProtoError.New(.InvalidHandshake, "breeze-mux: invalid hybrid decapsulation state or ciphertext"))
+		}
+		let xSS = match crypto.X25519(self.x25519Scalar, serverX25519Pub) {
+			.Ok(v) => v
+			.Err(e) => return .Err(ProtoError.New(.InvalidHandshake, "breeze-mux: x25519 ecdh: ${e.ToString()}"))
+		}
+		let ctList = CloneSlice(mlkemCT)
+		let mRaw = match pqc.MlKemDecaps(pqc.MlKemParams.MlKem768(), self.mlkemDK, ctList) {
+			.Ok(v) => v
+			.Err(e) => {
+				var xs = xSS
+				ZeroizeArr32(var xs)
+				return .Err(ProtoError.New(.InvalidHandshake, "breeze-mux: mlkem768 decapsulate: ${e.ToString()}"))
+			}
+		}
+		if mRaw.Len() != MLKEM768_SHARED_LEN {
+			var xs = xSS
+			ZeroizeArr32(var xs)
+			ZeroizeList(mRaw)
+			return .Err(ProtoError.New(.CryptoFailure, "breeze-mux: mlkem768 unexpected shared secret length"))
+		}
+		let mSS = SliceToArr32(mRaw.AsSlice(), 0)
+		ZeroizeList(mRaw)
+		.Ok(HybridSharedSecrets{ x25519SS: xSS; mlkemSS: mSS })
+	}
+
+	/// Scrubs all ephemeral seed and key material.
+	pub fun Zero(var self) {
+		ZeroizeArr32(var self.x25519Scalar)
+		ZeroizeArr32(var self.x25519Pub)
+		ZeroizeList(self.mlkemEK)
+		ZeroizeList(self.mlkemDK)
+		self.mlkemEK = []
+		self.mlkemDK = []
+		self.valid = false
+	}
+}
+
+/// Performs server-side ephemeral X25519 + ML-KEM-768 key encapsulation.
+/// MUST ONLY be invoked AFTER symmetric Pre-Auth succeeds.
+pub fun EncapsulateHybrid(clientX25519Pub: Array[U8, 32], clientMLKEMEK: Slice[U8]) -> HybridEncapsResult ! ProtoError {
+	if clientMLKEMEK.Len() != MLKEM768_EK_LEN {
+		return .Err(ProtoError.New(.InvalidHandshake, "breeze-mux: invalid client ML-KEM-768 EK length"))
+	}
+	var srvScalar = try RandomArr32()
+	let xSS = match crypto.X25519(srvScalar, clientX25519Pub) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeArr32(var srvScalar)
+			return .Err(ProtoError.New(.InvalidHandshake, "breeze-mux: server x25519 ecdh: ${e.ToString()}"))
+		}
+	}
+	let srvPub = crypto.X25519Basepoint(srvScalar)
+	ZeroizeArr32(var srvScalar)
+
+	let ekList = CloneSlice(clientMLKEMEK)
+	let kemRes = match pqc.MlKemEncaps(pqc.MlKemParams.MlKem768(), ekList) {
+		.Ok(r) => r
+		.Err(e) => {
+			var xs = xSS
+			ZeroizeArr32(var xs)
+			return .Err(ProtoError.New(.InvalidHandshake, "breeze-mux: mlkem768 encaps: ${e.ToString()}"))
+		}
+	}
+	if kemRes.sharedSecret.Len() != MLKEM768_SHARED_LEN || kemRes.ciphertext.Len() != MLKEM768_CT_LEN {
+		var xs = xSS
+		ZeroizeArr32(var xs)
+		ZeroizeList(kemRes.sharedSecret)
+		return .Err(ProtoError.New(.CryptoFailure, "breeze-mux: mlkem768 encaps size mismatch"))
+	}
+	let mSS = SliceToArr32(kemRes.sharedSecret.AsSlice(), 0)
+	ZeroizeList(kemRes.sharedSecret)
+	.Ok(HybridEncapsResult{
+		serverX25519Pub: srvPub
+		mlkemCT: kemRes.ciphertext
+		x25519SS: xSS
+		mlkemSS: mSS
+	})
+}
+
+/// Holds the 5 domain-separated HKDF-SHA256 derived session secrets.
+pub struct SessionKeys {
+	pub hsKey: Array[U8, 32]
+	pub c2sKey: Array[U8, 32]
+	pub s2cKey: Array[U8, 32]
+	pub c2sBaseIV: Array[U8, 12]
+	pub s2cBaseIV: Array[U8, 12]
+	pub resumePSK: Array[U8, 32]
+}
+
+def SessionKeys {
+	pub fun Zero(var self) {
+		ZeroizeArr32(var self.hsKey)
+		ZeroizeArr32(var self.c2sKey)
+		ZeroizeArr32(var self.s2cKey)
+		ZeroizeArr12(var self.c2sBaseIV)
+		ZeroizeArr12(var self.s2cBaseIV)
+		ZeroizeArr32(var self.resumePSK)
+	}
+}
+
+fun ExpandLabel(prk: Slice[U8], label: String, ctxBytes: Slice[U8], outLen: I64) -> List[U8] ! ProtoError {
+	let info = List[U8].WithCapacity(label.Len() + ctxBytes.Len())
+	AppendStringBytes(info, label)
+	info.AppendSlice(ctxBytes)
+	let out = match crypto.HkdfExpandSha256(prk, info.AsSlice(), outLen) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(info)
+			return .Err(ProtoError.New(.CryptoFailure, "breeze-mux: hkdf expand ${label}: ${e.ToString()}"))
+		}
+	}
+	ZeroizeList(info)
+	.Ok(out)
+}
+
+/// Runs the exact 5-label HKDF-SHA256 key schedule and scrubs intermediates.
+pub fun DeriveSessionKeys(
+	x25519SS: Array[U8, 32],
+	mlkemSS: Array[U8, 32],
+	nodePSK: Array[U8, 32],
+	clientNonce: Array[U8, 16],
+	serverNonce: Array[U8, 16],
+	transcriptHash: Array[U8, 32],
+) -> SessionKeys ! ProtoError {
+	let ikm = List[U8].WithCapacity(X25519_SHARED_LEN + MLKEM768_SHARED_LEN + NODE_PSK_LEN)
+	ikm.AppendSlice(x25519SS.AsSlice())
+	ikm.AppendSlice(mlkemSS.AsSlice())
+	ikm.AppendSlice(nodePSK.AsSlice())
+
+	let saltIn = List[U8].WithCapacity(LABEL_SALT_PREFIX.Len() + CLIENT_NONCE_LEN + SERVER_NONCE_LEN)
+	AppendStringBytes(saltIn, LABEL_SALT_PREFIX)
+	saltIn.AppendSlice(clientNonce.AsSlice())
+	saltIn.AppendSlice(serverNonce.AsSlice())
+	var salt = crypto.Sha256(saltIn.AsSlice())
+	ZeroizeList(saltIn)
+
+	var prk = crypto.HkdfExtractSha256(salt.AsSlice(), ikm.AsSlice())
+	ZeroizeList(ikm)
+	ZeroizeArr32(var salt)
+
+	let hsBuf = match ExpandLabel(prk.AsSlice(), LABEL_HS_KEY, transcriptHash.AsSlice(), AEAD_KEY_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeArr32(var prk)
+			return .Err(e)
+		}
+	}
+	let c2sBuf = match ExpandLabel(prk.AsSlice(), LABEL_C2S_KEY, transcriptHash.AsSlice(), AEAD_KEY_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(hsBuf)
+			ZeroizeArr32(var prk)
+			return .Err(e)
+		}
+	}
+	let s2cBuf = match ExpandLabel(prk.AsSlice(), LABEL_S2C_KEY, transcriptHash.AsSlice(), AEAD_KEY_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(hsBuf)
+			ZeroizeList(c2sBuf)
+			ZeroizeArr32(var prk)
+			return .Err(e)
+		}
+	}
+	let ivBuf = match ExpandLabel(prk.AsSlice(), LABEL_BASE_IV, transcriptHash.AsSlice(), 2 * AEAD_NONCE_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(hsBuf)
+			ZeroizeList(c2sBuf)
+			ZeroizeList(s2cBuf)
+			ZeroizeArr32(var prk)
+			return .Err(e)
+		}
+	}
+	let resumeBuf = match ExpandLabel(prk.AsSlice(), LABEL_RESUME_PSK, transcriptHash.AsSlice(), AEAD_KEY_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(hsBuf)
+			ZeroizeList(c2sBuf)
+			ZeroizeList(s2cBuf)
+			ZeroizeList(ivBuf)
+			ZeroizeArr32(var prk)
+			return .Err(e)
+		}
+	}
+	ZeroizeArr32(var prk)
+
+	let keys = SessionKeys{
+		hsKey: SliceToArr32(hsBuf.AsSlice(), 0)
+		c2sKey: SliceToArr32(c2sBuf.AsSlice(), 0)
+		s2cKey: SliceToArr32(s2cBuf.AsSlice(), 0)
+		c2sBaseIV: SliceToArr12(ivBuf.AsSlice(), 0)
+		s2cBaseIV: SliceToArr12(ivBuf.AsSlice(), AEAD_NONCE_LEN)
+		resumePSK: SliceToArr32(resumeBuf.AsSlice(), 0)
+	}
+	ZeroizeList(hsBuf)
+	ZeroizeList(c2sBuf)
+	ZeroizeList(s2cBuf)
+	ZeroizeList(ivBuf)
+	ZeroizeList(resumeBuf)
+	.Ok(keys)
+}
+
+/// Isolated 0-RTT early-data keys (`KeyEpoch = 0x0000`).
+pub struct EarlyKeys {
+	pub c2sKey: Array[U8, 32]
+	pub baseIV: Array[U8, 12]
+}
+
+def EarlyKeys {
+	pub fun Zero(var self) {
+		ZeroizeArr32(var self.c2sKey)
+		ZeroizeArr12(var self.baseIV)
+	}
+}
+
+/// Derives isolated 0-RTT client->server early-data keys from `resumePSK` and `clientNonce`.
+pub fun DeriveEarlyKeys(resumePSK: Array[U8, 32], clientNonce: Array[U8, 16]) -> EarlyKeys ! ProtoError {
+	let keyBuf = try ExpandLabel(resumePSK.AsSlice(), LABEL_EARLY_C2S_KEY, clientNonce.AsSlice(), AEAD_KEY_LEN)
+	let ivBuf = match ExpandLabel(resumePSK.AsSlice(), LABEL_EARLY_BASE_IV, clientNonce.AsSlice(), AEAD_NONCE_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(keyBuf)
+			return .Err(e)
+		}
+	}
+	let ek = EarlyKeys{
+		c2sKey: SliceToArr32(keyBuf.AsSlice(), 0)
+		baseIV: SliceToArr12(ivBuf.AsSlice(), 0)
+	}
+	ZeroizeList(keyBuf)
+	ZeroizeList(ivBuf)
+	.Ok(ek)
+}
+
+/// Encodes the 96-bit AEAD nonce:
+/// `(KeyEpoch(2B BE) || Direction(1B) || ChannelKind(1B) || FrameSeq(8B BE)) XOR BaseIV(12B)`
+pub fun EncodeAEADNonce(baseIV: Array[U8, 12], epoch: U16, dir: U8, channelKind: U8, frameSeq: U64) -> Array[U8, 12] {
+	var out: Array[U8, 12] = Array.Zero()
+	out[0] = (((epoch >> 8u16) & 0xFFu16) as U8) ^ baseIV[0]
+	out[1] = ((epoch & 0xFFu16) as U8) ^ baseIV[1]
+	out[2] = dir ^ baseIV[2]
+	out[3] = channelKind ^ baseIV[3]
+	out[4] = (((frameSeq >> 56u64) & 0xFFu64) as U8) ^ baseIV[4]
+	out[5] = (((frameSeq >> 48u64) & 0xFFu64) as U8) ^ baseIV[5]
+	out[6] = (((frameSeq >> 40u64) & 0xFFu64) as U8) ^ baseIV[6]
+	out[7] = (((frameSeq >> 32u64) & 0xFFu64) as U8) ^ baseIV[7]
+	out[8] = (((frameSeq >> 24u64) & 0xFFu64) as U8) ^ baseIV[8]
+	out[9] = (((frameSeq >> 16u64) & 0xFFu64) as U8) ^ baseIV[9]
+	out[10] = (((frameSeq >> 8u64) & 0xFFu64) as U8) ^ baseIV[10]
+	out[11] = ((frameSeq & 0xFFu64) as U8) ^ baseIV[11]
+	out
+}
+
+/// Cipher wrapper supporting AES-256-GCM (`0x01`) and ChaCha20-Poly1305 (`0x02`).
+pub enum AeadCipher {
+	Aes(crypto.AesGcm)
+	ChaCha(crypto.ChaCha20Poly1305)
+	Cleared
+}
+
+def AeadCipher {
+	/// Instantiates the negotiated v1 AEAD cipher.
+	pub fun New(suite: U8, key: Array[U8, 32]) -> AeadCipher ! ProtoError {
+		if suite == CIPHER_AES256_GCM {
+			let gcm = match crypto.AesGcm.New256(key.AsSlice()) {
+				.Ok(v) => v
+				.Err(e) => return .Err(ProtoError.New(.CryptoFailure, "breeze-mux: aes-256-gcm: ${e.ToString()}"))
+			}
+			return .Ok(.Aes(gcm))
+		}
+		if suite == CIPHER_CHACHA20_POLY1305 {
+			let cc = match crypto.ChaCha20Poly1305.New(key.AsSlice()) {
+				.Ok(v) => v
+				.Err(e) => return .Err(ProtoError.New(.CryptoFailure, "breeze-mux: chacha20-poly1305: ${e.ToString()}"))
+			}
+			return .Ok(.ChaCha(cc))
+		}
+		.Err(ProtoError.New(.UnsupportedCipher, "breeze-mux: unsupported cipher suite"))
+	}
+
+	pub fun IsActive(self) -> Bool {
+		match self {
+			.Cleared => false
+			_ => true
+		}
+	}
+
+	pub fun SealInto(self, dst: List[U8], nonce: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> Unit ! ProtoError {
+		match self {
+			.Aes(gcm) => match gcm.SealInto(dst, nonce, plaintext, aad) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ProtoError.New(.CryptoFailure, "breeze-mux: aead seal: ${e.ToString()}"))
+			}
+			.ChaCha(cc) => match cc.SealInto(dst, nonce, plaintext, aad) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ProtoError.New(.CryptoFailure, "breeze-mux: aead seal: ${e.ToString()}"))
+			}
+			.Cleared => .Err(ProtoError.New(.Closed, "breeze-mux: AEAD state closed"))
+		}
+	}
+
+	pub fun OpenInto(
+		self,
+		dst: List[U8],
+		nonce: Slice[U8],
+		ciphertextAndTag: Slice[U8],
+		aad: Slice[U8],
+	) -> Unit ! ProtoError {
+		match self {
+			.Aes(gcm) => match gcm.OpenInto(dst, nonce, ciphertextAndTag, aad) {
+				.Ok(_) => .Ok(.())
+				.Err(_) => .Err(ProtoError.New(.RecordAuthFailed, "breeze-mux: AEAD record authentication failed"))
+			}
+			.ChaCha(cc) => match cc.OpenInto(dst, nonce, ciphertextAndTag, aad) {
+				.Ok(_) => .Ok(.())
+				.Err(_) => .Err(ProtoError.New(.RecordAuthFailed, "breeze-mux: AEAD record authentication failed"))
+			}
+			.Cleared => .Err(ProtoError.New(.Closed, "breeze-mux: AEAD state closed"))
+		}
+	}
+
+	pub fun Seal(self, nonce: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> List[U8] ! ProtoError {
+		let out = List[U8].WithCapacity(plaintext.Len() + AEAD_TAG_LEN)
+		try self.SealInto(out, nonce, plaintext, aad)
+		.Ok(out)
+	}
+
+	pub fun Open(self, nonce: Slice[U8], ciphertextAndTag: Slice[U8], aad: Slice[U8]) -> List[U8] ! ProtoError {
+		let cap = if ciphertextAndTag.Len() > AEAD_TAG_LEN {
+			ciphertextAndTag.Len() - AEAD_TAG_LEN
+		} else {
+			0
+		}
+		let out = List[U8].WithCapacity(cap)
+		try self.OpenInto(out, nonce, ciphertextAndTag, aad)
+		.Ok(out)
+	}
+
+	pub fun Zeroize(var self) {
+		match *self {
+			.Aes(gcm) => {
+				var g = gcm
+				g.Zeroize()
+			}
+			.ChaCha(cc) => {
+				var c = cc
+				c.Zeroize()
+			}
+			.Cleared => {}
+		}
+		*self = AeadCipher.Cleared
+	}
+}
+
+/// Maintains one directional AEAD key, base IV, epoch, and strictly monotonic FrameSeq
+/// with fail-closed 2^48 rekey enforcement.
+pub struct AEADDirectionState {
+	suite: U8
+	cipher: AeadCipher
+	baseIV: Array[U8, 12]
+	noncePrefix: Array[U8, 4]
+	baseIVLo: U64
+	epoch: U16
+	dir: U8
+	channelKind: U8
+	seq: U64
+}
+
+def AEADDirectionState {
+	/// Constructs a directional AEAD record state.
+	pub fun New(
+		suite: U8,
+		key: Array[U8, 32],
+		baseIV: Array[U8, 12],
+		epoch: U16,
+		dir: U8,
+		channelKind: U8,
+	) -> AEADDirectionState ! ProtoError {
+		let cipher = try AeadCipher.New(suite, key)
+		var prefix: Array[U8, 4] = Array.Zero()
+		prefix[0] = (((epoch >> 8u16) & 0xFFu16) as U8) ^ baseIV[0]
+		prefix[1] = ((epoch & 0xFFu16) as U8) ^ baseIV[1]
+		prefix[2] = dir ^ baseIV[2]
+		prefix[3] = channelKind ^ baseIV[3]
+		let ivLo = ReadU64BE(baseIV.AsSlice(), 4)
+		.Ok(AEADDirectionState{
+			suite: suite
+			cipher: cipher
+			baseIV: baseIV
+			noncePrefix: prefix
+			baseIVLo: ivLo
+			epoch: epoch
+			dir: dir
+			channelKind: channelKind
+			seq: 0u64
+		})
+	}
+
+	/// Returns an inert cleared state placeholder.
+	pub fun Cleared() -> AEADDirectionState {
+		AEADDirectionState{
+			suite: 0u8
+			cipher: .Cleared
+			baseIV: Array.Zero()
+			noncePrefix: Array.Zero()
+			baseIVLo: 0u64
+			epoch: 0u16
+			dir: 0u8
+			channelKind: 0u8
+			seq: 0u64
+		}
+	}
+
+	pub fun IsActive(self) -> Bool {
+		self.cipher.IsActive()
+	}
+
+	/// Encodes the next monotonic 96-bit nonce and advances `seq`, failing closed
+	/// with `ProtoErrorKind.RekeyRequired` once `seq >= 2^48`.
+	pub fun NextNonce(var self) -> Array[U8, 12] ! ProtoError {
+		if !self.cipher.IsActive() {
+			return .Err(ProtoError.New(.Closed, "breeze-mux: AEAD state closed"))
+		}
+		if self.seq >= REKEY_FRAME_LIMIT {
+			return .Err(ProtoError.New(.RekeyRequired, "breeze-mux: 2^48 AEAD frame limit reached, rekey required"))
+		}
+		var out: Array[U8, 12] = Array.Zero()
+		out[0] = self.noncePrefix[0]
+		out[1] = self.noncePrefix[1]
+		out[2] = self.noncePrefix[2]
+		out[3] = self.noncePrefix[3]
+		let x = self.seq ^ self.baseIVLo
+		out[4] = ((x >> 56u64) & 0xFFu64) as U8
+		out[5] = ((x >> 48u64) & 0xFFu64) as U8
+		out[6] = ((x >> 40u64) & 0xFFu64) as U8
+		out[7] = ((x >> 32u64) & 0xFFu64) as U8
+		out[8] = ((x >> 24u64) & 0xFFu64) as U8
+		out[9] = ((x >> 16u64) & 0xFFu64) as U8
+		out[10] = ((x >> 8u64) & 0xFFu64) as U8
+		out[11] = (x & 0xFFu64) as U8
+		self.seq += 1u64
+		.Ok(out)
+	}
+
+	/// Seals `plaintext` with `aad` using the next monotonic nonce, appending `ciphertext || tag` into `dst`.
+	pub fun SealNextInto(var self, dst: List[U8], plaintext: Slice[U8], aad: Slice[U8]) -> Unit ! ProtoError {
+		var nonce = try self.NextNonce()
+		let res = self.cipher.SealInto(dst, nonce.AsSlice(), plaintext, aad)
+		ZeroizeArr12(var nonce)
+		res
+	}
+
+	/// Opens `ciphertextAndTag` with `aad` using the next monotonic nonce, appending plaintext into `dst`.
+	pub fun OpenNextInto(var self, dst: List[U8], ciphertextAndTag: Slice[U8], aad: Slice[U8]) -> Unit ! ProtoError {
+		var nonce = try self.NextNonce()
+		let res = self.cipher.OpenInto(dst, nonce.AsSlice(), ciphertextAndTag, aad)
+		ZeroizeArr12(var nonce)
+		res
+	}
+
+	/// Seals `plaintext` with `aad` using the next monotonic nonce.
+	pub fun SealNext(var self, plaintext: Slice[U8], aad: Slice[U8]) -> List[U8] ! ProtoError {
+		let out = List[U8].WithCapacity(plaintext.Len() + AEAD_TAG_LEN)
+		try self.SealNextInto(out, plaintext, aad)
+		.Ok(out)
+	}
+
+	/// Opens `ciphertextAndTag` with `aad` using the next monotonic nonce.
+	pub fun OpenNext(var self, ciphertextAndTag: Slice[U8], aad: Slice[U8]) -> List[U8] ! ProtoError {
+		let cap = if ciphertextAndTag.Len() > AEAD_TAG_LEN {
+			ciphertextAndTag.Len() - AEAD_TAG_LEN
+		} else {
+			0
+		}
+		let out = List[U8].WithCapacity(cap)
+		try self.OpenNextInto(out, ciphertextAndTag, aad)
+		.Ok(out)
+	}
+
+	pub fun Suite(self) -> U8 {
+		self.suite
+	}
+
+	pub fun Epoch(self) -> U16 {
+		self.epoch
+	}
+
+	pub fun Seq(self) -> U64 {
+		self.seq
+	}
+
+	/// Reports whether `FrameSeq` has crossed the 2^47 proactive rekey warning mark.
+	pub fun NeedsRekeyWarn(self) -> Bool {
+		self.cipher.IsActive() && self.seq >= REKEY_WARN_THRESHOLD
+	}
+
+	/// Overrides `FrameSeq` for deterministic boundary testing (e.g. 2^47 and 2^48).
+	pub fun SetSeqForTest(var self, seq: U64) {
+		self.seq = seq
+	}
+
+	/// Scrubs BaseIV, nonce prefix, and cipher key schedule.
+	pub fun Zero(var self) {
+		ZeroizeArr12(var self.baseIV)
+		var i: I64 = 0
+		for i < 4 {
+			self.noncePrefix[i] = 0u8
+			i += 1
+		}
+		self.baseIVLo = 0u64
+		self.cipher.Zeroize()
+	}
+}

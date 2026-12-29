@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  LIN_VERSION: "0.22.0-rc.1"
+
+jobs:
+  check:
+    name: Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Configure git line endings (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Install Lin ${{ env.LIN_VERSION }} (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION="$LIN_VERSION" curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+          echo "LIN_HOME=$HOME/.lin" >> "$GITHUB_ENV"
+
+      - name: Install Lin ${{ env.LIN_VERSION }} (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:LIN_NO_MODIFY_PATH = "1"
+          $env:LIN_VERSION = "${{ env.LIN_VERSION }}"
+          irm https://linlang-dev.github.io/lin/install.ps1 | iex
+          "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "LIN_HOME=$HOME\.lin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify toolchain
+        run: lin --version
+
+      - name: Fetch, format, check, and test all 6 crates (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for crate in tools crates/wire crates/router crates/breeze_proto crates/daemon crates/ffi_sdk; do
+            echo "=== ${crate} ==="
+            (
+              cd "${crate}"
+              lin fetch .
+              lin fmt --check .
+              lin check --deny-warnings --include-tests .
+              lin test --no-cache .
+              if [[ "${RUNNER_OS}" == "Linux" ]]; then
+                lin test --no-cache --race .
+              fi
+            )
+          done
+
+      - name: Fetch, format, check, and test all 6 crates (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $crates = @("tools", "crates/wire", "crates/router", "crates/breeze_proto", "crates/daemon", "crates/ffi_sdk")
+          foreach ($crate in $crates) {
+            Write-Host "=== $crate ==="
+            Push-Location $crate
+            try {
+              lin fetch .
+              lin fmt --check .
+              lin check --deny-warnings --include-tests .
+              lin test --no-cache .
+            } finally {
+              Pop-Location
+            }
+          }
+
+      - name: OSS release policy gate (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd tools && lin run . -- --release-oss ..)
+
+      - name: OSS release policy gate (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Push-Location tools
+          try {
+            lin run . -- --release-oss ..
+          } finally {
+            Pop-Location
+          }

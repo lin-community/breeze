@@ -1,0 +1,419 @@
+//! Trojan protocol wire codecs (TCP/UDP-associate request header, UDP packet framing, constant-time auth lookup).
+
+import hmac
+import std.crypto as scrypto
+
+/// Fixed 56-byte lowercase ASCII hex SHA-224 password hash length.
+pub const TROJAN_HASH_LEN: I64 = 56
+
+/// Trojan request command bytes.
+pub const TROJAN_CMD_CONNECT: U8 = 0x01u8
+pub const TROJAN_CMD_UDP_ASSOCIATE: U8 = 0x03u8
+
+/// Strict pre-allocation wire bounds for Trojan headers and UDP packets.
+pub const TROJAN_MIN_HEADER_LEN: I64 = 68
+pub const TROJAN_MAX_HEADER_LEN: I64 = 320
+pub const TROJAN_MAX_UDP_PAYLOAD_LEN: I64 = 65507
+pub const TROJAN_MAX_UDP_HEADER_LEN: I64 = 263
+
+/// Streaming classification state for incremental Trojan header inspection.
+pub enum TrojanParseState {
+	Complete
+	Incomplete
+	Invalid
+}
+
+/// Decoded Trojan connection request header (`hash(56) + CRLF + CMD + TargetAddr + CRLF`).
+pub struct TrojanRequestHeader {
+	pub hash: Array[U8, 56]
+	pub command: U8
+	pub addr: TargetAddr
+	pub consumed: I64
+}
+
+def TrojanRequestHeader {
+	/// Securely zeroes the 56-byte password hash in memory.
+	pub fun Zeroize(var self) {
+		scrypto.Zeroize(self.hash.AsSlice())
+	}
+}
+
+/// Result of incrementally classifying a Trojan header prefix buffer.
+pub struct TrojanClassifyResult {
+	pub state: TrojanParseState
+	pub header: Option[TrojanRequestHeader]
+	pub err: Option[WireError]
+}
+
+/// Decoded Trojan UDP-over-stream packet header (`TargetAddr + u16be len + CRLF + payload`).
+pub struct TrojanUdpPacket {
+	pub addr: TargetAddr
+	pub payloadLen: U16
+	pub payloadOffset: I64
+	pub totalLen: I64
+}
+
+def TrojanUdpPacket {
+	/// Returns the zero-copy payload sub-slice from the original `raw` stream slice.
+	pub fun PayloadSlice(self, raw: Slice[U8]) -> Slice[U8] {
+		raw[self.payloadOffset..self.payloadOffset + self.payloadLen as I64]
+	}
+}
+
+/// A registered Trojan user entry holding a 56-byte lowercase hex SHA-224 password hash.
+pub struct TrojanUser {
+	pub id: String
+	pub hash: Array[U8, 56]
+}
+
+/// Constant-time Trojan password hash lookup table (full scan without early exit).
+pub struct TrojanAuthTable {
+	users: List[TrojanUser]
+}
+
+def TrojanAuthTable {
+	/// Creates an empty Trojan authentication table.
+	pub fun New() -> TrojanAuthTable {
+		TrojanAuthTable{ users: [] }
+	}
+
+	/// Returns the number of registered users.
+	pub fun Len(self) -> I64 {
+		self.users.Len()
+	}
+
+	/// Registers a user by plaintext password (hashes immediately with SHA-224 hex).
+	pub fun AddPassword(var self, id: String, password: String) {
+		let h = TrojanHashPassword(password)
+		self.users.Push(TrojanUser{ id: id; hash: h })
+	}
+
+	/// Registers a user by precomputed 56-byte lowercase hex SHA-224 hash.
+	pub fun AddHash(var self, id: String, hash: Array[U8, 56]) -> Unit ! WireError {
+		if !IsLowerHexBytes(hash.AsSlice()) {
+			return .Err(WireError.New(.InvalidAuth, "trojan: invalid 56-byte lowercase hex hash"))
+		}
+		self.users.Push(TrojanUser{ id: id; hash: hash })
+		.Ok(.())
+	}
+
+	/// Looks up `candidate` across every registered user in constant time (no early return).
+	pub fun Lookup(self, candidate: Array[U8, 56]) -> Option[String] {
+		var matchedIdx: I64 = -1
+		var i: I64 = 0
+		for i < self.users.Len() {
+			if scrypto.ConstantTimeEq(self.users[i].hash.AsSlice(), candidate.AsSlice()) {
+				matchedIdx = i
+			}
+			i += 1
+		}
+		if matchedIdx >= 0 {
+			return .Some(self.users[matchedIdx].id)
+		}
+		.None
+	}
+
+	/// Securely zeroes all stored password hashes and clears the table.
+	pub fun Zeroize(var self) {
+		var i: I64 = 0
+		for i < self.users.Len() {
+			let u = self.users[i]
+			scrypto.Zeroize(u.hash.AsSlice())
+			self.users.Set(i, u)
+			i += 1
+		}
+		self.users = []
+	}
+}
+
+/// Computes the canonical 56-byte lowercase ASCII hex SHA-224 Trojan hash of `password`.
+pub fun TrojanHashPassword(password: String) -> Array[U8, 56] {
+	TrojanHashPasswordBytes(password.Bytes())
+}
+
+/// Computes the canonical 56-byte lowercase ASCII hex SHA-224 Trojan hash of raw bytes.
+pub fun TrojanHashPasswordBytes(password: Slice[U8]) -> Array[U8, 56] {
+	let hexStr = hmac.Sha224Hex(SliceToList(password))
+	let hb = hexStr.Bytes()
+	var out: Array[U8, 56] = Array.Zero()
+	var i: I64 = 0
+	for i < TROJAN_HASH_LEN && i < hb.Len() {
+		out[i] = hb[i]
+		i += 1
+	}
+	out
+}
+
+/// Reports whether `b` is non-empty and every byte is a lowercase ASCII hex digit (`0-9`, `a-f`).
+pub fun IsLowerHexBytes(b: Slice[U8]) -> Bool {
+	if b.Len() == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < b.Len() {
+		if !IsLowerHexByte(b[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun IsLowerHexByte(c: U8) -> Bool {
+	(c >= 0x30u8 && c <= 0x39u8) || (c >= 0x61u8 && c <= 0x66u8)
+}
+
+/// Incrementally classifies a streaming prefix buffer as a Trojan header:
+/// - `Complete` when a full valid header is decoded (`header` is `.Some(...)`).
+/// - `Incomplete` when `raw` is a valid prefix awaiting more bytes.
+/// - `Invalid` immediately upon the first invalid byte so non-Trojan probes can fall back fast.
+pub fun ClassifyTrojanHeader(raw: Slice[U8]) -> TrojanClassifyResult {
+	let n = raw.Len()
+	if n == 0 {
+		return TrojanClassifyResult{ state: .Incomplete; header: .None; err: .None }
+	}
+
+	// 1. Validate 56-byte lowercase hex password hash prefix [0..56).
+	let hexEnd = if n < TROJAN_HASH_LEN {
+		n
+	} else {
+		TROJAN_HASH_LEN
+	}
+	var i: I64 = 0
+	for i < hexEnd {
+		if !IsLowerHexByte(raw[i]) {
+			return TrojanClassifyResult{
+				state: .Invalid
+				header: .None
+				err: .Some(WireError.New(.InvalidAuth, "trojan: invalid lowercase hex password hash"))
+			}
+		}
+		i += 1
+	}
+	if n < TROJAN_HASH_LEN {
+		return TrojanClassifyResult{ state: .Incomplete; header: .None; err: .None }
+	}
+
+	// 2. Validate first CRLF [56..58).
+	if n == TROJAN_HASH_LEN {
+		return TrojanClassifyResult{ state: .Incomplete; header: .None; err: .None }
+	}
+	if raw[TROJAN_HASH_LEN] != 0x0Du8 {
+		return TrojanClassifyResult{
+			state: .Invalid
+			header: .None
+			err: .Some(WireError.New(.InvalidCrlf, "trojan: expected CR after password hash"))
+		}
+	}
+	if n == TROJAN_HASH_LEN + 1 {
+		return TrojanClassifyResult{ state: .Incomplete; header: .None; err: .None }
+	}
+	if raw[TROJAN_HASH_LEN + 1] != 0x0Au8 {
+		return TrojanClassifyResult{
+			state: .Invalid
+			header: .None
+			err: .Some(WireError.New(.InvalidCrlf, "trojan: expected LF after password hash"))
+		}
+	}
+
+	// 3. Validate command byte at offset 58.
+	let cmdOff = TROJAN_HASH_LEN + 2
+	if n <= cmdOff {
+		return TrojanClassifyResult{ state: .Incomplete; header: .None; err: .None }
+	}
+	let cmd = raw[cmdOff]
+	if cmd != TROJAN_CMD_CONNECT && cmd != TROJAN_CMD_UDP_ASSOCIATE {
+		return TrojanClassifyResult{
+			state: .Invalid
+			header: .None
+			err: .Some(WireError.New(.UnsupportedCommand, "trojan: unsupported command"))
+		}
+	}
+
+	// 4. Validate ATYP / ADDR / PORT starting at offset 59.
+	let atypOff = cmdOff + 1
+	if n <= atypOff {
+		return TrojanClassifyResult{ state: .Incomplete; header: .None; err: .None }
+	}
+	var addrLen: I64 = 0
+	let atyp = raw[atypOff]
+	if atyp == ATYP_IPV4 {
+		addrLen = 7
+	} else if atyp == ATYP_IPV6 {
+		addrLen = 19
+	} else if atyp == ATYP_DOMAIN {
+		if n <= atypOff + 1 {
+			return TrojanClassifyResult{ state: .Incomplete; header: .None; err: .None }
+		}
+		let dLen = raw[atypOff + 1] as I64
+		if dLen == 0 || dLen > MAX_DOMAIN_LEN {
+			return TrojanClassifyResult{
+				state: .Invalid
+				header: .None
+				err: .Some(WireError.New(.InvalidDomain, "trojan: invalid domain length"))
+			}
+		}
+		let domStart = atypOff + 2
+		let domAvail = if n < domStart + dLen {
+			n
+		} else {
+			domStart + dLen
+		}
+		match ValidateDomainPrefix(raw[domStart..domAvail]) {
+			.Ok(_) => {}
+			.Err(e) => return TrojanClassifyResult{ state: .Invalid; header: .None; err: .Some(e) }
+		}
+		addrLen = 4 + dLen
+	} else {
+		return TrojanClassifyResult{
+			state: .Invalid
+			header: .None
+			err: .Some(WireError.New(.UnsupportedAddrType, "trojan: unsupported address type"))
+		}
+	}
+
+	let crlfOff = atypOff + addrLen
+	let totalLen = crlfOff + 2
+	if totalLen > TROJAN_MAX_HEADER_LEN {
+		return TrojanClassifyResult{
+			state: .Invalid
+			header: .None
+			err: .Some(WireError.New(.Oversized, "trojan: header exceeds 320 bytes"))
+		}
+	}
+	if n < totalLen {
+		if n == crlfOff + 1 && raw[crlfOff] != 0x0Du8 {
+			return TrojanClassifyResult{
+				state: .Invalid
+				header: .None
+				err: .Some(WireError.New(.InvalidCrlf, "trojan: expected trailing CR"))
+			}
+		}
+		return TrojanClassifyResult{ state: .Incomplete; header: .None; err: .None }
+	}
+	if raw[crlfOff] != 0x0Du8 || raw[crlfOff + 1] != 0x0Au8 {
+		return TrojanClassifyResult{
+			state: .Invalid
+			header: .None
+			err: .Some(WireError.New(.InvalidCrlf, "trojan: invalid trailing CRLF"))
+		}
+	}
+
+	let decAddr = match DecodeTargetAddr(raw[atypOff..crlfOff]) {
+		.Ok(v) => v
+		.Err(e) => return TrojanClassifyResult{ state: .Invalid; header: .None; err: .Some(e) }
+	}
+	if decAddr.consumed != addrLen {
+		return TrojanClassifyResult{
+			state: .Invalid
+			header: .None
+			err: .Some(WireError.New(.Truncated, "trojan: address length mismatch"))
+		}
+	}
+
+	var hash: Array[U8, 56] = Array.Zero()
+	i = 0
+	for i < TROJAN_HASH_LEN {
+		hash[i] = raw[i]
+		i += 1
+	}
+	TrojanClassifyResult{
+		state: .Complete
+		header: .Some(TrojanRequestHeader{
+			hash: hash
+			command: cmd
+			addr: decAddr.addr
+			consumed: totalLen
+		})
+		err: .None
+	}
+}
+
+/// Decodes a complete Trojan request header from `raw`.
+pub fun DecodeTrojanRequestHeader(raw: Slice[U8]) -> TrojanRequestHeader ! WireError {
+	let res = ClassifyTrojanHeader(raw)
+	match res.state {
+		.Complete => match res.header {
+			.Some(h) => .Ok(h)
+			.None => .Err(WireError.New(.InvalidHeader, "trojan: missing header"))
+		}
+		.Incomplete => .Err(WireError.New(.Truncated, "trojan: truncated request header"))
+		.Invalid => match res.err {
+			.Some(e) => .Err(e)
+			.None => .Err(WireError.New(.InvalidHeader, "trojan: invalid request header"))
+		}
+	}
+}
+
+/// Encodes a Trojan request header (`hash(56) + CRLF + CMD + TargetAddr + CRLF`) into `dst`.
+pub fun EncodeTrojanRequestHeader(
+	dst: List[U8],
+	hash: Array[U8, 56],
+	command: U8,
+	addr: TargetAddr,
+) -> Unit ! WireError {
+	if !IsLowerHexBytes(hash.AsSlice()) {
+		return .Err(WireError.New(.InvalidAuth, "trojan: password hash must be 56 lowercase hex bytes"))
+	}
+	if command != TROJAN_CMD_CONNECT && command != TROJAN_CMD_UDP_ASSOCIATE {
+		return .Err(WireError.New(.UnsupportedCommand, "trojan: unsupported command"))
+	}
+	try addr.Validate()
+	dst.Reserve(TROJAN_HASH_LEN + 2 + 1 + addr.WireLen() + 2)
+	dst.AppendSlice(hash.AsSlice())
+	dst.Push(0x0Du8)
+	dst.Push(0x0Au8)
+	dst.Push(command)
+	try EncodeTargetAddr(dst, addr)
+	dst.Push(0x0Du8)
+	dst.Push(0x0Au8)
+	.Ok(.())
+}
+
+/// Encodes a Trojan UDP-over-stream packet header (`TargetAddr + u16be payloadLen + CRLF`) into `dst`.
+pub fun EncodeTrojanUdpHeader(dst: List[U8], addr: TargetAddr, payloadLen: I64) -> Unit ! WireError {
+	if payloadLen < 0 || payloadLen > TROJAN_MAX_UDP_PAYLOAD_LEN {
+		return .Err(WireError.New(.Oversized, "trojan: UDP payload length out of range 0..65507"))
+	}
+	try addr.Validate()
+	dst.Reserve(addr.WireLen() + 4)
+	try EncodeTargetAddr(dst, addr)
+	AppendU16BE(dst, payloadLen as U16)
+	dst.Push(0x0Du8)
+	dst.Push(0x0Au8)
+	.Ok(.())
+}
+
+/// Encodes a complete Trojan UDP-over-stream packet (`TargetAddr + u16be len + CRLF + payload`) into `dst`.
+pub fun EncodeTrojanUdpPacket(dst: List[U8], addr: TargetAddr, payload: Slice[U8]) -> Unit ! WireError {
+	try EncodeTrojanUdpHeader(dst, addr, payload.Len())
+	dst.AppendSlice(payload)
+	.Ok(.())
+}
+
+/// Decodes a Trojan UDP-over-stream packet (`TargetAddr + u16be len + CRLF + payload`) from `raw`.
+pub fun DecodeTrojanUdpPacket(raw: Slice[U8]) -> TrojanUdpPacket ! WireError {
+	let decAddr = try DecodeTargetAddr(raw)
+	let metaOff = decAddr.consumed
+	if raw.Len() < metaOff + 4 {
+		return .Err(WireError.New(.Truncated, "trojan: truncated UDP length or CRLF"))
+	}
+	let payloadLen = ReadU16BE(raw, metaOff)
+	if payloadLen as I64 > TROJAN_MAX_UDP_PAYLOAD_LEN {
+		return .Err(WireError.New(.Oversized, "trojan: UDP payload exceeds 65507 bytes"))
+	}
+	if raw[metaOff + 2] != 0x0Du8 || raw[metaOff + 3] != 0x0Au8 {
+		return .Err(WireError.New(.InvalidCrlf, "trojan: invalid UDP packet CRLF delimiter"))
+	}
+	let payloadOff = metaOff + 4
+	let totalLen = payloadOff + payloadLen as I64
+	if raw.Len() < totalLen {
+		return .Err(WireError.New(.Truncated, "trojan: truncated UDP payload"))
+	}
+	.Ok(TrojanUdpPacket{
+		addr: decAddr.addr
+		payloadLen: payloadLen
+		payloadOffset: payloadOff
+		totalLen: totalLen
+	})
+}

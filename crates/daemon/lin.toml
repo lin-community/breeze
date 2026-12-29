@@ -1,0 +1,21 @@
+[package]
+name = "daemon"
+version = "0.1.0"
+lin = ">=0.22.0-rc.1"
+entry = "src"
+description = "breeze (清风): pure-Lin multi-protocol proxy daemon (SOCKS5, HTTP CONNECT, Mixed, SS2022, Trojan) with smart-socket, tls, grpc H2RawStream, ws, and smux transports."
+description_zh = "breeze（清风）：纯 Lin 开源多协议代理守护进程（SOCKS5、HTTP CONNECT、Mixed、SS2022、Trojan），集成 smart-socket、tls、grpc H2RawStream、ws 与 smux 传输层。"
+license = "Apache-2.0"
+
+[dependencies]
+wire = { path = "../wire" }
+router = { path = "../router" }
+breeze_proto = { path = "../breeze_proto" }
+smart_socket = { package = "lin-community/smart-socket", version = ">=0.2.5" }
+"lin-community/tls" = ">=0.5.2"
+"lin-community/grpc" = ">=0.2.5"
+"lin-community/ws" = ">=0.5.3"
+"lin-community/smux" = ">=0.1.2"
+"lin-community/toml" = ">=0.2.2"
+"lin-community/yaml" = ">=0.2.2"
+"lin-community/uuid" = ">=0.1.5"

@@ -1,0 +1,1864 @@
+//! Live outbound dialers: Direct (enforcing `router.SsrfGuard`), Block, SOCKS5, HTTP CONNECT,
+//! SS2022 (`2022-blake3-*` + SIP023 EIH), and Trojan (over `tls@0.5.1`, `ws@0.5.3`, `grpc@0.2.5` `H2RawStream`, `smux@0.1.1`).
+
+import breeze_proto as bp
+import core.atomic
+import router
+import smux
+import std.crypto as scrypto
+import std.io
+import std.net
+import std.rand
+import std.time
+import tls
+import wire
+
+/// Optimal SIP022 TCP AEAD chunk size: 65,520 bytes (`4095 × 16B` AES-GCM aligned, `<= 0xFFFF`).
+pub const SS2022_RELAY_CHUNK_SIZE: I64 = 65_520
+
+struct PrecomputedSs2022Outbound {
+	method: wire.Ss2022Method
+	eihKeys: List[List[U8]]
+	leafPsk: List[U8]
+}
+
+struct UdpOutboundOps {
+	send: (wire.TargetAddr, Slice[U8]) -> Unit ! io.IoError
+	close: () -> Unit
+}
+
+/// Active per-association outbound UDP relay session (`socks5`, `ss2022`, or `trojan`).
+pub struct UdpOutboundSession {
+	ops: ^UdpOutboundOps
+}
+
+def UdpOutboundSession {
+	/// Sends one UDP datagram addressed to `target` through this outbound session.
+	pub fun Send(self, target: wire.TargetAddr, payload: Slice[U8]) -> Unit ! io.IoError {
+		let fn = (*self.ops).send
+		fn(target, payload)
+	}
+
+	/// Closes the outbound UDP session and terminates any associated control streams/sockets (idempotent).
+	pub fun Close(self) {
+		let fn = (*self.ops).close
+		fn()
+	}
+}
+
+/// Registry of configured outbounds, pre-parsed TLS/credential state, SSRF guard, and shared `smux` sessions.
+pub struct OutboundRegistry {
+	outbounds: Map[String, OutboundConfig]
+	tlsConfigs: Map[String, tls.TlsClientConfig]
+	trojanHashes: Map[String, Array[U8, 56]]
+	ss2022Keys: Map[String, PrecomputedSs2022Outbound]
+	ssrfGuard: router.SsrfGuard
+	limits: LimitsConfig
+	smuxPool: Mutex[Map[String, smux.SmuxSession]]
+	breezeMuxPool: Mutex[Map[String, BreezeMuxSession]]
+	breezeTickets: bp.TicketStore
+}
+
+def OutboundRegistry {
+	/// Builds an `OutboundRegistry` from `RelayConfig`, precomputing TLS CA roots, Trojan SHA-224 hashes,
+	/// and decoded SS2022 PSK chains once to eliminate per-connection disk I/O and key parsing.
+	pub fun FromConfig(cfg: RelayConfig) -> OutboundRegistry {
+		let m: Map[String, OutboundConfig] = [:]
+		let tlsMap: Map[String, tls.TlsClientConfig] = [:]
+		let trojanMap: Map[String, Array[U8, 56]] = [:]
+		let ssMap: Map[String, PrecomputedSs2022Outbound] = [:]
+		for ob in cfg.outbounds {
+			m.Set(ob.tag, ob)
+			if ob.tls.enabled {
+				if let .Ok(tcfg) = BuildTlsClientConfig(ob.tls, ob.server, cfg.limits.handshakeTimeoutMs) {
+					tlsMap.Set(ob.tag, tcfg)
+				}
+			}
+			if ob.kind == "trojan" && ob.password.Len() > 0 {
+				trojanMap.Set(ob.tag, wire.TrojanHashPassword(ob.password))
+			}
+			if ob.kind == "ss2022" && ob.psk.Len() > 0 {
+				if let .Ok(method) = wire.Ss2022Method.FromName(ob.method) {
+					if let .Ok(chain) = ParseSs2022PskChain(ob.psk, method.KeyLen()) {
+						ssMap.Set(
+							ob.tag,
+							PrecomputedSs2022Outbound{ method: method; eihKeys: chain.0; leafPsk: chain.1 },
+						)
+					}
+				}
+			}
+		}
+		OutboundRegistry{
+			outbounds: m
+			tlsConfigs: tlsMap
+			trojanHashes: trojanMap
+			ss2022Keys: ssMap
+			ssrfGuard: cfg.BuildSsrfGuard()
+			limits: cfg.limits
+			smuxPool: Mutex[Map[String, smux.SmuxSession]].New([:])
+			breezeMuxPool: Mutex[Map[String, BreezeMuxSession]].New([:])
+			breezeTickets: bp.TicketStore.New(16)
+		}
+	}
+
+	/// Closes all pooled outbound `smux` and `breeze-mux` sessions.
+	pub fun Close(self) {
+		self.smuxPool.With { pool =>
+			for _, sess in *pool {
+				var s = sess
+				s.Close()
+			}
+			*pool = [:]
+		}
+		self.breezeMuxPool.With { pool =>
+			for _, sess in *pool {
+				sess.Close()
+			}
+			*pool = [:]
+		}
+		self.breezeTickets.Close()
+	}
+
+	/// Resolves `action` (`.Direct`, `.Block`, `.Proxy(tag)`) and dials `target`.
+	pub fun DialAction(
+		self,
+		action: router.RouteAction,
+		target: wire.TargetAddr,
+		initialPayload: Slice[U8],
+	) -> RelayStream ! io.IoError {
+		match action {
+			.Block => .Err(io.IoError.New(.PermissionDenied, "outbound: blocked by routing/SSRF policy"))
+			.Direct => self.DialDirect(target, initialPayload)
+			.Proxy(tag) => self.DialTag(tag, target, initialPayload)
+		}
+	}
+
+	/// Dials `target` via the named outbound `tag` (with built-in `"direct"` and `"block"` fallbacks).
+	pub fun DialTag(self, tag: String, target: wire.TargetAddr, initialPayload: Slice[U8]) -> RelayStream ! io.IoError {
+		let lower = AsciiLowerString(tag)
+		if lower == "block" || lower == "reject" {
+			return .Err(io.IoError.New(.PermissionDenied, "outbound: blocked"))
+		}
+		let cfgOpt = self.outbounds.Get(tag)
+		let ob = match cfgOpt {
+			.Some(c) => c
+			.None => {
+				if lower == "direct" {
+					return self.DialDirect(target, initialPayload)
+				}
+				return .Err(io.IoError.New(.InvalidInput, "outbound: unknown tag: " + tag))
+			}
+		}
+		if ob.kind == "direct" {
+			return self.DialDirect(target, initialPayload)
+		}
+		if ob.kind == "block" {
+			return .Err(io.IoError.New(.PermissionDenied, "outbound: blocked"))
+		}
+		if ob.kind == "socks5" {
+			return self.DialSocks5(ob, target, initialPayload)
+		}
+		if ob.kind == "http" {
+			return self.DialHttpConnect(ob, target, initialPayload)
+		}
+		if ob.kind == "ss2022" {
+			return self.DialSs2022(ob, target, initialPayload)
+		}
+		if ob.kind == "trojan" {
+			return self.DialTrojan(ob, target, initialPayload)
+		}
+		if ob.kind == "breeze-mux" {
+			return self.DialBreezeMux(ob, target, initialPayload)
+		}
+		.Err(io.IoError.New(.InvalidInput, "outbound: unsupported kind: " + ob.kind))
+	}
+
+	/// Opens a multiplexed `breeze-mux` stream over a pooled PQ-PFS session (with 0-RTT ticket resume).
+	fun DialBreezeMux(
+		self,
+		ob: OutboundConfig,
+		target: wire.TargetAddr,
+		initialPayload: Slice[U8],
+	) -> RelayStream ! io.IoError {
+		let existing: ?BreezeMuxSession = self.breezeMuxPool.With(pool => (*pool).Get(ob.tag))
+		if let .Some(sess) = existing {
+			if !sess.IsClosed() {
+				if let .Ok(st) = sess.OpenStream(target) {
+					let rs = st.IntoRelayStream()
+					if initialPayload.Len() > 0 {
+						try rs.WriteAll(initialPayload)
+					}
+					return .Ok(rs)
+				}
+			}
+			self.breezeMuxPool.With { pool =>
+				_ = (*pool).Delete(ob.tag)
+				.()
+			}
+		}
+		let transport = try self.DialProxyTransport(ob, b"")
+		let fresh = try DialBreezeMuxSessionOver(ob, transport, self.breezeTickets)
+		let prevOpt: ?BreezeMuxSession = self.breezeMuxPool.With { pool =>
+			let prev = (*pool).Get(ob.tag)
+			(*pool).Set(ob.tag, fresh)
+			prev
+		}
+		if let .Some(prev) = prevOpt {
+			if prev.IsClosed() {
+				prev.Close()
+			}
+		}
+		let st = try fresh.OpenStream(target)
+		let rs = st.IntoRelayStream()
+		if initialPayload.Len() > 0 {
+			try rs.WriteAll(initialPayload)
+		}
+		.Ok(rs)
+	}
+
+	/// Dials `target` directly over TCP while strictly enforcing `router.SsrfGuard` on every IP
+	/// (both IP literals and every DNS-resolved IP address).
+	pub fun DialDirect(self, target: wire.TargetAddr, initialPayload: Slice[U8]) -> RelayStream ! io.IoError {
+		let tcp = try DialTargetDirectWithSsrf(target, self.ssrfGuard, self.limits.dialTimeoutMs)
+		let stream = RelayStream.FromTcp(tcp)
+		if initialPayload.Len() > 0 {
+			try stream.WriteAll(initialPayload)
+		}
+		.Ok(stream)
+	}
+
+	/// Opens the underlying transport connection to a remote proxy server (TCP + optional TLS + optional WS/H2/Smux).
+	fun DialProxyTransport(self, ob: OutboundConfig, earlyData: Slice[U8]) -> RelayStream ! io.IoError {
+		if ob.transport.kind == "smux" {
+			let sess = try self.GetOrCreateSmuxSession(ob)
+			let st = match sess.OpenStream() {
+				.Ok(s) => s
+				.Err(_) => {
+					// Session died; drop and reconnect once.
+					self.DropSmuxSession(ob.tag)
+					let fresh = try self.GetOrCreateSmuxSession(ob)
+					match fresh.OpenStream() {
+						.Ok(s2) => s2
+						.Err(e2) => return .Err(io.IoError.New(.Other, "smux open stream failed: " + e2.ToString()))
+					}
+				}
+			}
+			let rs = RelayStream.FromSmuxStream(st)
+			if earlyData.Len() > 0 {
+				try rs.WriteAll(earlyData)
+			}
+			return .Ok(rs)
+		}
+		let base = try self.DialProxyBase(ob)
+		DialTransportOverlay(base, ob.transport, ob.server, ob.port, earlyData)
+	}
+
+	fun DialProxyBase(self, ob: OutboundConfig) -> RelayStream ! io.IoError {
+		let tcp = try DialTcpHostPort(ob.server, ob.port, self.limits.dialTimeoutMs)
+		if !ob.tls.enabled {
+			return .Ok(RelayStream.FromTcp(tcp))
+		}
+		let tlsCfg = match self.tlsConfigs.Get(ob.tag) {
+			.Some(cached) => cached
+			.None => match BuildTlsClientConfig(ob.tls, ob.server, self.limits.handshakeTimeoutMs) {
+				.Ok(c) => c
+				.Err(e) => {
+					var t = tcp
+					t.Close()
+					return .Err(io.IoError.New(.Other, e))
+				}
+			}
+		}
+		let sni = if tlsCfg.serverName.Len() > 0 {
+			tlsCfg.serverName
+		} else {
+			ob.server
+		}
+		var tlsStream = match tls.TlsClient.Handshake(tcp, sni, tlsCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				var t = tcp
+				t.Close()
+				return .Err(io.IoError.New(.Other, "tls client handshake failed: " + e))
+			}
+		}
+		RelayStream.FromCommunityTls(var tlsStream)
+	}
+
+	fun GetOrCreateSmuxSession(self, ob: OutboundConfig) -> smux.SmuxSession ! io.IoError {
+		let existing: ?smux.SmuxSession = self.smuxPool.With { pool =>
+			match (*pool).Get(ob.tag) {
+				.Some(s) => if !s.IsClosed() { .Some(s) } else { .None }
+				.None => .None
+			}
+		}
+		if let .Some(s) = existing {
+			return .Ok(s)
+		}
+		let base = try self.DialProxyBase(ob)
+		let fresh = try OpenSmuxClientSession(base, ob.transport.smuxVersion)
+		self.smuxPool.With { pool => (*pool).Set(ob.tag, fresh) }
+		.Ok(fresh)
+	}
+
+	fun DropSmuxSession(self, tag: String) {
+		self.smuxPool.With { pool =>
+			if let .Some(old) = (*pool).Get(tag) {
+				var s = old
+				s.Close()
+				_ = (*pool).Delete(tag)
+			}
+		}
+	}
+
+	/// Resolves the effective outbound kind (`"direct"`, `"block"`, `"socks5"`, `"http"`, `"ss2022"`, `"trojan"`, or `""`).
+	pub fun ResolveTagKind(self, tag: String) -> String {
+		let lower = AsciiLowerString(tag)
+		if lower == "block" || lower == "reject" {
+			return "block"
+		}
+		match self.outbounds.Get(tag) {
+			.Some(ob) => ob.kind
+			.None => if lower == "direct" { "direct" } else { "" }
+		}
+	}
+
+	/// Opens a proxied UDP outbound session for `tag` (`socks5`, `ss2022`, or `trojan`), delivering
+	/// inbound reply datagrams to `onReply`.
+	pub fun OpenUdpTag(
+		self,
+		tag: String,
+		targetHint: wire.TargetAddr,
+		onReply: UdpReplyHandler,
+	) -> UdpOutboundSession ! io.IoError {
+		let lower = AsciiLowerString(tag)
+		if lower == "block" || lower == "reject" {
+			return .Err(io.IoError.New(.PermissionDenied, "udp outbound: blocked"))
+		}
+		let ob = match self.outbounds.Get(tag) {
+			.Some(c) => c
+			.None => return .Err(io.IoError.New(.InvalidInput, "udp outbound: unknown tag: " + tag))
+		}
+		if ob.kind == "block" {
+			return .Err(io.IoError.New(.PermissionDenied, "udp outbound: blocked"))
+		}
+		if ob.kind == "socks5" {
+			return self.OpenSocks5Udp(ob, onReply)
+		}
+		if ob.kind == "ss2022" {
+			return self.OpenSs2022Udp(ob, onReply)
+		}
+		if ob.kind == "trojan" {
+			return self.OpenTrojanUdp(ob, targetHint, onReply)
+		}
+		.Err(io.IoError.New(.InvalidInput, "udp outbound: unsupported kind for UDP relay: " + ob.kind))
+	}
+
+	fun Socks5HandshakeAndCommand(
+		self,
+		stream: RelayStream,
+		ob: OutboundConfig,
+		cmd: U8,
+		target: wire.TargetAddr,
+	) -> wire.Socks5Reply ! io.IoError {
+		stream.SetReadTimeoutMs(self.limits.handshakeTimeoutMs)
+		stream.SetWriteTimeoutMs(self.limits.handshakeTimeoutMs)
+
+		let hasAuth = ob.username.Len() > 0 && ob.password.Len() > 0
+		let methods: List[U8] = if hasAuth {
+			[wire.SOCKS5_METHOD_USER_PASS, wire.SOCKS5_METHOD_NO_AUTH]
+		} else {
+			[wire.SOCKS5_METHOD_NO_AUTH]
+		}
+		let greet: List[U8] = []
+		if let .Err(e) = wire.EncodeSocks5Greeting(greet, methods.AsSlice()) {
+			return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		try stream.WriteAll(greet.AsSlice())
+		let selBuf = List[U8].WithCapacity(2)
+		try stream.ReadExact(selBuf, 2)
+		let chosen = match wire.DecodeSocks5MethodSelection(selBuf.AsSlice()) {
+			.Ok(m) => m
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		if chosen == wire.SOCKS5_METHOD_USER_PASS {
+			if !hasAuth {
+				return .Err(io.IoError.New(.PermissionDenied, "socks5 outbound: server requested auth but none configured"))
+			}
+			let authReq: List[U8] = []
+			if let .Err(e) = wire.EncodeSocks5UserPassRequest(authReq, ob.username.Bytes(), ob.password.Bytes()) {
+				return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+			}
+			try stream.WriteAll(authReq.AsSlice())
+			let authResp = List[U8].WithCapacity(2)
+			try stream.ReadExact(authResp, 2)
+			let status = match wire.DecodeSocks5UserPassReply(authResp.AsSlice()) {
+				.Ok(st) => st
+				.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if status != wire.SOCKS5_AUTH_SUCCESS {
+				return .Err(io.IoError.New(.PermissionDenied, "socks5 outbound: authentication rejected"))
+			}
+		} else if chosen != wire.SOCKS5_METHOD_NO_AUTH {
+			return .Err(io.IoError.New(.PermissionDenied, "socks5 outbound: no acceptable auth method"))
+		}
+
+		let req: List[U8] = []
+		if let .Err(e) = wire.EncodeSocks5Request(req, cmd, target) {
+			return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		try stream.WriteAll(req.AsSlice())
+
+		// Read SOCKS5 reply header (4 bytes + address + 2-byte port).
+		let repBuf = List[U8].WithCapacity(32)
+		try stream.ReadExact(repBuf, 4)
+		let atyp = repBuf[3]
+		var extraLen: I64 = 0
+		if atyp == wire.ATYP_IPV4 {
+			extraLen = 6
+		} else if atyp == wire.ATYP_IPV6 {
+			extraLen = 18
+		} else if atyp == wire.ATYP_DOMAIN {
+			try stream.ReadExact(repBuf, 1)
+			extraLen = repBuf[4] as I64 + 2
+		} else {
+			return .Err(io.IoError.New(.Other, "socks5 outbound: unsupported reply ATYP"))
+		}
+		try stream.ReadExact(repBuf, extraLen)
+		let reply = match wire.DecodeSocks5Reply(repBuf.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		if reply.replyCode != wire.SOCKS5_REP_SUCCEEDED {
+			return .Err(io.IoError.New(
+				.ConnectionRefused,
+				"socks5 outbound: command failed with code " + (reply.replyCode as I64).ToString(),
+			))
+		}
+		.Ok(reply)
+	}
+
+	fun DialSocks5(
+		self,
+		ob: OutboundConfig,
+		target: wire.TargetAddr,
+		initialPayload: Slice[U8],
+	) -> RelayStream ! io.IoError {
+		let stream = try self.DialProxyTransport(ob, b"")
+		if let .Err(e) = self.Socks5HandshakeAndCommand(stream, ob, wire.SOCKS5_CMD_CONNECT, target) {
+			stream.Close()
+			return .Err(e)
+		}
+		if initialPayload.Len() > 0 {
+			if let .Err(e) = stream.WriteAll(initialPayload) {
+				stream.Close()
+				return .Err(e)
+			}
+		}
+		.Ok(stream)
+	}
+
+	fun OpenSocks5Udp(self, ob: OutboundConfig, onReply: UdpReplyHandler) -> UdpOutboundSession ! io.IoError {
+		let ctrlStream = try self.DialProxyTransport(ob, b"")
+		let reply = match self.Socks5HandshakeAndCommand(ctrlStream, ob, wire.SOCKS5_CMD_UDP_ASSOCIATE, ZeroIpv4Target()) {
+			.Ok(r) => r
+			.Err(e) => {
+				ctrlStream.Close()
+				return .Err(e)
+			}
+		}
+		let relayAddr = match ResolveSocks5UdpRelayAddr(reply.bindAddr, ob.server) {
+			.Ok(a) => a
+			.Err(e) => {
+				ctrlStream.Close()
+				return .Err(e)
+			}
+		}
+		let bindIp = if relayAddr.ip.IsV6() {
+			net.IpAddr.UnspecifiedV6()
+		} else {
+			net.IpAddr.UnspecifiedV4()
+		}
+		var udpSock = match net.UdpSocket.Bind(net.SocketAddr.New(bindIp, 0u16)) {
+			.Ok(s) => s
+			.Err(e) => {
+				ctrlStream.Close()
+				return .Err(e)
+			}
+		}
+		udpSock.SetReadTimeout(time.Duration.FromMillis(500))
+
+		let closed = box atomic.Bool.New(false)
+		let sockCopy = udpSock
+		let ctrlCopy = ctrlStream
+		let closeFn = () => {
+			if !(*closed).Swap(true) {
+				var u = sockCopy
+				u.Close()
+				ctrlCopy.Close()
+			}
+		}
+
+		// Watch upstream SOCKS5 TCP control stream; server-initiated close tears down UDP socket.
+		let doneForCtrl = closed
+		let closeForCtrl = closeFn
+		_ = spawn {
+			ctrlCopy.SetReadTimeoutMs(0)
+			let sink = List[U8].WithCapacity(64)
+			for !(*doneForCtrl).Load() {
+				sink.Clear()
+				match ctrlCopy.Read(sink, 64) {
+					.Ok(n) => if n == 0 {
+						break
+					}
+					.Err(_) => break
+				}
+			}
+			closeForCtrl()
+		}
+
+		// Read RFC 1928 §7 UDP replies from upstream SOCKS5 relay via RecvFromBatch.
+		let doneForRecv = closed
+		let closeForRecv = closeFn
+		let recvSock = udpSock
+		_ = spawn {
+			var us = recvSock
+			let bufs = NewUdpBatchBuffers(UDP_RELAY_BATCH_SIZE)
+			let metas: List[net.UdpRecvMeta] = List[net.UdpRecvMeta].WithCapacity(UDP_RELAY_BATCH_SIZE)
+			for !(*doneForRecv).Load() {
+				metas.Clear()
+				match us.RecvFromBatch(bufs.AsSlice(), wire.SOCKS5_MAX_UDP_PACKET_LEN, metas) {
+					.Ok(cnt) => {
+						var i: I64 = 0
+						for i < cnt {
+							let meta = metas[i]
+							if meta.n > 0 {
+								let raw = bufs[i].AsSlice()[0..meta.n]
+								if let .Ok(dec) = wire.DecodeSocks5UdpPacket(raw) {
+									onReply(dec.addr, dec.PayloadSlice(raw))
+								}
+							}
+							i += 1
+						}
+						ResetUdpBatchBuffers(bufs, cnt)
+					}
+					.Err(e) => {
+						if e.kind == .TimedOut || e.kind == .WouldBlock || e.kind == .Interrupted {
+							continue
+						}
+						break
+					}
+				}
+			}
+			closeForRecv()
+		}
+
+		let sendSock = udpSock
+		let doneForSend = closed
+		.Ok(UdpOutboundSession{
+			ops: box UdpOutboundOps{
+				send: (target: wire.TargetAddr, payload: Slice[U8]) => {
+					if (*doneForSend).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "socks5 udp outbound: session closed"))
+					}
+					let enc = List[U8].WithCapacity(32 + payload.Len())
+					if let .Err(e) = wire.EncodeSocks5UdpPacket(enc, target, payload) {
+						return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+					}
+					var us = sendSock
+					_ = try us.SendTo(enc.AsSlice(), relayAddr)
+					.Ok(.())
+				}
+				close: closeFn
+			}
+		})
+	}
+
+	fun OpenSs2022Udp(self, ob: OutboundConfig, onReply: UdpReplyHandler) -> UdpOutboundSession ! io.IoError {
+		let method = match wire.Ss2022Method.FromName(ob.method) {
+			.Ok(m) => m
+			.Err(e) => return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		let pskChain = match ParseSs2022PskChain(ob.psk, method.KeyLen()) {
+			.Ok(p) => p
+			.Err(e) => return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		let eihKeys = pskChain.0
+		let leafPsk = pskChain.1
+		if eihKeys.Len() > 1 {
+			return .Err(io.IoError.New(.InvalidInput, "ss2022 udp outbound: multi-hop EIH > 1 not supported"))
+		}
+		let hasEih = eihKeys.Len() == 1
+		if hasEih && !method.SupportsEih() {
+			return .Err(io.IoError.New(.InvalidInput, "ss2022 udp outbound: cipher does not support EIH"))
+		}
+		let serverIPsk: List[U8] = if hasEih {
+			CloneListU8(eihKeys[0])
+		} else {
+			let emptyKey: List[U8] = []
+			emptyKey
+		}
+
+		let serverAddr = try ResolveHostPortUdp(ob.server, ob.port)
+		let bindIp = if serverAddr.ip.IsV6() {
+			net.IpAddr.UnspecifiedV6()
+		} else {
+			net.IpAddr.UnspecifiedV4()
+		}
+		var udpSock = try net.UdpSocket.Bind(net.SocketAddr.New(bindIp, 0u16))
+		udpSock.SetReadTimeout(time.Duration.FromMillis(500))
+
+		let clientSessionId = NextRandU64()
+		let packetCounter = box atomic.I64.New(0)
+		let closed = box atomic.Bool.New(false)
+		let sockCopy = udpSock
+		let closeFn = () => {
+			if !(*closed).Swap(true) {
+				var u = sockCopy
+				u.Close()
+			}
+		}
+
+		// Read SIP022 UDP replies from upstream SS2022 server via RecvFromBatch.
+		let doneForRecv = closed
+		let recvSock = udpSock
+		let mRecv = method
+		let pskRecv = CloneListU8(leafPsk)
+		let sidRecv = clientSessionId
+		_ = spawn {
+			var us = recvSock
+			let bufs = NewUdpBatchBuffers(UDP_RELAY_BATCH_SIZE)
+			let metas: List[net.UdpRecvMeta] = List[net.UdpRecvMeta].WithCapacity(UDP_RELAY_BATCH_SIZE)
+			for !(*doneForRecv).Load() {
+				metas.Clear()
+				match us.RecvFromBatch(bufs.AsSlice(), wire.SS2022_MAX_UDP_PACKET_BYTES, metas) {
+					.Ok(cnt) => {
+						let nowSec = NowUnixSeconds()
+						var i: I64 = 0
+						for i < cnt {
+							let meta = metas[i]
+							if meta.n > 0 {
+								let raw = bufs[i].AsSlice()[0..meta.n]
+								if let .Ok(dec) = wire.DecodeSs2022UdpPacket(mRecv, pskRecv.AsSlice(), true, raw, nowSec) {
+									if dec.clientSessionId == sidRecv {
+										onReply(dec.target, dec.payload.AsSlice())
+									}
+								}
+							}
+							i += 1
+						}
+						ResetUdpBatchBuffers(bufs, cnt)
+					}
+					.Err(e) => {
+						if e.kind == .TimedOut || e.kind == .WouldBlock || e.kind == .Interrupted {
+							continue
+						}
+						break
+					}
+				}
+			}
+		}
+
+		let sendSock = udpSock
+		let doneForSend = closed
+		let mSend = method
+		let pskSend = CloneListU8(leafPsk)
+		let iPskSend = serverIPsk
+		let sidSend = clientSessionId
+		.Ok(UdpOutboundSession{
+			ops: box UdpOutboundOps{
+				send: (target: wire.TargetAddr, payload: Slice[U8]) => {
+					if (*doneForSend).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "ss2022 udp outbound: session closed"))
+					}
+					let pid = (*packetCounter).FetchAdd(1) as U64
+					let pad = match wire.GenerateSs2022Padding(8, 32) {
+						.Ok(p) => p
+						.Err(_) => {
+							let emptyPad: List[U8] = []
+							emptyPad
+						}
+					}
+					let nowSec = NowUnixSeconds() as U64
+					let enc = if hasEih {
+						match wire.EncodeSs2022UdpPacketWithEih(
+							mSend,
+							iPskSend.AsSlice(),
+							pskSend.AsSlice(),
+							sidSend,
+							pid,
+							nowSec,
+							pad.AsSlice(),
+							target,
+							payload,
+						) {
+							.Ok(b) => b
+							.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+						}
+					} else {
+						var xNonce: List[U8] = []
+						if let .ChaCha20Poly1305 = mSend {
+							xNonce = match rand.Bytes(wire.SS2022_XCHACHA_NONCE_LEN) {
+								.Ok(rn) => rn
+								.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+							}
+						}
+						match wire.EncodeSs2022UdpPacket(
+							mSend,
+							pskSend.AsSlice(),
+							false,
+							sidSend,
+							pid,
+							0u64,
+							nowSec,
+							pad.AsSlice(),
+							target,
+							payload,
+							xNonce.AsSlice(),
+						) {
+							.Ok(b) => b
+							.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+						}
+					}
+					var us = sendSock
+					_ = try us.SendTo(enc.AsSlice(), serverAddr)
+					.Ok(.())
+				}
+				close: closeFn
+			}
+		})
+	}
+
+	fun OpenTrojanUdp(
+		self,
+		ob: OutboundConfig,
+		targetHint: wire.TargetAddr,
+		onReply: UdpReplyHandler,
+	) -> UdpOutboundSession ! io.IoError {
+		let stream = try self.DialProxyTransport(ob, b"")
+		stream.SetWriteTimeoutMs(self.limits.handshakeTimeoutMs)
+		let hash = wire.TrojanHashPassword(ob.password)
+		let hdr = List[U8].WithCapacity(128)
+		if let .Err(e) = wire.EncodeTrojanRequestHeader(hdr, hash, wire.TROJAN_CMD_UDP_ASSOCIATE, targetHint) {
+			stream.Close()
+			return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		if let .Err(e) = stream.WriteAll(hdr.AsSlice()) {
+			stream.Close()
+			return .Err(e)
+		}
+		stream.SetReadTimeoutMs(self.limits.udpIdleTimeoutMs)
+		stream.SetWriteTimeoutMs(self.limits.udpIdleTimeoutMs)
+
+		let writeMu = Mutex[RelayStream].New(stream)
+		let closed = box atomic.Bool.New(false)
+		let streamCopy = stream
+		let closeFn = () => {
+			if !(*closed).Swap(true) {
+				streamCopy.Close()
+			}
+		}
+
+		// Read framed Trojan UDP reply packets from upstream stream.
+		let doneForRecv = closed
+		let closeForRecv = closeFn
+		let recvStream = stream
+		_ = spawn {
+			var buf = List[U8].WithCapacity(4096)
+			var compactBuf: List[U8] = []
+			var payloadBuf: List[U8] = []
+			for !(*doneForRecv).Load() {
+				for buf.Len() > 0 {
+					match wire.DecodeTrojanUdpPacket(buf.AsSlice()) {
+						.Ok(pkt) => {
+							payloadBuf.Clear()
+							payloadBuf.AppendSlice(pkt.PayloadSlice(buf.AsSlice()))
+							let fromTarget = pkt.addr
+							let consumed = pkt.totalLen
+							if consumed >= buf.Len() {
+								buf = ResetScratchBuf(buf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+							} else {
+								compactBuf.Clear()
+								compactBuf.AppendSlice(buf.AsSlice()[consumed..buf.Len()])
+								let oldBuf = buf
+								buf = compactBuf
+								compactBuf = ResetScratchBuf(oldBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+							}
+							onReply(fromTarget, payloadBuf.AsSlice())
+							payloadBuf = ResetScratchBuf(payloadBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+						}
+						.Err(e) => {
+							if e.Is(.Truncated) {
+								break
+							}
+							closeForRecv()
+							return
+						}
+					}
+				}
+				let n = match recvStream.Read(buf, 4096) {
+					.Ok(k) => k
+					.Err(_) => {
+						closeForRecv()
+						return
+					}
+				}
+				if n == 0 {
+					closeForRecv()
+					return
+				}
+			}
+			closeForRecv()
+		}
+
+		let doneForSend = closed
+		.Ok(UdpOutboundSession{
+			ops: box UdpOutboundOps{
+				send: (target: wire.TargetAddr, payload: Slice[U8]) => {
+					if (*doneForSend).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "trojan udp outbound: session closed"))
+					}
+					let enc = List[U8].WithCapacity(32 + payload.Len())
+					if let .Err(e) = wire.EncodeTrojanUdpPacket(enc, target, payload) {
+						return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+					}
+					writeMu.With(s => (*s).WriteAllList(enc))
+				}
+				close: closeFn
+			}
+		})
+	}
+
+	fun DialHttpConnect(
+		self,
+		ob: OutboundConfig,
+		target: wire.TargetAddr,
+		initialPayload: Slice[U8],
+	) -> RelayStream ! io.IoError {
+		let stream = try self.DialProxyTransport(ob, b"")
+		stream.SetReadTimeoutMs(self.limits.handshakeTimeoutMs)
+		stream.SetWriteTimeoutMs(self.limits.handshakeTimeoutMs)
+
+		let authOpt: ?wire.BasicCredentials = if ob.username.Len() > 0 {
+			.Some(wire.BasicCredentials{ username: ob.username; password: ob.password })
+		} else {
+			.None
+		}
+		let emptyHdrs: List[wire.HttpHeader] = []
+		let reqBytes = match wire.BuildHttpConnectRequest(target, authOpt, emptyHdrs.AsSlice()) {
+			.Ok(b) => b
+			.Err(e) => {
+				stream.Close()
+				return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+			}
+		}
+		if let .Err(e) = stream.WriteAll(reqBytes.AsSlice()) {
+			stream.Close()
+			return .Err(e)
+		}
+
+		// Read until \r\n\r\n (bounded by HTTP_DEFAULT_MAX_HEADER_BYTES).
+		let respBuf = List[U8].WithCapacity(512)
+		var parsedResp: ?wire.HttpConnectResponse = .None
+		for respBuf.Len() < wire.HTTP_DEFAULT_MAX_HEADER_BYTES {
+			let n = match stream.Read(respBuf, 1024) {
+				.Ok(k) => k
+				.Err(e) => {
+					stream.Close()
+					return .Err(e)
+				}
+			}
+			if n == 0 {
+				stream.Close()
+				return .Err(io.IoError.New(.UnexpectedEof, "http outbound: EOF during CONNECT response"))
+			}
+			match wire.ParseHttpConnectResponse(respBuf.AsSlice(), wire.HTTP_DEFAULT_MAX_HEADER_BYTES) {
+				.Ok(r) => {
+					parsedResp = .Some(r)
+					break
+				}
+				.Err(e) => {
+					if e.Is(.Truncated) {
+						continue
+					}
+					stream.Close()
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+			}
+		}
+		let resp = match parsedResp {
+			.Some(r) => r
+			.None => {
+				stream.Close()
+				return .Err(io.IoError.New(.Other, "http outbound: oversized CONNECT response header"))
+			}
+		}
+		if resp.statusCode < 200u16 || resp.statusCode >= 300u16 {
+			stream.Close()
+			return .Err(io.IoError.New(
+				.ConnectionRefused,
+				"http outbound: CONNECT rejected with status " + resp.statusCode.ToString(),
+			))
+		}
+		let tail = if resp.headerLen < respBuf.Len() {
+			CloneSliceU8(respBuf.AsSlice()[resp.headerLen..respBuf.Len()])
+		} else {
+			let empty: List[U8] = []
+			empty
+		}
+		let outStream = stream.WithPrefix(tail)
+		if initialPayload.Len() > 0 {
+			if let .Err(e) = outStream.WriteAll(initialPayload) {
+				outStream.Close()
+				return .Err(e)
+			}
+		}
+		.Ok(outStream)
+	}
+
+	fun DialSs2022(
+		self,
+		ob: OutboundConfig,
+		target: wire.TargetAddr,
+		initialPayload: Slice[U8],
+	) -> RelayStream ! io.IoError {
+		let pre = match self.ss2022Keys.Get(ob.tag) {
+			.Some(k) => k
+			.None => {
+				let method = match wire.Ss2022Method.FromName(ob.method) {
+					.Ok(m) => m
+					.Err(e) => return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+				}
+				let pskChain = match ParseSs2022PskChain(ob.psk, method.KeyLen()) {
+					.Ok(p) => p
+					.Err(e) => return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+				}
+				PrecomputedSs2022Outbound{ method: method; eihKeys: pskChain.0; leafPsk: pskChain.1 }
+			}
+		}
+		let method = pre.method
+		let eihKeys = pre.eihKeys
+		let leafPsk = pre.leafPsk
+
+		let reqSalt = match wire.GenerateSs2022Salt(method) {
+			.Ok(s) => s
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		let padding = match wire.GenerateSs2022Padding(16, 64) {
+			.Ok(p) => p
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		let nowSec = NowUnixSeconds()
+		let reqPrefix = match wire.EncodeSs2022TcpRequest(
+			method,
+			leafPsk.AsSlice(),
+			eihKeys.AsSlice(),
+			reqSalt.AsSlice(),
+			nowSec as U64,
+			target,
+			padding.AsSlice(),
+			initialPayload,
+		) {
+			.Ok(b) => b
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+
+		// Initialize write-side AEAD cipher & nonce (advanced past fixed header [0] and var header [1] -> starts at 2).
+		let subkey = match wire.DeriveSs2022SessionSubkey(leafPsk.AsSlice(), reqSalt.AsSlice()) {
+			.Ok(k) => k
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		let writeAead = match wire.Ss2022Aead.New(method, subkey.AsSlice()) {
+			.Ok(a) => a
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		scrypto.Zeroize(subkey.AsSlice())
+		var writeNonce = wire.NonceCounter.New()
+		_ = writeNonce.Increment()
+		_ = writeNonce.Increment()
+
+		let transport = try self.DialProxyTransport(ob, reqPrefix.AsSlice())
+		.Ok(NewSs2022ClientStream(transport, method, leafPsk, reqSalt, writeAead, writeNonce))
+	}
+
+	fun DialTrojan(
+		self,
+		ob: OutboundConfig,
+		target: wire.TargetAddr,
+		initialPayload: Slice[U8],
+	) -> RelayStream ! io.IoError {
+		let hash = match self.trojanHashes.Get(ob.tag) {
+			.Some(h) => h
+			.None => wire.TrojanHashPassword(ob.password)
+		}
+		let hdr = List[U8].WithCapacity(128 + initialPayload.Len())
+		if let .Err(e) = wire.EncodeTrojanRequestHeader(hdr, hash, wire.TROJAN_CMD_CONNECT, target) {
+			return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		if initialPayload.Len() > 0 {
+			hdr.AppendSlice(initialPayload)
+		}
+		// Pass Trojan header + initialPayload as earlyData so WS transport with maxEarlyData > 0
+		// embeds it in the 0-RTT Upgrade header while raw/H2/smux writes it immediately.
+		self.DialProxyTransport(ob, hdr.AsSlice())
+	}
+}
+
+/// Resolves a proxy server `host:port` to a `net.SocketAddr` for outbound UDP relay.
+fun ResolveHostPortUdp(host: String, port: U16) -> net.SocketAddr ! io.IoError {
+	match net.IpAddr.Parse(host) {
+		.Some(ip) => return .Ok(net.SocketAddr.New(ip, port))
+		.None => {}
+	}
+	let addrs = match net.Resolve(host) {
+		.Ok(xs) => xs
+		.Err(e) => {
+			if AsciiLowerString(host) == "localhost" {
+				let lb: List[net.IpAddr] = [net.IpAddr.LocalhostV4()]
+				lb
+			} else {
+				return .Err(e)
+			}
+		}
+	}
+	if addrs.Len() == 0 {
+		return .Err(io.IoError.New(.Other, "udp dial: no IP resolved for " + host))
+	}
+	.Ok(net.SocketAddr.New(addrs[0], port))
+}
+
+/// Resolves the upstream SOCKS5 `UDP ASSOCIATE` reply `BND.ADDR:BND.PORT`, substituting `serverHost`
+/// when the server advertises an unspecified address (`0.0.0.0` or `::`).
+fun ResolveSocks5UdpRelayAddr(bindAddr: wire.TargetAddr, serverHost: String) -> net.SocketAddr ! io.IoError {
+	if bindAddr.port == 0u16 {
+		return .Err(io.IoError.New(.InvalidInput, "socks5 outbound: server returned zero UDP relay port"))
+	}
+	match bindAddr.host {
+		.Ipv4(octs) => {
+			let isZero = octs[0] == 0u8 && octs[1] == 0u8 && octs[2] == 0u8 && octs[3] == 0u8
+			if !isZero {
+				if let .Some(ip) = net.IpAddr.Parse(bindAddr.HostString()) {
+					return .Ok(net.SocketAddr.New(ip, bindAddr.port))
+				}
+			}
+		}
+		.Ipv6(octs) => {
+			var allZero = true
+			var i: I64 = 0
+			for i < 16 {
+				if octs[i] != 0u8 {
+					allZero = false
+					break
+				}
+				i += 1
+			}
+			if !allZero {
+				if let .Some(ip) = net.IpAddr.Parse(bindAddr.HostString()) {
+					return .Ok(net.SocketAddr.New(ip, bindAddr.port))
+				}
+			}
+		}
+		.Domain(dom) => {
+			if dom.Len() > 0 {
+				if let .Ok(sa) = ResolveHostPortUdp(dom, bindAddr.port) {
+					return .Ok(sa)
+				}
+			}
+		}
+	}
+	ResolveHostPortUdp(serverHost, bindAddr.port)
+}
+
+/// Dials `host:port` over TCP (used for connecting to configured proxy servers / fallback backends).
+pub fun DialTcpHostPort(host: String, port: U16, timeoutMs: I64) -> net.TcpStream ! io.IoError {
+	let opts = net.ConnectConfig{
+		timeout: if timeoutMs > 0 {
+			time.Duration.FromMillis(timeoutMs)
+		} else {
+			time.Duration.FromSeconds(10)
+		}
+		noDelay: true
+		keepAlive: false
+	}
+	match net.IpAddr.Parse(host) {
+		.Some(ip) => {
+			return net.TcpStream.ConnectWith(net.SocketAddr.New(ip, port), opts)
+		}
+		.None => {}
+	}
+	let addrs = match net.Resolve(host) {
+		.Ok(xs) => xs
+		.Err(e) => {
+			if AsciiLowerString(host) == "localhost" {
+				let lb: List[net.IpAddr] = [net.IpAddr.LocalhostV4()]
+				lb
+			} else {
+				return .Err(e)
+			}
+		}
+	}
+	if addrs.Len() == 0 {
+		return .Err(io.IoError.New(.Other, "dial: no IP resolved for " + host))
+	}
+	var lastErr = io.IoError.New(.ConnectionRefused, "dial failed")
+	for ip in addrs {
+		match net.TcpStream.ConnectWith(net.SocketAddr.New(ip, port), opts) {
+			.Ok(s) => return .Ok(s)
+			.Err(e) => {
+				lastErr = e
+			}
+		}
+	}
+	.Err(lastErr)
+}
+
+/// Dials `target` directly over TCP while strictly enforcing `router.SsrfGuard` on every IP.
+pub fun DialTargetDirectWithSsrf(
+	target: wire.TargetAddr,
+	guard: router.SsrfGuard,
+	timeoutMs: I64,
+) -> net.TcpStream ! io.IoError {
+	let opts = net.ConnectConfig{
+		timeout: if timeoutMs > 0 {
+			time.Duration.FromMillis(timeoutMs)
+		} else {
+			time.Duration.FromSeconds(10)
+		}
+		noDelay: true
+		keepAlive: false
+	}
+	match target.host {
+		.Ipv4(_) => {
+			let hostStr = target.HostString()
+			match guard.ValidateIpStr(hostStr) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(io.IoError.New(.PermissionDenied, e.ToString()))
+			}
+			let ip = match net.IpAddr.Parse(hostStr) {
+				.Some(a) => a
+				.None => return .Err(io.IoError.New(.InvalidInput, "direct: invalid IPv4: " + hostStr))
+			}
+			net.TcpStream.ConnectWith(net.SocketAddr.New(ip, target.port), opts)
+		}
+		.Ipv6(_) => {
+			let hostStr = target.HostString()
+			match guard.ValidateIpStr(hostStr) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(io.IoError.New(.PermissionDenied, e.ToString()))
+			}
+			let ip = match net.IpAddr.Parse(hostStr) {
+				.Some(a) => a
+				.None => return .Err(io.IoError.New(.InvalidInput, "direct: invalid IPv6: " + hostStr))
+			}
+			net.TcpStream.ConnectWith(net.SocketAddr.New(ip, target.port), opts)
+		}
+		.Domain(dom) => {
+			let addrs = match net.Resolve(dom) {
+				.Ok(xs) => xs
+				.Err(e) => {
+					if AsciiLowerString(dom) == "localhost" {
+						let lb: List[net.IpAddr] = [net.IpAddr.LocalhostV4()]
+						lb
+					} else {
+						return .Err(e)
+					}
+				}
+			}
+			if addrs.Len() == 0 {
+				return .Err(io.IoError.New(.Other, "direct: no IP resolved for " + dom))
+			}
+			var allowedCount: I64 = 0
+			var lastErr = io.IoError.New(.PermissionDenied, "direct: all resolved IPs blocked by SSRF guard")
+			for ip in addrs {
+				match guard.ValidateIpStr(ip.ToString()) {
+					.Ok(_) => {
+						allowedCount += 1
+						match net.TcpStream.ConnectWith(net.SocketAddr.New(ip, target.port), opts) {
+							.Ok(s) => return .Ok(s)
+							.Err(e) => {
+								lastErr = e
+							}
+						}
+					}
+					.Err(e) => {
+						if allowedCount == 0 {
+							lastErr = io.IoError.New(.PermissionDenied, e.ToString())
+						}
+					}
+				}
+			}
+			.Err(lastErr)
+		}
+	}
+}
+
+// ============================================================================
+// SIP022 SS2022 Encrypted TCP Stream Adapters (Buffered Read-Ahead + 64 KiB Coalescing)
+// ============================================================================
+
+struct Ss2022WireReader {
+	wireBuf: List[U8]
+	wireOff: I64
+	compactBuf: List[U8]
+}
+
+fun Ss2022WireEnsure(
+	wr: ^Ss2022WireReader,
+	transport: RelayStream,
+	need: I64,
+	allowCleanEofAtZero: Bool,
+) -> Bool ! io.IoError {
+	for (*wr).wireBuf.Len() - (*wr).wireOff < need {
+		let avail = (*wr).wireBuf.Len() - (*wr).wireOff
+		if avail <= 0 {
+			(*wr).wireBuf = ResetScratchBuf((*wr).wireBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+			(*wr).wireOff = 0
+		} else if (*wr).wireOff >= 32_768 || (*wr).wireBuf.Cap() - (*wr).wireBuf.Len() < need - avail {
+			(*wr).compactBuf.Clear()
+			(*wr).compactBuf.AppendSlice((*wr).wireBuf.AsSlice()[(*wr).wireOff..(*wr).wireBuf.Len()])
+			let oldWire = (*wr).wireBuf
+			(*wr).wireBuf = (*wr).compactBuf
+			(*wr).compactBuf = ResetScratchBuf(oldWire, STREAM_SCRATCH_MAX_RETAIN_CAP)
+			(*wr).wireOff = 0
+		}
+		let missing = need - ((*wr).wireBuf.Len() - (*wr).wireOff)
+		let readSize = if missing > 65_600 { missing } else { 65_600 }
+		let got = match transport.Read((*wr).wireBuf, readSize) {
+			.Ok(k) => k
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(e)
+			}
+		}
+		if got == 0 {
+			if allowCleanEofAtZero && (*wr).wireBuf.Len() == (*wr).wireOff {
+				return .Ok(false)
+			}
+			return .Err(io.IoError.New(.UnexpectedEof, "ss2022: unexpected EOF"))
+		}
+	}
+	.Ok(true)
+}
+
+fun Ss2022WireConsume(wr: ^Ss2022WireReader, n: I64) {
+	(*wr).wireOff += n
+	if (*wr).wireOff >= (*wr).wireBuf.Len() {
+		(*wr).wireBuf = ResetScratchBuf((*wr).wireBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+		(*wr).wireOff = 0
+	}
+}
+
+struct Ss2022ClientReadState {
+	method: wire.Ss2022Method
+	psk: List[U8]
+	reqSalt: List[U8]
+	headerDone: Bool
+	aead: ?wire.Ss2022Aead
+	nonce: wire.NonceCounter
+	lenPlainBuf: List[U8]
+	wr: ^Ss2022WireReader
+	plainBuf: List[U8]
+	plainOff: I64
+	eof: Bool
+}
+
+struct Ss2022WriteState {
+	aead: wire.Ss2022Aead
+	nonce: wire.NonceCounter
+	encBuf: List[U8]
+}
+
+/// Wraps an underlying `RelayStream` with SIP022 client-side AEAD chunk encryption & decryption
+/// using hardware-accelerated `std.crypto` AES-GCM/ChaCha20-Poly1305, 64 KiB read-ahead buffering,
+/// and 65,520-byte chunk coalescing.
+pub fun NewSs2022ClientStream(
+	transport: RelayStream,
+	method: wire.Ss2022Method,
+	psk: List[U8],
+	reqSalt: List[U8],
+	writeAead: wire.Ss2022Aead,
+	writeNonce: wire.NonceCounter,
+) -> RelayStream {
+	let readMu = Mutex[Ss2022ClientReadState].New(Ss2022ClientReadState{
+		method: method
+		psk: CloneListU8(psk)
+		reqSalt: CloneListU8(reqSalt)
+		headerDone: false
+		aead: .None
+		nonce: wire.NonceCounter.New()
+		lenPlainBuf: List[U8].WithCapacity(2)
+		wr: box Ss2022WireReader{
+			wireBuf: List[U8].WithCapacity(163_840)
+			wireOff: 0
+			compactBuf: List[U8].WithCapacity(163_840)
+		}
+		plainBuf: []
+		plainOff: 0
+		eof: false
+	})
+	let writeMu = Mutex[Ss2022WriteState].New(Ss2022WriteState{
+		aead: writeAead
+		nonce: writeNonce
+		encBuf: List[U8].WithCapacity(65_600)
+	})
+	let closed = box atomic.Bool.New(false)
+
+	RelayStream.FromClosuresWithChunkSize(
+		(dst: List[U8], max: I64) => {
+			if max <= 0 {
+				return .Ok(0)
+			}
+			readMu.With(st => Ss2022ClientRead(st, transport, dst, max))
+		},
+		(data: Slice[U8]) => {
+			if (*closed).Load() {
+				return .Err(io.IoError.New(.BrokenPipe, "ss2022: stream closed"))
+			}
+			let copy = CloneSliceU8(data)
+			writeMu.With(st => Ss2022WriteChunks(st, transport, copy.AsSlice()))
+		},
+		(data: List[U8]) => {
+			if (*closed).Load() {
+				return .Err(io.IoError.New(.BrokenPipe, "ss2022: stream closed"))
+			}
+			writeMu.With(st => Ss2022WriteChunks(st, transport, data.AsSlice()))
+		},
+		=> transport.CloseWrite(),
+		=> {
+			if !(*closed).Swap(true) {
+				transport.Close()
+				writeMu.With { st =>
+					(*st).aead.Zeroize()
+					(*st).nonce.Zeroize()
+					(*st).encBuf = []
+				}
+				readMu.With { st =>
+					if let .Some(a) = (*st).aead {
+						var am = a
+						am.Zeroize()
+						(*st).aead = .None
+					}
+					(*st).nonce.Zeroize()
+					scrypto.Zeroize((*st).psk.AsSlice())
+					(*(*st).wr).wireBuf = []
+					(*(*st).wr).compactBuf = []
+					(*st).plainBuf = []
+				}
+			}
+		},
+		(ms: I64) => transport.SetReadTimeoutMs(ms),
+		(ms: I64) => transport.SetWriteTimeoutMs(ms),
+		SS2022_RELAY_CHUNK_SIZE,
+	)
+}
+
+fun Ss2022ClientRead(st: ^Ss2022ClientReadState, transport: RelayStream, dst: List[U8], max: I64) -> I64 ! io.IoError {
+	for (*st).plainOff >= (*st).plainBuf.Len() {
+		if (*st).eof {
+			return .Ok(0)
+		}
+		if !(*st).headerDone {
+			let saltLen = (*st).method.SaltLen()
+			let fixedWireLen = 1 + 8 + saltLen + 2 + wire.SS2022_AEAD_TAG_LEN
+			let hdrTotal = saltLen + fixedWireLen
+			let wr = (*st).wr
+			let hasHdr = try Ss2022WireEnsure(wr, transport, hdrTotal, true)
+			if !hasHdr {
+				(*st).eof = true
+				return .Ok(0)
+			}
+
+			let start0 = (*wr).wireOff
+			let respSalt = (*wr).wireBuf.AsSlice()[start0..start0 + saltLen]
+			let subkey = match wire.DeriveSs2022SessionSubkey((*st).psk.AsSlice(), respSalt) {
+				.Ok(k) => k
+				.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			let aead = match wire.Ss2022Aead.New((*st).method, subkey.AsSlice()) {
+				.Ok(a) => a
+				.Err(e) => {
+					scrypto.Zeroize(subkey.AsSlice())
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+			}
+			scrypto.Zeroize(subkey.AsSlice())
+
+			var nonce = wire.NonceCounter.New()
+			(*st).plainBuf.Clear()
+			if let .Err(e) = aead.OpenInto(
+				(*st).plainBuf,
+				nonce.nonce.AsSlice(),
+				(*wr).wireBuf.AsSlice()[start0 + saltLen..start0 + hdrTotal],
+			) {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if let .Err(e) = nonce.Increment() {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			Ss2022WireConsume(wr, hdrTotal)
+
+			let fixedHdr = match wire.DecodeSs2022ResponseFixedHeader((*st).plainBuf.AsSlice(), (*st).reqSalt.AsSlice(), NowUnixSeconds()) {
+				.Ok(h) => h
+				.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			let firstPayLen = fixedHdr.firstPayloadLen as I64
+			let payWireLen = firstPayLen + wire.SS2022_AEAD_TAG_LEN
+			_ = try Ss2022WireEnsure(wr, transport, payWireLen, false)
+
+			let pStart = (*wr).wireOff
+			if firstPayLen <= max {
+				if let .Err(e) = aead.OpenInto(dst, nonce.nonce.AsSlice(), (*wr).wireBuf.AsSlice()[pStart..pStart + payWireLen]) {
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+				if let .Err(e) = nonce.Increment() {
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+				Ss2022WireConsume(wr, payWireLen)
+				(*st).headerDone = true
+				(*st).aead = .Some(aead)
+				(*st).nonce = nonce
+				(*st).plainBuf.Clear()
+				(*st).plainOff = 0
+				return .Ok(firstPayLen)
+			}
+
+			(*st).plainBuf.Clear()
+			if let .Err(e) = aead.OpenInto((*st).plainBuf, nonce.nonce.AsSlice(), (*wr).wireBuf.AsSlice()[pStart..pStart + payWireLen]) {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if let .Err(e) = nonce.Increment() {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			Ss2022WireConsume(wr, payWireLen)
+
+			(*st).headerDone = true
+			(*st).aead = .Some(aead)
+			(*st).nonce = nonce
+			(*st).plainOff = 0
+			if (*st).plainBuf.Len() == 0 {
+				continue
+			}
+			break
+		}
+
+		// Subsequent encrypted chunks: [u16be len + tag(16)][payload + tag(16)] from buffered read-ahead wireBuf.
+		let aead = match (*st).aead {
+			.Some(a) => a
+			.None => return .Err(io.IoError.New(.Other, "ss2022: missing read AEAD"))
+		}
+		let wr = (*st).wr
+		let lenFrameSize = 2 + wire.SS2022_AEAD_TAG_LEN
+		var totalApp: I64 = 0
+		for {
+			if totalApp > 0 {
+				let availWire = (*wr).wireBuf.Len() - (*wr).wireOff
+				if availWire < lenFrameSize || max - totalApp < SS2022_RELAY_CHUNK_SIZE {
+					return .Ok(totalApp)
+				}
+			} else {
+				let hasLen = try Ss2022WireEnsure(wr, transport, lenFrameSize, true)
+				if !hasLen {
+					(*st).eof = true
+					return .Ok(0)
+				}
+			}
+			var nonce = (*st).nonce
+			let lStart = (*wr).wireOff
+			(*st).lenPlainBuf.Clear()
+			if let .Err(e) = aead.OpenInto(
+				(*st).lenPlainBuf,
+				nonce.nonce.AsSlice(),
+				(*wr).wireBuf.AsSlice()[lStart..lStart + lenFrameSize],
+			) {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if let .Err(e) = nonce.Increment() {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			Ss2022WireConsume(wr, lenFrameSize)
+			let chunkLen = (((*st).lenPlainBuf[0] as I64) << 8) | ((*st).lenPlainBuf[1] as I64)
+			if chunkLen == 0 || chunkLen > wire.SS2022_MAX_CHUNK_LEN {
+				return .Err(io.IoError.New(.Other, "ss2022: invalid chunk length"))
+			}
+			let bodyWireLen = chunkLen + wire.SS2022_AEAD_TAG_LEN
+			_ = try Ss2022WireEnsure(wr, transport, bodyWireLen, false)
+			let bStart = (*wr).wireOff
+			if chunkLen <= max - totalApp {
+				if let .Err(e) = aead.OpenInto(dst, nonce.nonce.AsSlice(), (*wr).wireBuf.AsSlice()[bStart..bStart + bodyWireLen]) {
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+				if let .Err(e) = nonce.Increment() {
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+				(*st).nonce = nonce
+				Ss2022WireConsume(wr, bodyWireLen)
+				totalApp += chunkLen
+				if totalApp >= max {
+					return .Ok(totalApp)
+				}
+				continue
+			}
+			(*st).plainBuf.Clear()
+			if let .Err(e) = aead.OpenInto((*st).plainBuf, nonce.nonce.AsSlice(), (*wr).wireBuf.AsSlice()[bStart..bStart + bodyWireLen]) {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if let .Err(e) = nonce.Increment() {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			(*st).nonce = nonce
+			Ss2022WireConsume(wr, bodyWireLen)
+			(*st).plainOff = 0
+			if totalApp > 0 {
+				let remRoom = max - totalApp
+				let take = if remRoom < (*st).plainBuf.Len() {
+					remRoom
+				} else {
+					(*st).plainBuf.Len()
+				}
+				dst.AppendSlice((*st).plainBuf.AsSlice()[0..take])
+				(*st).plainOff = take
+				if (*st).plainOff >= (*st).plainBuf.Len() {
+					(*st).plainBuf = ResetScratchBuf((*st).plainBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+					(*st).plainOff = 0
+				}
+				return .Ok(totalApp + take)
+			}
+			break
+		}
+		break
+	}
+
+	let avail = (*st).plainBuf.Len() - (*st).plainOff
+	let take = if max < avail { max } else { avail }
+	dst.AppendSlice((*st).plainBuf.AsSlice()[(*st).plainOff..(*st).plainOff + take])
+	(*st).plainOff += take
+	if (*st).plainOff >= (*st).plainBuf.Len() {
+		(*st).plainBuf = ResetScratchBuf((*st).plainBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+		(*st).plainOff = 0
+	}
+	.Ok(take)
+}
+
+fun Ss2022WriteChunks(st: ^Ss2022WriteState, transport: RelayStream, data: Slice[U8]) -> Unit ! io.IoError {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		let rem = total - off
+		let take = if rem <= wire.SS2022_MAX_CHUNK_LEN {
+			rem
+		} else {
+			SS2022_RELAY_CHUNK_SIZE
+		}
+		(*st).encBuf.Clear()
+		var nonce = (*st).nonce
+		if let .Err(e) = wire.EncodeSs2022Chunk((*st).encBuf, (*st).aead, var nonce, data[off..off + take]) {
+			(*st).nonce = nonce
+			return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		(*st).nonce = nonce
+		try transport.WriteAllList((*st).encBuf)
+		off += take
+	}
+	(*st).encBuf = ResetScratchBuf((*st).encBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+	.Ok(.())
+}
+
+struct Ss2022ServerReadState {
+	aead: wire.Ss2022Aead
+	nonce: wire.NonceCounter
+	lenPlainBuf: List[U8]
+	wr: ^Ss2022WireReader
+	plainBuf: List[U8]
+	plainOff: I64
+	eof: Bool
+}
+
+struct Ss2022ServerWriteState {
+	method: wire.Ss2022Method
+	psk: List[U8]
+	reqSalt: List[U8]
+	headerSent: Bool
+	aead: ?wire.Ss2022Aead
+	nonce: wire.NonceCounter
+	encBuf: List[U8]
+}
+
+/// Wraps an accepted SIP022 server connection into a full-duplex decrypted `RelayStream`
+/// with 64 KiB read-ahead wire buffering and 65,520-byte chunk coalescing.
+pub fun NewSs2022ServerStream(
+	transport: RelayStream,
+	method: wire.Ss2022Method,
+	psk: List[U8],
+	reqSalt: List[U8],
+	readAead: wire.Ss2022Aead,
+	readNonce: wire.NonceCounter,
+	initialPayload: List[U8],
+) -> RelayStream {
+	NewSs2022ServerStreamWithWire(transport, method, psk, reqSalt, readAead, readNonce, initialPayload, [])
+}
+
+/// Internal constructor preserving unread coalesced wire bytes read alongside the SS2022 request header.
+pub fun NewSs2022ServerStreamWithWire(
+	transport: RelayStream,
+	method: wire.Ss2022Method,
+	psk: List[U8],
+	reqSalt: List[U8],
+	readAead: wire.Ss2022Aead,
+	readNonce: wire.NonceCounter,
+	initialPayload: List[U8],
+	initialWire: List[U8],
+) -> RelayStream {
+	let initWireBuf = List[U8].WithCapacity(if initialWire.Len() > 163_840 {
+		initialWire.Len()
+	} else {
+		163_840
+	})
+	if initialWire.Len() > 0 {
+		initWireBuf.AppendSlice(initialWire.AsSlice())
+	}
+	let readMu = Mutex[Ss2022ServerReadState].New(Ss2022ServerReadState{
+		aead: readAead
+		nonce: readNonce
+		lenPlainBuf: List[U8].WithCapacity(2)
+		wr: box Ss2022WireReader{
+			wireBuf: initWireBuf
+			wireOff: 0
+			compactBuf: List[U8].WithCapacity(163_840)
+		}
+		plainBuf: CloneListU8(initialPayload)
+		plainOff: 0
+		eof: false
+	})
+	let writeMu = Mutex[Ss2022ServerWriteState].New(Ss2022ServerWriteState{
+		method: method
+		psk: CloneListU8(psk)
+		reqSalt: CloneListU8(reqSalt)
+		headerSent: false
+		aead: .None
+		nonce: wire.NonceCounter.New()
+		encBuf: List[U8].WithCapacity(65_600)
+	})
+	let closed = box atomic.Bool.New(false)
+
+	RelayStream.FromClosuresWithChunkSize(
+		(dst: List[U8], max: I64) => {
+			if max <= 0 {
+				return .Ok(0)
+			}
+			readMu.With(st => Ss2022ServerRead(st, transport, dst, max))
+		},
+		(data: Slice[U8]) => {
+			if (*closed).Load() {
+				return .Err(io.IoError.New(.BrokenPipe, "ss2022 server: stream closed"))
+			}
+			let copy = CloneSliceU8(data)
+			writeMu.With(st => Ss2022ServerWrite(st, transport, copy.AsSlice()))
+		},
+		(data: List[U8]) => {
+			if (*closed).Load() {
+				return .Err(io.IoError.New(.BrokenPipe, "ss2022 server: stream closed"))
+			}
+			writeMu.With(st => Ss2022ServerWrite(st, transport, data.AsSlice()))
+		},
+		=> transport.CloseWrite(),
+		=> {
+			if !(*closed).Swap(true) {
+				transport.Close()
+				writeMu.With { st =>
+					if let .Some(a) = (*st).aead {
+						var am = a
+						am.Zeroize()
+						(*st).aead = .None
+					}
+					(*st).nonce.Zeroize()
+					scrypto.Zeroize((*st).psk.AsSlice())
+					(*st).encBuf = []
+				}
+				readMu.With { st =>
+					(*st).aead.Zeroize()
+					(*st).nonce.Zeroize()
+					(*(*st).wr).wireBuf = []
+					(*(*st).wr).compactBuf = []
+					(*st).plainBuf = []
+				}
+			}
+		},
+		(ms: I64) => transport.SetReadTimeoutMs(ms),
+		(ms: I64) => transport.SetWriteTimeoutMs(ms),
+		SS2022_RELAY_CHUNK_SIZE,
+	)
+}
+
+fun Ss2022ServerRead(st: ^Ss2022ServerReadState, transport: RelayStream, dst: List[U8], max: I64) -> I64 ! io.IoError {
+	for (*st).plainOff >= (*st).plainBuf.Len() {
+		if (*st).eof {
+			return .Ok(0)
+		}
+		let wr = (*st).wr
+		let lenFrameSize = 2 + wire.SS2022_AEAD_TAG_LEN
+		var totalApp: I64 = 0
+		for {
+			if totalApp > 0 {
+				let availWire = (*wr).wireBuf.Len() - (*wr).wireOff
+				if availWire < lenFrameSize || max - totalApp < SS2022_RELAY_CHUNK_SIZE {
+					return .Ok(totalApp)
+				}
+			} else {
+				let hasLen = try Ss2022WireEnsure(wr, transport, lenFrameSize, true)
+				if !hasLen {
+					(*st).eof = true
+					return .Ok(0)
+				}
+			}
+			var nonce = (*st).nonce
+			let lStart = (*wr).wireOff
+			(*st).lenPlainBuf.Clear()
+			if let .Err(e) = (*st).aead.OpenInto(
+				(*st).lenPlainBuf,
+				nonce.nonce.AsSlice(),
+				(*wr).wireBuf.AsSlice()[lStart..lStart + lenFrameSize],
+			) {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if let .Err(e) = nonce.Increment() {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			Ss2022WireConsume(wr, lenFrameSize)
+			let chunkLen = (((*st).lenPlainBuf[0] as I64) << 8) | ((*st).lenPlainBuf[1] as I64)
+			if chunkLen == 0 || chunkLen > wire.SS2022_MAX_CHUNK_LEN {
+				return .Err(io.IoError.New(.Other, "ss2022 server: invalid chunk length"))
+			}
+			let bodyWireLen = chunkLen + wire.SS2022_AEAD_TAG_LEN
+			_ = try Ss2022WireEnsure(wr, transport, bodyWireLen, false)
+			let bStart = (*wr).wireOff
+			if chunkLen <= max - totalApp {
+				if let .Err(e) = (*st).aead.OpenInto(dst, nonce.nonce.AsSlice(), (*wr).wireBuf.AsSlice()[bStart..bStart + bodyWireLen]) {
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+				if let .Err(e) = nonce.Increment() {
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+				(*st).nonce = nonce
+				Ss2022WireConsume(wr, bodyWireLen)
+				totalApp += chunkLen
+				if totalApp >= max {
+					return .Ok(totalApp)
+				}
+				continue
+			}
+			(*st).plainBuf.Clear()
+			if let .Err(e) = (*st).aead.OpenInto(
+				(*st).plainBuf,
+				nonce.nonce.AsSlice(),
+				(*wr).wireBuf.AsSlice()[bStart..bStart + bodyWireLen],
+			) {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if let .Err(e) = nonce.Increment() {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			(*st).nonce = nonce
+			Ss2022WireConsume(wr, bodyWireLen)
+			(*st).plainOff = 0
+			if totalApp > 0 {
+				let remRoom = max - totalApp
+				let take = if remRoom < (*st).plainBuf.Len() {
+					remRoom
+				} else {
+					(*st).plainBuf.Len()
+				}
+				dst.AppendSlice((*st).plainBuf.AsSlice()[0..take])
+				(*st).plainOff = take
+				if (*st).plainOff >= (*st).plainBuf.Len() {
+					(*st).plainBuf = ResetScratchBuf((*st).plainBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+					(*st).plainOff = 0
+				}
+				return .Ok(totalApp + take)
+			}
+			break
+		}
+		break
+	}
+
+	let avail = (*st).plainBuf.Len() - (*st).plainOff
+	let take = if max < avail { max } else { avail }
+	dst.AppendSlice((*st).plainBuf.AsSlice()[(*st).plainOff..(*st).plainOff + take])
+	(*st).plainOff += take
+	if (*st).plainOff >= (*st).plainBuf.Len() {
+		(*st).plainBuf = ResetScratchBuf((*st).plainBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+		(*st).plainOff = 0
+	}
+	.Ok(take)
+}
+
+fun Ss2022ServerWrite(st: ^Ss2022ServerWriteState, transport: RelayStream, data: Slice[U8]) -> Unit ! io.IoError {
+	var off: I64 = 0
+	let total = data.Len()
+	if !(*st).headerSent {
+		let firstTake = if total <= wire.SS2022_MAX_CHUNK_LEN {
+			total
+		} else {
+			SS2022_RELAY_CHUNK_SIZE
+		}
+		let respSalt = match wire.GenerateSs2022Salt((*st).method) {
+			.Ok(s) => s
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		let respPrefix = match wire.EncodeSs2022TcpResponse(
+			(*st).method,
+			(*st).psk.AsSlice(),
+			respSalt.AsSlice(),
+			(*st).reqSalt.AsSlice(),
+			NowUnixSeconds() as U64,
+			data[0..firstTake],
+		) {
+			.Ok(b) => b
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		let subkey = match wire.DeriveSs2022SessionSubkey((*st).psk.AsSlice(), respSalt.AsSlice()) {
+			.Ok(k) => k
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		let aead = match wire.Ss2022Aead.New((*st).method, subkey.AsSlice()) {
+			.Ok(a) => a
+			.Err(e) => {
+				scrypto.Zeroize(subkey.AsSlice())
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+		}
+		scrypto.Zeroize(subkey.AsSlice())
+		var nonce = wire.NonceCounter.New()
+		_ = nonce.Increment()
+		_ = nonce.Increment()
+		try transport.WriteAllList(respPrefix)
+		(*st).headerSent = true
+		(*st).aead = .Some(aead)
+		(*st).nonce = nonce
+		off = firstTake
+	}
+	let aead = match (*st).aead {
+		.Some(a) => a
+		.None => return .Err(io.IoError.New(.Other, "ss2022 server: missing write AEAD"))
+	}
+	for off < total {
+		let rem = total - off
+		let take = if rem <= wire.SS2022_MAX_CHUNK_LEN {
+			rem
+		} else {
+			SS2022_RELAY_CHUNK_SIZE
+		}
+		(*st).encBuf.Clear()
+		var nonce = (*st).nonce
+		if let .Err(e) = wire.EncodeSs2022Chunk((*st).encBuf, aead, var nonce, data[off..off + take]) {
+			(*st).nonce = nonce
+			return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		(*st).nonce = nonce
+		try transport.WriteAllList((*st).encBuf)
+		off += take
+	}
+	(*st).encBuf = ResetScratchBuf((*st).encBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+	.Ok(.())
+}

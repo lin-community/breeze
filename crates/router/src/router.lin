@@ -1,0 +1,697 @@
+//! Ordered pure-Lin routing engine combining domain rules, CIDR LPM (`ip-trie`),
+//! GeoIP country lookup (`mmdb.Reader`), port/network filters, and optional SSRF guard.
+
+import ip_trie
+import mmdb
+
+/// Transport network protocol used for rule filtering.
+pub enum Network {
+	Tcp
+	Udp
+	Any
+}
+
+def Network: Eq, ToString {
+	pub fun Eq(self, other: Network) -> Bool {
+		match self {
+			.Tcp => match other {
+				.Tcp => true
+				_ => false
+			}
+			.Udp => match other {
+				.Udp => true
+				_ => false
+			}
+			.Any => match other {
+				.Any => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Tcp => "tcp"
+			.Udp => "udp"
+			.Any => "any"
+		}
+	}
+}
+
+fun NetworkMatches(filter: Network, actual: Network) -> Bool {
+	match filter {
+		.Any => true
+		.Tcp => match actual {
+			.Tcp => true
+			_ => false
+		}
+		.Udp => match actual {
+			.Udp => true
+			_ => false
+		}
+	}
+}
+
+/// Forwarding decision returned by `Router`.
+pub enum RouteAction {
+	Direct
+	Proxy(String)
+	Block
+}
+
+def RouteAction: Eq, ToString {
+	pub fun Eq(self, other: RouteAction) -> Bool {
+		match self {
+			.Direct => match other {
+				.Direct => true
+				_ => false
+			}
+			.Proxy(a) => match other {
+				.Proxy(b) => a == b
+				_ => false
+			}
+			.Block => match other {
+				.Block => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Direct => "direct"
+			.Proxy(tag) => "proxy:" + tag
+			.Block => "block"
+		}
+	}
+}
+
+/// Inclusive destination port range (`1..=65535`).
+pub struct PortRange {
+	pub start: U16
+	pub end: U16
+}
+
+def PortRange {
+	pub fun Single(port: U16) -> PortRange ! RouterError {
+		if port == 0u16 {
+			return .Err(RouterError.New(.InvalidPortRange, "port must be in 1..=65535"))
+		}
+		.Ok(PortRange{ start: port; end: port })
+	}
+
+	pub fun New(start: U16, end: U16) -> PortRange ! RouterError {
+		if start == 0u16 || end == 0u16 || start > end {
+			return .Err(RouterError.New(.InvalidPortRange, "invalid port range"))
+		}
+		.Ok(PortRange{ start: start; end: end })
+	}
+
+	pub fun Matches(self, port: U16) -> Bool {
+		port >= self.start && port <= self.end
+	}
+}
+
+def PortRange: Eq, ToString {
+	pub fun Eq(self, other: PortRange) -> Bool {
+		self.start == other.start && self.end == other.end
+	}
+
+	pub fun ToString(self) -> String {
+		if self.start == self.end {
+			return self.start.ToString()
+		}
+		self.start.ToString() + "-" + self.end.ToString()
+	}
+}
+
+/// Destination metadata evaluated against a `Router`.
+pub struct RouteRequest {
+	pub domain: ?String
+	pub ip: ?ip_trie.IpAddr
+	pub port: U16
+	pub network: Network
+}
+
+def RouteRequest {
+	pub fun ForDomain(domain: String, port: U16, network: Network) -> RouteRequest {
+		RouteRequest{
+			domain: .Some(domain)
+			ip: .None
+			port: port
+			network: network
+		}
+	}
+
+	pub fun ForIp(ip: ip_trie.IpAddr, port: U16, network: Network) -> RouteRequest {
+		RouteRequest{
+			domain: .None
+			ip: .Some(ip)
+			port: port
+			network: network
+		}
+	}
+
+	pub fun ForTarget(domain: ?String, ip: ?ip_trie.IpAddr, port: U16, network: Network) -> RouteRequest {
+		RouteRequest{
+			domain: domain
+			ip: ip
+			port: port
+			network: network
+		}
+	}
+}
+
+/// Condition variant stored inside an ordered `RouteRule`.
+pub enum RouteRuleKind {
+	Domain(DomainMatcher)
+	DomainTable(I64)
+	Cidr(ip_trie.IpPrefix)
+	CidrTable
+	GeoIp(String)
+	Port(PortRange)
+	Any
+}
+
+/// Single ordered routing rule with optional network and port filters.
+pub struct RouteRule {
+	pub kind: RouteRuleKind
+	pub network: Network
+	pub port: ?PortRange
+	pub action: RouteAction
+}
+
+/// Detailed routing result explaining which rule produced `action`.
+///
+/// `ruleIndex` is `>= 0` for matched rules, `-1` for default action, and `-2` for SSRF block.
+pub struct RouteDecision {
+	pub action: RouteAction
+	pub ruleIndex: I64
+	pub matchedBy: String
+}
+
+def RouteDecision: Eq, ToString {
+	pub fun Eq(self, other: RouteDecision) -> Bool {
+		self.action == other.action && self.ruleIndex == other.ruleIndex && self.matchedBy == other.matchedBy
+	}
+
+	pub fun ToString(self) -> String {
+		self.action.ToString() + " (" + self.matchedBy + ")"
+	}
+}
+
+fun NormalizeIsoCode(raw: String) -> String ! RouterError {
+	if raw.Len() != 2 {
+		return .Err(RouterError.New(.InvalidGeoCode, "ISO country code must be 2 ASCII letters: " + raw))
+	}
+	let buf: List[U8] = []
+	var i: I64 = 0
+	for i < 2 {
+		let b = raw.ByteAt(i)
+		if b >= b'a' && b <= b'z' {
+			buf.Push(b - 32u8)
+		} else if b >= b'A' && b <= b'Z' {
+			buf.Push(b)
+		} else {
+			return .Err(RouterError.New(.InvalidGeoCode, "ISO country code must be ASCII letters: " + raw))
+		}
+		i += 1
+	}
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
+fun UpperAscii(s: String) -> String {
+	let buf: List[U8] = []
+	var i: I64 = 0
+	let n = s.Len()
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'a' && b <= b'z' {
+			buf.Push(b - 32u8)
+		} else {
+			buf.Push(b)
+		}
+		i += 1
+	}
+	String.FromBytes(buf.AsSlice())
+}
+
+/// Ordered routing engine combining SSRF guard, zero-alloc `DomainByteTree` radix domain
+/// tables, dual-stack CIDR LPM (`ip-trie`), GeoIP MMDB lookup (`mmdb.Reader`), and port/network filters.
+pub struct Router {
+	rules: List[RouteRule]
+	ruleIndices: List[I64]
+	nextRuleIndex: I64
+	domainTables: List[DomainByteTree[RouteAction]]
+	cidrTrie: ip_trie.IpTrie[RouteAction]
+	hasCidrTableRule: Bool
+	geoDb: ?mmdb.Reader
+	ssrfGuard: ?SsrfGuard
+	pub defaultAction: RouteAction
+}
+
+def Router {
+	/// Creates an empty `Router` falling back to `defaultAction`.
+	pub fun New(defaultAction: RouteAction) -> Router {
+		let rules: List[RouteRule] = []
+		let ruleIndices: List[I64] = []
+		let domainTables: List[DomainByteTree[RouteAction]] = []
+		Router{
+			rules: rules
+			ruleIndices: ruleIndices
+			nextRuleIndex: 0
+			domainTables: domainTables
+			cidrTrie: ip_trie.IpTrie[RouteAction].New()
+			hasCidrTableRule: false
+			geoDb: .None
+			ssrfGuard: .None
+			defaultAction: defaultAction
+		}
+	}
+
+	fun PushIndexedRule(var self, rule: RouteRule) {
+		self.rules.Push(rule)
+		self.ruleIndices.Push(self.nextRuleIndex)
+		self.nextRuleIndex += 1
+	}
+
+	fun InsertPlainDomainRule(var self, isSuffix: Bool, normPattern: String, action: RouteAction) {
+		let prio = self.nextRuleIndex
+		self.nextRuleIndex += 1
+		let nRules = self.rules.Len()
+		if nRules > 0 {
+			if let .DomainTable(tblIdx) = self.rules[nRules - 1].kind {
+				var tbl = self.domainTables[tblIdx]
+				tbl.InsertNormalized(isSuffix, normPattern, prio, action)
+				self.domainTables.Set(tblIdx, tbl)
+				return
+			}
+		}
+		var tbl = DomainByteTree[RouteAction].New()
+		tbl.InsertNormalized(isSuffix, normPattern, prio, action)
+		let tblIdx = self.domainTables.Len()
+		self.domainTables.Push(tbl)
+		self.rules.Push(RouteRule{
+			kind: .DomainTable(tblIdx)
+			network: .Any
+			port: .None
+			action: self.defaultAction
+		})
+		self.ruleIndices.Push(prio)
+	}
+
+	/// Attaches an MMDB GeoIP reader for `GeoIp` rules.
+	pub fun SetGeoDb(var self, reader: mmdb.Reader) {
+		self.geoDb = .Some(reader)
+	}
+
+	/// Parses raw MMDB bytes and attaches the resulting GeoIP reader.
+	pub fun LoadGeoDbBytes(var self, data: Slice[U8]) -> Unit ! RouterError {
+		let reader = match mmdb.Reader.FromBytes(data) {
+			.Ok(r) => r
+			.Err(e) => return .Err(RouterError.New(.InvalidMmdb, e.ToString()))
+		}
+		self.geoDb = .Some(reader)
+		.Ok(.())
+	}
+
+	/// Attaches an `SsrfGuard` checked before routing rules.
+	pub fun SetSsrfGuard(var self, guard: SsrfGuard) {
+		self.ssrfGuard = .Some(guard)
+	}
+
+	/// Appends a custom `RouteRule` in evaluation order.
+	pub fun AddRule(var self, rule: RouteRule) {
+		if let .CidrTable = rule.kind {
+			self.hasCidrTableRule = true
+		}
+		if let .Domain(matcher) = rule.kind {
+			let isPlain = match rule.network {
+				.Any => match rule.port {
+					.None => true
+					.Some(_) => false
+				}
+				_ => false
+			}
+			if isPlain {
+				match matcher.kind {
+					.Exact => {
+						self.InsertPlainDomainRule(false, matcher.pattern, rule.action)
+						return
+					}
+					.Suffix => {
+						self.InsertPlainDomainRule(true, matcher.pattern, rule.action)
+						return
+					}
+					.Keyword => {}
+				}
+			}
+		}
+		self.PushIndexedRule(rule)
+	}
+
+	/// Appends an exact domain rule matching any network and port (indexed in `DomainByteTree`).
+	pub fun AddDomainExact(var self, domain: String, action: RouteAction) -> Unit ! RouterError {
+		let norm = try NormalizeDomain(domain)
+		self.InsertPlainDomainRule(false, norm, action)
+		.Ok(.())
+	}
+
+	/// Appends a label-boundary-safe domain suffix rule matching any network and port (indexed in `DomainByteTree`).
+	pub fun AddDomainSuffix(var self, suffix: String, action: RouteAction) -> Unit ! RouterError {
+		let norm = try NormalizeSuffix(suffix)
+		self.InsertPlainDomainRule(true, norm, action)
+		.Ok(.())
+	}
+
+	/// Appends a case-insensitive domain keyword rule matching any network and port.
+	pub fun AddDomainKeyword(var self, keyword: String, action: RouteAction) -> Unit ! RouterError {
+		let matcher = try DomainMatcher.Keyword(keyword)
+		self.PushIndexedRule(RouteRule{
+			kind: .Domain(matcher)
+			network: .Any
+			port: .None
+			action: action
+		})
+		.Ok(.())
+	}
+
+	/// Appends a domain matcher rule with explicit network and optional port filters.
+	pub fun AddDomainRule(var self, matcher: DomainMatcher, network: Network, port: ?PortRange, action: RouteAction) {
+		self.AddRule(RouteRule{
+			kind: .Domain(matcher)
+			network: network
+			port: port
+			action: action
+		})
+	}
+
+	/// Inserts a CIDR prefix into the dual-stack LPM table (`ip-trie`).
+	///
+	/// The first call inserts a `.CidrTable` slot at the current position in `rules`
+	/// so CIDR LPM evaluates in priority order alongside domain and GeoIP rules,
+	/// while overlapping CIDRs always resolve by longest prefix match.
+	pub fun AddCidr(var self, cidr: String, action: RouteAction) -> Unit ! RouterError {
+		let prefix = match ip_trie.IpPrefix.Parse(cidr) {
+			.Ok(p) => p
+			.Err(e) => return .Err(RouterError.New(.InvalidCidr, e.ToString()))
+		}
+		self.cidrTrie.Insert(prefix, action)
+		if !self.hasCidrTableRule {
+			self.hasCidrTableRule = true
+			self.PushIndexedRule(RouteRule{
+				kind: .CidrTable
+				network: .Any
+				port: .None
+				action: self.defaultAction
+			})
+		}
+		.Ok(.())
+	}
+
+	/// Inserts a single ordered CIDR rule with optional network/port filters.
+	pub fun AddCidrRule(
+		var self,
+		cidr: String,
+		network: Network,
+		port: ?PortRange,
+		action: RouteAction,
+	) -> Unit ! RouterError {
+		let prefix = match ip_trie.IpPrefix.Parse(cidr) {
+			.Ok(p) => p
+			.Err(e) => return .Err(RouterError.New(.InvalidCidr, e.ToString()))
+		}
+		self.PushIndexedRule(RouteRule{
+			kind: .Cidr(prefix)
+			network: network
+			port: port
+			action: action
+		})
+		.Ok(.())
+	}
+
+	/// Explicitly positions the dual-stack CIDR LPM table at the current rule index.
+	pub fun AddCidrTableSlot(var self) {
+		if !self.hasCidrTableRule {
+			self.hasCidrTableRule = true
+			self.PushIndexedRule(RouteRule{
+				kind: .CidrTable
+				network: .Any
+				port: .None
+				action: self.defaultAction
+			})
+		}
+	}
+
+	/// Appends a GeoIP ISO 3166-1 alpha-2 country rule (e.g. `"CN"`, `"US"`).
+	pub fun AddGeoIp(var self, isoCode: String, action: RouteAction) -> Unit ! RouterError {
+		let code = try NormalizeIsoCode(isoCode)
+		self.PushIndexedRule(RouteRule{
+			kind: .GeoIp(code)
+			network: .Any
+			port: .None
+			action: action
+		})
+		.Ok(.())
+	}
+
+	/// Appends a GeoIP rule with explicit network and optional port filters.
+	pub fun AddGeoIpRule(
+		var self,
+		isoCode: String,
+		network: Network,
+		port: ?PortRange,
+		action: RouteAction,
+	) -> Unit ! RouterError {
+		let code = try NormalizeIsoCode(isoCode)
+		self.PushIndexedRule(RouteRule{
+			kind: .GeoIp(code)
+			network: network
+			port: port
+			action: action
+		})
+		.Ok(.())
+	}
+
+	/// Appends a port-range rule with an optional network filter.
+	pub fun AddPortRule(var self, portRange: PortRange, network: Network, action: RouteAction) {
+		self.PushIndexedRule(RouteRule{
+			kind: .Port(portRange)
+			network: network
+			port: .None
+			action: action
+		})
+	}
+
+	/// Appends a catch-all rule constrained by network (e.g. UDP -> Block).
+	pub fun AddNetworkRule(var self, network: Network, action: RouteAction) {
+		self.PushIndexedRule(RouteRule{
+			kind: .Any
+			network: network
+			port: .None
+			action: action
+		})
+	}
+
+	/// Looks up the longest matching prefix in the CIDR LPM table directly.
+	pub fun LookupCidrLpm(self, ip: ip_trie.IpAddr) -> ?ip_trie.IpMatch[RouteAction] {
+		self.cidrTrie.LookupLongest(ip)
+	}
+
+	/// Evaluates `req` against the optional SSRF guard, ordered rules, CIDR LPM table,
+	/// GeoIP database, and finally `defaultAction`.
+	pub fun Route(self, req: RouteRequest) -> RouteDecision {
+		let normIp: ?ip_trie.IpAddr = match req.ip {
+			.Some(ip) => .Some(ip.Normalize())
+			.None => .None
+		}
+
+		// 1. Optional SSRF guard runs before all routing rules.
+		if let .Some(guard) = self.ssrfGuard {
+			if let .Some(ip) = normIp {
+				if let .Some(kind) = guard.BlockedReason(ip) {
+					return RouteDecision{ action: .Block; ruleIndex: -2; matchedBy: "ssrf:" + kind.ToString() }
+				}
+			}
+		}
+
+		// Validate domain once without allocating; normalize lazily only if needed by keyword/filtered rules.
+		var rawDomain = ""
+		var domainEnd: I64 = 0
+		var domainValid = false
+		if let .Some(d) = req.domain {
+			if let .Ok(scan) = ScanDomain(d) {
+				rawDomain = d
+				domainEnd = scan.end
+				domainValid = true
+			}
+		}
+		var normDomainLoaded = false
+		var normDomain: ?String = .None
+
+		// Lazily query MMDB at most once per Route() call.
+		var geoQueried = false
+		var geoCode: ?String = .None
+
+		var i: I64 = 0
+		let n = self.rules.Len()
+		for i < n {
+			let rule = self.rules[i]
+			let logicalIdx = self.ruleIndices[i]
+			if !NetworkMatches(rule.network, req.network) {
+				i += 1
+				continue
+			}
+			if let .Some(pr) = rule.port {
+				if !pr.Matches(req.port) {
+					i += 1
+					continue
+				}
+			}
+			match rule.kind {
+				.DomainTable(tblIdx) => {
+					if domainValid {
+						if let .Some(hit) = self.domainTables[tblIdx].LookupValidated(rawDomain, domainEnd) {
+							let label = if hit.isSuffix {
+								"domain:suffix:" + hit.pattern
+							} else {
+								"domain:exact:" + hit.pattern
+							}
+							return RouteDecision{ action: hit.value; ruleIndex: hit.priority; matchedBy: label }
+						}
+					}
+				}
+				.Domain(matcher) => {
+					if domainValid {
+						if !normDomainLoaded {
+							normDomainLoaded = true
+							normDomain = match NormalizeDomain(rawDomain) {
+								.Ok(norm) => .Some(norm)
+								.Err(_) => .None
+							}
+						}
+						if let .Some(d) = normDomain {
+							if matcher.MatchesNormalized(d) {
+								return RouteDecision{
+									action: rule.action
+									ruleIndex: logicalIdx
+									matchedBy: "domain:" + matcher.ToString()
+								}
+							}
+						}
+					}
+				}
+				.Cidr(prefix) => {
+					if let .Some(ip) = normIp {
+						if prefix.Contains(ip) {
+							return RouteDecision{
+								action: rule.action
+								ruleIndex: logicalIdx
+								matchedBy: "cidr:" + prefix.ToString()
+							}
+						}
+					}
+				}
+				.CidrTable => {
+					if let .Some(ip) = normIp {
+						if let .Some(hit) = self.cidrTrie.LookupLongest(ip) {
+							return RouteDecision{
+								action: hit.value
+								ruleIndex: logicalIdx
+								matchedBy: "cidr_lpm:" + hit.prefix.ToString()
+							}
+						}
+					}
+				}
+				.GeoIp(wantIso) => {
+					if let .Some(ip) = normIp {
+						if !geoQueried {
+							geoQueried = true
+							if let .Some(db) = self.geoDb {
+								match db.LookupIsoCode(ip.ToString()) {
+									.Ok(optIso) => match optIso {
+										.Some(code) => {
+											geoCode = .Some(UpperAscii(code))
+										}
+										.None => {}
+									}
+									.Err(_) => {}
+								}
+							}
+						}
+						if let .Some(gotIso) = geoCode {
+							if gotIso == wantIso {
+								return RouteDecision{
+									action: rule.action
+									ruleIndex: logicalIdx
+									matchedBy: "geoip:" + wantIso
+								}
+							}
+						}
+					}
+				}
+				.Port(pr) => {
+					if pr.Matches(req.port) {
+						return RouteDecision{
+							action: rule.action
+							ruleIndex: logicalIdx
+							matchedBy: "port:" + pr.ToString()
+						}
+					}
+				}
+				.Any => {
+					return RouteDecision{
+						action: rule.action
+						ruleIndex: logicalIdx
+						matchedBy: "any:" + rule.network.ToString()
+					}
+				}
+			}
+			i += 1
+		}
+
+		// Fallback check if CIDR entries exist without a positioned slot.
+		if !self.hasCidrTableRule {
+			if let .Some(ip) = normIp {
+				if let .Some(hit) = self.cidrTrie.LookupLongest(ip) {
+					return RouteDecision{
+						action: hit.value
+						ruleIndex: -1
+						matchedBy: "cidr_lpm:" + hit.prefix.ToString()
+					}
+				}
+			}
+		}
+
+		RouteDecision{ action: self.defaultAction; ruleIndex: -1; matchedBy: "default" }
+	}
+
+	/// Convenience wrapper returning only the resulting `RouteAction`.
+	pub fun Decide(self, req: RouteRequest) -> RouteAction {
+		self.Route(req).action
+	}
+
+	/// Strictly validates optional domain and IP strings before routing.
+	pub fun RouteTarget(
+		self,
+		domain: ?String,
+		ipStr: ?String,
+		port: U16,
+		network: Network,
+	) -> RouteDecision ! RouterError {
+		let checkedDomain: ?String = match domain {
+			.Some(d) => .Some(try NormalizeDomain(d))
+			.None => .None
+		}
+		let checkedIp: ?ip_trie.IpAddr = match ipStr {
+			.Some(s) => {
+				match ip_trie.IpAddr.Parse(s) {
+					.Ok(ip) => .Some(ip)
+					.Err(e) => return .Err(RouterError.New(.InvalidIp, e.ToString()))
+				}
+			}
+			.None => .None
+		}
+		.Ok(self.Route(RouteRequest.ForTarget(checkedDomain, checkedIp, port, network)))
+	}
+}

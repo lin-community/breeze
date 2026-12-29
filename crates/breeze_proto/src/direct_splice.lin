@@ -1,0 +1,759 @@
+//! 1:1 Direct-Splice state machine (Pure Plan A + optional outer unwrap flag) and
+//! `TLS13RecordScanner` strictly validating inner TLS 1.3 `supported_versions == 0x0304`.
+
+/// Exact Direct-Splice and TLS 1.3 record scanner constants.
+pub const DIRECT_SPLICE_STREAM_ID: U32 = 1u32
+
+pub const DIRECT_SPLICE_PAD_MIN: I64 = 32
+pub const DIRECT_SPLICE_PAD_MAX: I64 = 512
+
+pub const TLS13_RECORD_HEADER_LEN: I64 = 5
+pub const TLS13_MAX_RECORD_PAYLOAD: I64 = 16640 // 16384 + 256
+pub const TLS13_REC_CHANGE_CIPHER_SPEC: U8 = 0x14u8
+pub const TLS13_REC_ALERT: U8 = 0x15u8
+pub const TLS13_REC_HANDSHAKE: U8 = 0x16u8
+pub const TLS13_REC_APPLICATION_DATA: U8 = 0x17u8
+pub const TLS13_HANDSHAKE_CLIENT: U8 = 0x01u8
+pub const TLS13_HANDSHAKE_SERVER: U8 = 0x02u8
+pub const TLS13_EXT_SUPPORTED_VER: U16 = 0x002bu16
+pub const TLS13_VERSION_WIRE: U16 = 0x0304u16
+
+pub const MAX_TLS13_INSPECT_RECORDS: I64 = 8
+pub const MAX_TLS13_HELLO_INSPECT: I64 = 8192
+
+/// Samples a CSPRNG TLS-like random padding length in `[32..512]` bounded by `MAX_FRAME_BODY - payloadLen`.
+pub fun ChooseDirectSplicePadLen(payloadLen: I64) -> I64 {
+	let rem = MAX_FRAME_BODY - payloadLen
+	let maxPad = if rem < DIRECT_SPLICE_PAD_MAX {
+		rem
+	} else {
+		DIRECT_SPLICE_PAD_MAX
+	}
+	if maxPad <= 0 {
+		return 0
+	}
+	let r: I64 = match RandomBytesChecked(2) {
+		.Ok(rb) => ReadU16BE(rb.AsSlice(), 0) as I64
+		.Err(_) => 0
+	}
+	if maxPad <= DIRECT_SPLICE_PAD_MIN {
+		return 1 + r % maxPad
+	}
+	var upper = maxPad
+	if payloadLen >= 900 && 256 < upper {
+		upper = 256
+	}
+	let span = upper - DIRECT_SPLICE_PAD_MIN + 1
+	DIRECT_SPLICE_PAD_MIN + r % span
+}
+
+/// Strictly parses a TLS Handshake record body and returns `true` ONLY for
+/// ClientHello (`0x01`) or ServerHello (`0x02`) carrying the `supported_versions` (`0x002b`)
+/// extension with TLS 1.3 (`0x0304`). Rejects TLS 1.2 downgrades and all other handshake types.
+pub fun ParseInnerHelloHasTLS13(hs: Slice[U8]) -> Bool {
+	if hs.Len() < 4 + 2 + 32 + 1 {
+		return false
+	}
+	let hsType = hs[0]
+	if hsType != TLS13_HANDSHAKE_CLIENT && hsType != TLS13_HANDSHAKE_SERVER {
+		return false
+	}
+	let msgLen = ((hs[1] as I64) << 16) | ((hs[2] as I64) << 8) | (hs[3] as I64)
+	let availBody = hs.Len() - 4
+	let bodyEnd = if availBody > msgLen {
+		4 + msgLen
+	} else {
+		hs.Len()
+	}
+	let body = hs[4..bodyEnd]
+	if body.Len() < 2 + 32 + 1 {
+		return false
+	}
+	var pos: I64 = 2 + 32 // legacy_version (2) + random (32)
+	let sidLen = body[pos] as I64
+	pos += 1
+	if body.Len() - pos < sidLen {
+		return false
+	}
+	pos += sidLen
+
+	if hsType == TLS13_HANDSHAKE_CLIENT {
+		if body.Len() - pos < 2 {
+			return false
+		}
+		let csLen = ReadU16BE(body, pos) as I64
+		pos += 2
+		if csLen == 0 || csLen % 2 != 0 || body.Len() - pos < csLen + 1 {
+			return false
+		}
+		pos += csLen
+		let compLen = body[pos] as I64
+		pos += 1
+		if compLen == 0 || body.Len() - pos < compLen {
+			return false
+		}
+		pos += compLen
+	} else {
+		if body.Len() - pos < 3 {
+			return false
+		}
+		pos += 3 // cipher_suite (2) + compression_method (1)
+	}
+
+	if body.Len() - pos < 2 {
+		return false
+	}
+	var extTotal = ReadU16BE(body, pos) as I64
+	pos += 2
+	if extTotal > body.Len() - pos {
+		extTotal = body.Len() - pos
+	}
+	let extEnd = pos + extTotal
+
+	for extEnd - pos >= 4 {
+		let extType = ReadU16BE(body, pos)
+		let extLen = ReadU16BE(body, pos + 2) as I64
+		pos += 4
+		if extLen > extEnd - pos {
+			return false
+		}
+		let extStart = pos
+		pos += extLen
+		if extType != TLS13_EXT_SUPPORTED_VER {
+			continue
+		}
+		if hsType == TLS13_HANDSHAKE_SERVER {
+			return extLen == 2 && ReadU16BE(body, extStart) == TLS13_VERSION_WIRE
+		}
+		if extLen < 3 {
+			return false
+		}
+		let listLen = body[extStart] as I64
+		if listLen < 2 || listLen % 2 != 0 || 1 + listLen > extLen {
+			return false
+		}
+		var j: I64 = 1
+		for j + 1 < 1 + listLen {
+			if ReadU16BE(body, extStart + j) == TLS13_VERSION_WIRE {
+				return true
+			}
+			j += 2
+		}
+		return false
+	}
+	false
+}
+
+/// Result returned by `TLS13RecordScanner.Feed`.
+pub struct TLS13ScanResult {
+	pub switchReady: Bool
+	pub splitAt: I64
+	pub isNotTLS: Bool
+}
+
+/// Incrementally parses inner TLS 1.3 record boundaries across arbitrarily fragmented writes
+/// and strictly verifies `supported_versions == 0x0304` before permitting Direct-Splice switchover.
+/// Non-TLS-1.3 traffic (TLS 1.2, HTTP, SSH, binary) fails closed with `isNotTLS == true`.
+pub struct TLS13RecordScanner {
+	hdr: Array[U8, 5]
+	hdrGot: I64
+	recType: U8
+	recRem: I64
+	recordsSeen: I64
+	sawTLS13: Bool
+	helloBuf: List[U8]
+	notTLS: Bool
+	switched: Bool
+}
+
+def TLS13RecordScanner {
+	pub fun New() -> TLS13RecordScanner {
+		TLS13RecordScanner{
+			hdr: Array.Zero()
+			hdrGot: 0
+			recType: 0u8
+			recRem: 0
+			recordsSeen: 0
+			sawTLS13: false
+			helloBuf: []
+			notTLS: false
+			switched: false
+		}
+	}
+
+	pub fun IsNotTLS(self) -> Bool {
+		self.notTLS
+	}
+
+	pub fun IsSwitched(self) -> Bool {
+		self.switched
+	}
+
+	pub fun SawTLS13(self) -> Bool {
+		self.sawTLS13
+	}
+
+	fun MarkNotTLS(var self) -> TLS13ScanResult {
+		if self.helloBuf.Len() > 0 {
+			ZeroizeList(self.helloBuf)
+			self.helloBuf = []
+		}
+		self.notTLS = true
+		TLS13ScanResult{ switchReady: false; splitAt: 0; isNotTLS: true }
+	}
+
+	/// Inspects `chunk` and reports whether a verified TLS 1.3 ApplicationData (`0x17 0x03 0x03`)
+	/// record boundary completed at `splitAt`. Bytes in `chunk[splitAt..]` flow raw without double encryption.
+	pub fun Feed(var self, chunk: Slice[U8]) -> TLS13ScanResult {
+		if self.switched || self.notTLS {
+			return TLS13ScanResult{ switchReady: false; splitAt: 0; isNotTLS: self.notTLS }
+		}
+		var i: I64 = 0
+		for i < chunk.Len() {
+			if self.recRem == 0 {
+				let b = chunk[i]
+				self.hdr[self.hdrGot] = b
+				self.hdrGot += 1
+				i += 1
+
+				if self.hdrGot == 1 {
+					if self.recordsSeen == 0 && b != TLS13_REC_HANDSHAKE {
+						return self.MarkNotTLS()
+					}
+					if b != TLS13_REC_HANDSHAKE && b != TLS13_REC_CHANGE_CIPHER_SPEC &&
+							b != TLS13_REC_APPLICATION_DATA {
+						return self.MarkNotTLS()
+					}
+				} else if self.hdrGot == 2 {
+					if b != 0x03u8 {
+						return self.MarkNotTLS()
+					}
+				} else if self.hdrGot == 3 {
+					if b < 0x01u8 || b > 0x04u8 {
+						return self.MarkNotTLS()
+					}
+					if self.hdr[0] == TLS13_REC_APPLICATION_DATA && b != 0x03u8 {
+						return self.MarkNotTLS()
+					}
+				} else if self.hdrGot == TLS13_RECORD_HEADER_LEN {
+					let recLen = (((self.hdr[3] as U16) << 8u16) | (self.hdr[4] as U16)) as I64
+					if recLen == 0 || recLen > TLS13_MAX_RECORD_PAYLOAD {
+						return self.MarkNotTLS()
+					}
+					self.recType = self.hdr[0]
+					self.recRem = recLen
+					self.hdrGot = 0
+					self.recordsSeen += 1
+				}
+				continue
+			}
+
+			let remainChunk = chunk.Len() - i
+			let take = if self.recRem < remainChunk {
+				self.recRem
+			} else {
+				remainChunk
+			}
+			let part = chunk[i..i + take]
+			i += take
+			self.recRem -= take
+
+			if self.recType == TLS13_REC_HANDSHAKE {
+				if self.helloBuf.Len() == 0 && self.recRem == 0 {
+					if !ParseInnerHelloHasTLS13(part) {
+						return self.MarkNotTLS()
+					}
+					self.sawTLS13 = true
+				} else {
+					let avail = MAX_TLS13_HELLO_INSPECT - self.helloBuf.Len()
+					if avail > 0 {
+						let copyN = if take < avail { take } else { avail }
+						self.helloBuf.AppendSlice(part[0..copyN])
+					}
+					if self.recRem == 0 {
+						let ok = ParseInnerHelloHasTLS13(self.helloBuf.AsSlice())
+						ZeroizeList(self.helloBuf)
+						self.helloBuf = []
+						if !ok {
+							return self.MarkNotTLS()
+						}
+						self.sawTLS13 = true
+					}
+				}
+			}
+
+			if self.recRem == 0 {
+				if self.recType == TLS13_REC_APPLICATION_DATA {
+					if self.sawTLS13 {
+						self.switched = true
+						return TLS13ScanResult{ switchReady: true; splitAt: i; isNotTLS: false }
+					}
+					return self.MarkNotTLS()
+				}
+				if self.recordsSeen >= MAX_TLS13_INSPECT_RECORDS {
+					return self.MarkNotTLS()
+				}
+			}
+		}
+		TLS13ScanResult{ switchReady: false; splitAt: 0; isNotTLS: false }
+	}
+}
+
+/// Phase of a 1:1 Direct-Splice direction.
+pub enum DirectSplicePhase {
+	FramedEncrypted
+	SwitchedPassthrough
+	FallbackPermanentFramed
+}
+
+/// Outbound result produced by `DirectSpliceState.ProcessOutbound`.
+pub struct DirectSpliceOutbound {
+	/// Zero or more encrypted 10B AEAD wire records to send over the outer transport.
+	pub wireFrames: List[U8]
+	/// Raw inner TLS 1.3 bytes to send directly (non-empty on/after switchover).
+	pub rawPassthrough: List[U8]
+	/// True if this call performed the TX switchover transition.
+	pub switchedNow: Bool
+	/// True if outer TLS unwrap should be invoked for the write side.
+	pub unwrapOuterNow: Bool
+}
+
+/// Inbound result produced by `DirectSpliceState.ProcessInbound`.
+pub struct DirectSpliceInbound {
+	/// Decrypted payload (and/or raw passthrough tail in exact wire order).
+	pub payload: List[U8]
+	/// Optional control frame response (e.g. PONG for PING) to write back.
+	pub controlReply: List[U8]
+	/// Total input wire bytes consumed.
+	pub consumed: I64
+	/// True if EOF / FIN was observed.
+	pub eof: Bool
+	/// True if this call performed the RX switchover transition.
+	pub switchedNow: Bool
+	/// True if outer TLS unwrap should be invoked for the read side.
+	pub unwrapOuterNow: Bool
+}
+
+/// 1:1 Direct-Splice state machine (Pure Plan A + optional outer-unwrap negotiation)
+/// over a single TCP-Reality stream (`StreamID == 1`).
+pub struct DirectSpliceState {
+	dst: WireAddr
+	outerUnwrap: Bool
+	outerExactDisabled: Bool
+
+	tx: AEADDirectionState
+	rx: AEADDirectionState
+	scanner: TLS13RecordScanner
+
+	writeSwitched: Bool
+	writeOuterRaw: Bool
+	writeClosed: Bool
+
+	readSwitched: Bool
+	readOuterRaw: Bool
+	readEOF: Bool
+}
+
+def DirectSpliceState {
+	/// Constructs a new 1:1 Direct-Splice state machine from established 1-RTT AEAD states.
+	pub fun New(
+		dst: WireAddr,
+		tx: AEADDirectionState,
+		rx: AEADDirectionState,
+		outerUnwrapGranted: Bool,
+	) -> DirectSpliceState ! ProtoError {
+		if !tx.IsActive() || !rx.IsActive() {
+			return .Err(ProtoError.New(.InvalidConfig, "breeze-mux: Direct-Splice requires active TX/RX AEAD states"))
+		}
+		.Ok(DirectSpliceState{
+			dst: dst
+			outerUnwrap: outerUnwrapGranted
+			outerExactDisabled: !outerUnwrapGranted
+			tx: tx
+			rx: rx
+			scanner: TLS13RecordScanner.New()
+			writeSwitched: false
+			writeOuterRaw: false
+			writeClosed: false
+			readSwitched: false
+			readOuterRaw: false
+			readEOF: false
+		})
+	}
+
+	/// Strictly returns `false` because Direct-Splice occupies a 1:1 non-multiplexed stream.
+	pub fun IsMultiplexed(self) -> Bool {
+		false
+	}
+
+	pub fun Destination(self) -> WireAddr {
+		self.dst
+	}
+
+	pub fun ReadSwitched(self) -> Bool {
+		self.readSwitched
+	}
+
+	pub fun WriteSwitched(self) -> Bool {
+		self.writeSwitched
+	}
+
+	/// Reports whether BOTH directions have permanently exited 10B AEAD framing.
+	pub fun IsDirectSpliced(self) -> Bool {
+		self.readSwitched && self.writeSwitched
+	}
+
+	pub fun ReadOuterUnwrapped(self) -> Bool {
+		self.readOuterRaw
+	}
+
+	pub fun WriteOuterUnwrapped(self) -> Bool {
+		self.writeOuterRaw
+	}
+
+	pub fun IsOuterUnwrapped(self) -> Bool {
+		self.readOuterRaw && self.writeOuterRaw
+	}
+
+	/// Reports whether non-TLS-1.3 traffic triggered Pure Plan A permanent encrypted fallback.
+	pub fun IsFallbackPermanentFramed(self) -> Bool {
+		self.scanner.IsNotTLS()
+	}
+
+	pub fun WritePhase(self) -> DirectSplicePhase {
+		if self.writeSwitched {
+			return .SwitchedPassthrough
+		}
+		if self.scanner.IsNotTLS() {
+			return .FallbackPermanentFramed
+		}
+		.FramedEncrypted
+	}
+
+	pub fun ReadPhase(self) -> DirectSplicePhase {
+		if self.readSwitched {
+			return .SwitchedPassthrough
+		}
+		if self.scanner.IsNotTLS() {
+			return .FallbackPermanentFramed
+		}
+		.FramedEncrypted
+	}
+
+	/// Encodes the initial `0x01 SYN(TCP, DIRECT_SPLICE_HINT)` frame on `StreamID = 1` with CSPRNG padding.
+	pub fun EncodeSYN(var self, dst: WireAddr) -> List[U8] ! ProtoError {
+		if self.writeClosed || self.writeSwitched {
+			return .Err(ProtoError.New(.Closed, "breeze-mux: Direct-Splice write side closed or switched"))
+		}
+		let synPayload = try EncodeSYNPayload(WIRE_NET_TCP, dst)
+		let padLen = ChooseDirectSplicePadLen(synPayload.Len())
+		let pad = try RandomBytesChecked(padLen)
+		let rec = try SealRecord(
+			var self.tx,
+			FrameHeader{
+				frameType: FRAME_SYN
+				flags: FLAG_SYN_DIRECT_SPLICE_HINT
+				streamID: DIRECT_SPLICE_STREAM_ID
+				payloadLen: 0u16
+				padLen: 0u16
+			},
+			synPayload.AsSlice(),
+			pad.AsSlice(),
+		)
+		self.dst = dst
+		.Ok(rec)
+	}
+
+	/// Decodes and validates the initial `0x01 SYN` frame on `StreamID = 1` (server side).
+	pub fun DecodeSYN(var self, wireRecord: Slice[U8]) -> SYNPayload ! ProtoError {
+		if self.readSwitched {
+			return .Err(ProtoError.New(.Closed, "breeze-mux: Direct-Splice read side already switched"))
+		}
+		let dec = try OpenRecord(var self.rx, wireRecord)
+		if dec.header.frameType != FRAME_SYN || dec.header.streamID != DIRECT_SPLICE_STREAM_ID {
+			return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: expected SYN on StreamID 1"))
+		}
+		let syn = try DecodeSYNPayload(dec.payload.AsSlice())
+		self.dst = syn.addr
+		.Ok(syn)
+	}
+
+	fun SealFramedChunks(var self, data: Slice[U8], finalFlags: U8) -> List[U8] ! ProtoError {
+		let maxChunk = MAX_FRAME_BODY - DIRECT_SPLICE_PAD_MAX
+		let out: List[U8] = []
+		if data.Len() == 0 {
+			let pad = try RandomBytesChecked(ChooseDirectSplicePadLen(0))
+			let rec = try SealRecord(
+				var self.tx,
+				FrameHeader{
+					frameType: FRAME_DATA
+					flags: finalFlags
+					streamID: DIRECT_SPLICE_STREAM_ID
+					payloadLen: 0u16
+					padLen: 0u16
+				},
+				data,
+				pad.AsSlice(),
+			)
+			out.AppendSlice(rec.AsSlice())
+			return .Ok(out)
+		}
+		var off: I64 = 0
+		for off < data.Len() {
+			let rem = data.Len() - off
+			let take = if rem > maxChunk { maxChunk } else { rem }
+			let flags = if off + take >= data.Len() {
+				finalFlags
+			} else {
+				0u8
+			}
+			let pad = try RandomBytesChecked(ChooseDirectSplicePadLen(take))
+			let rec = try SealRecord(
+				var self.tx,
+				FrameHeader{
+					frameType: FRAME_DATA
+					flags: flags
+					streamID: DIRECT_SPLICE_STREAM_ID
+					payloadLen: 0u16
+					padLen: 0u16
+				},
+				data[off..off + take],
+				pad.AsSlice(),
+			)
+			out.AppendSlice(rec.AsSlice())
+			off += take
+		}
+		.Ok(out)
+	}
+
+	/// Processes outbound plaintext through `TLS13RecordScanner`:
+	/// - Pre-switchover / non-TLS-1.3 fallback: seals CSPRNG-padded `0x02 DATA` frames.
+	/// - On verified TLS 1.3 ApplicationData boundary: seals prefix with `FLAG_DATA_SPLICE_SWITCHOVER`,
+	///   immediately zeroes `tx` AEAD state, switches to passthrough, and returns `suffix` raw.
+	pub fun ProcessOutbound(var self, plainChunk: Slice[U8]) -> DirectSpliceOutbound ! ProtoError {
+		if plainChunk.Len() == 0 {
+			return .Ok(DirectSpliceOutbound{
+				wireFrames: []
+				rawPassthrough: []
+				switchedNow: false
+				unwrapOuterNow: false
+			})
+		}
+		if self.writeClosed {
+			return .Err(ProtoError.New(.Closed, "breeze-mux: Direct-Splice write side closed"))
+		}
+		if self.writeSwitched {
+			return .Ok(DirectSpliceOutbound{
+				wireFrames: []
+				rawPassthrough: CloneSlice(plainChunk)
+				switchedNow: false
+				unwrapOuterNow: false
+			})
+		}
+
+		let scan = self.scanner.Feed(plainChunk)
+		if scan.isNotTLS {
+			self.outerExactDisabled = true
+			self.outerUnwrap = false
+		}
+		if !scan.switchReady {
+			let framed = try self.SealFramedChunks(plainChunk, 0u8)
+			return .Ok(DirectSpliceOutbound{
+				wireFrames: framed
+				rawPassthrough: []
+				switchedNow: false
+				unwrapOuterNow: false
+			})
+		}
+
+		let prefix = plainChunk[0..scan.splitAt]
+		let suffix = plainChunk[scan.splitAt..plainChunk.Len()]
+		let framed = try self.SealFramedChunks(prefix, FLAG_DATA_SPLICE_SWITCHOVER)
+
+		// Permanently scrub TX AEAD key material on switchover.
+		self.tx.Zero()
+		self.writeSwitched = true
+		let unwrapNow = self.outerUnwrap
+		if unwrapNow {
+			self.writeOuterRaw = true
+		}
+
+		.Ok(DirectSpliceOutbound{
+			wireFrames: framed
+			rawPassthrough: CloneSlice(suffix)
+			switchedNow: true
+			unwrapOuterNow: unwrapNow
+		})
+	}
+
+	/// Processes inbound wire bytes:
+	/// - If already switched: passes bytes through verbatim.
+	/// - Otherwise opens one AEAD record; on `FLAG_DATA_SPLICE_SWITCHOVER`, scrubs `rx` AEAD state,
+	///   switches to passthrough, and preserves `decryptedPayload || trailingRawTail` in exact wire order.
+	pub fun ProcessInbound(var self, wireData: Slice[U8]) -> DirectSpliceInbound ! ProtoError {
+		if wireData.Len() == 0 {
+			return .Ok(DirectSpliceInbound{
+				payload: []
+				controlReply: []
+				consumed: 0
+				eof: self.readEOF
+				switchedNow: false
+				unwrapOuterNow: false
+			})
+		}
+		if self.readSwitched {
+			return .Ok(DirectSpliceInbound{
+				payload: CloneSlice(wireData)
+				controlReply: []
+				consumed: wireData.Len()
+				eof: false
+				switchedNow: false
+				unwrapOuterNow: false
+			})
+		}
+		if self.readEOF {
+			return .Ok(DirectSpliceInbound{
+				payload: []
+				controlReply: []
+				consumed: 0
+				eof: true
+				switchedNow: false
+				unwrapOuterNow: false
+			})
+		}
+
+		let dec = try OpenRecord(var self.rx, wireData)
+		let hdr = dec.header
+		if hdr.frameType == FRAME_DATA {
+			if hdr.streamID != DIRECT_SPLICE_STREAM_ID {
+				return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: Direct-Splice DATA must use StreamID 1"))
+			}
+			if (hdr.flags & FLAG_DATA_FIN_INLINE) != 0u8 {
+				self.readEOF = true
+			}
+			if (hdr.flags & FLAG_DATA_SPLICE_SWITCHOVER) != 0u8 {
+				self.rx.Zero()
+				self.readSwitched = true
+				let unwrapNow = self.outerUnwrap
+				if unwrapNow {
+					self.readOuterRaw = true
+				} else {
+					self.outerExactDisabled = true
+				}
+				// Deliver decrypted switchover payload FIRST, then any coalesced raw tail in exact order.
+				let out = CloneList(dec.payload)
+				if dec.consumed < wireData.Len() {
+					out.AppendSlice(wireData[dec.consumed..wireData.Len()])
+				}
+				return .Ok(DirectSpliceInbound{
+					payload: out
+					controlReply: []
+					consumed: wireData.Len()
+					eof: self.readEOF
+					switchedNow: true
+					unwrapOuterNow: unwrapNow
+				})
+			}
+			return .Ok(DirectSpliceInbound{
+				payload: dec.payload
+				controlReply: []
+				consumed: dec.consumed
+				eof: self.readEOF
+				switchedNow: false
+				unwrapOuterNow: false
+			})
+		}
+		if hdr.frameType == FRAME_FIN {
+			self.readEOF = true
+			return .Ok(DirectSpliceInbound{
+				payload: []
+				controlReply: []
+				consumed: dec.consumed
+				eof: true
+				switchedNow: false
+				unwrapOuterNow: false
+			})
+		}
+		if hdr.frameType == FRAME_RST {
+			let code = if dec.payload.Len() > 0 {
+				dec.payload[0]
+			} else {
+				RST_PROTOCOL_ERROR
+			}
+			return .Err(ProtoError.WithCode(.StreamReset, code, "breeze-mux: Direct-Splice stream reset"))
+		}
+		if hdr.frameType == FRAME_ADMISSION_REJECT {
+			let info = try DecodeAdmissionRejectPayload(dec.payload.AsSlice())
+			return .Err(ProtoError.WithCode(.AdmissionRejected, info.reasonCode, "breeze-mux: Direct-Splice admission rejected"))
+		}
+		if hdr.frameType == FRAME_PING_PONG {
+			var reply: List[U8] = []
+			if (hdr.flags & FLAG_PONG) == 0u8 && !self.writeClosed && !self.writeSwitched && self.tx.IsActive() {
+				let emptyPad: List[U8] = []
+				reply = try SealRecord(
+					var self.tx,
+					FrameHeader{
+						frameType: FRAME_PING_PONG
+						flags: FLAG_PONG
+						streamID: 0u32
+						payloadLen: 0u16
+						padLen: 0u16
+					},
+					dec.payload.AsSlice(),
+					emptyPad.AsSlice(),
+				)
+			}
+			return .Ok(DirectSpliceInbound{
+				payload: []
+				controlReply: reply
+				consumed: dec.consumed
+				eof: false
+				switchedNow: false
+				unwrapOuterNow: false
+			})
+		}
+		if hdr.frameType == FRAME_WINDOW_UPDATE || hdr.frameType == FRAME_GOAWAY {
+			return .Ok(DirectSpliceInbound{
+				payload: []
+				controlReply: []
+				consumed: dec.consumed
+				eof: false
+				switchedNow: false
+				unwrapOuterNow: false
+			})
+		}
+		.Err(ProtoError.New(.InvalidFrame, "breeze-mux: unexpected frame type in Direct-Splice"))
+	}
+
+	/// Emits a `0x03 FIN` record if not yet switched, or marks write side closed for raw TCP half-close.
+	pub fun CloseWrite(var self) -> List[U8] ! ProtoError {
+		if self.writeClosed {
+			return .Ok([])
+		}
+		self.writeClosed = true
+		if !self.writeSwitched && self.tx.IsActive() {
+			let empty: List[U8] = []
+			return SealRecord(
+				var self.tx,
+				FrameHeader{
+					frameType: FRAME_FIN
+					flags: 0u8
+					streamID: DIRECT_SPLICE_STREAM_ID
+					payloadLen: 0u16
+					padLen: 0u16
+				},
+				empty.AsSlice(),
+				empty.AsSlice(),
+			)
+		}
+		.Ok([])
+	}
+
+	/// Scrubs remaining TX and RX AEAD key states.
+	pub fun Close(var self) {
+		self.writeClosed = true
+		self.readEOF = true
+		self.tx.Zero()
+		self.rx.Zero()
+	}
+}

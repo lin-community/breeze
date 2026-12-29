@@ -1,0 +1,575 @@
+//! Case-insensitive, trailing-dot and label-boundary-safe domain matching.
+
+const MAX_DOMAIN_LEN: I64 = 253
+const MAX_LABEL_LEN: I64 = 63
+
+fun ToLowerAscii(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' {
+		return b + 32u8
+	}
+	b
+}
+
+fun IsHostnameChar(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-'
+}
+
+fun BytesEndsWith(haystack: String, needle: String) -> Bool {
+	let hn = haystack.Len()
+	let nn = needle.Len()
+	if nn > hn {
+		return false
+	}
+	let start = hn - nn
+	var i: I64 = 0
+	for i < nn {
+		if haystack.ByteAt(start + i) != needle.ByteAt(i) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun BytesContains(haystack: String, needle: String) -> Bool {
+	let hn = haystack.Len()
+	let nn = needle.Len()
+	if nn == 0 {
+		return true
+	}
+	if nn > hn {
+		return false
+	}
+	let limit = hn - nn
+	var i: I64 = 0
+	for i <= limit {
+		var j: I64 = 0
+		var ok = true
+		for j < nn {
+			if haystack.ByteAt(i + j) != needle.ByteAt(j) {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+struct DomainScan {
+	end: I64
+	needsNorm: Bool
+}
+
+fun ScanDomain(raw: String) -> DomainScan ! RouterError {
+	let rawLen = raw.Len()
+	if rawLen == 0 {
+		return .Err(RouterError.New(.InvalidDomain, "empty domain"))
+	}
+	var end = rawLen
+	var needsNorm = false
+	if raw.ByteAt(end - 1) == b'.' {
+		end -= 1
+		needsNorm = true
+	}
+	if end == 0 {
+		return .Err(RouterError.New(.InvalidDomain, "invalid root-only domain: " + raw))
+	}
+	if end > MAX_DOMAIN_LEN {
+		return .Err(RouterError.New(.InvalidDomain, "domain exceeds 253 bytes"))
+	}
+	var labelLen: I64 = 0
+	var prevByte: U8 = 0u8
+	var i: I64 = 0
+	for i < end {
+		let orig = raw.ByteAt(i)
+		let b = ToLowerAscii(orig)
+		if b != orig {
+			needsNorm = true
+		}
+		if b == b'.' {
+			if labelLen == 0 || prevByte == b'-' {
+				return .Err(RouterError.New(.InvalidDomain, "invalid dot or label boundary in domain: " + raw))
+			}
+			labelLen = 0
+			prevByte = b'.'
+		} else {
+			if !IsHostnameChar(b) {
+				return .Err(RouterError.New(.InvalidDomain, "invalid character in domain: " + raw))
+			}
+			if labelLen == 0 && b == b'-' {
+				return .Err(RouterError.New(.InvalidDomain, "label cannot start with '-': " + raw))
+			}
+			labelLen += 1
+			if labelLen > MAX_LABEL_LEN {
+				return .Err(RouterError.New(.InvalidDomain, "domain label exceeds 63 bytes: " + raw))
+			}
+			prevByte = b
+		}
+		i += 1
+	}
+	if labelLen == 0 || prevByte == b'-' {
+		return .Err(RouterError.New(.InvalidDomain, "invalid final label in domain: " + raw))
+	}
+	.Ok(DomainScan{ end: end; needsNorm: needsNorm })
+}
+
+/// Normalizes a DNS domain name to lowercase without a trailing root dot.
+///
+/// Zero-allocation fast path when `raw` is already normalized lowercase without a trailing dot.
+/// Rejects empty strings, leading dots, repeated dots (`..`), whitespace,
+/// URL/path characters, empty or hyphen-bounded labels, labels longer than 63
+/// bytes, and total names longer than 253 bytes.
+pub fun NormalizeDomain(raw: String) -> String ! RouterError {
+	let scan = try ScanDomain(raw)
+	if !scan.needsNorm {
+		return .Ok(raw)
+	}
+	let buf = List[U8].WithCapacity(scan.end)
+	var i: I64 = 0
+	for i < scan.end {
+		buf.Push(ToLowerAscii(raw.ByteAt(i)))
+		i += 1
+	}
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
+/// Normalizes a domain suffix pattern, permitting a single optional leading dot
+/// (e.g. `".Example.COM."` -> `"example.com"`).
+pub fun NormalizeSuffix(raw: String) -> String ! RouterError {
+	if raw.Len() == 0 {
+		return .Err(RouterError.New(.InvalidDomain, "empty domain suffix"))
+	}
+	if raw.ByteAt(0) == b'.' {
+		return NormalizeDomain(raw.Slice(1, raw.Len()))
+	}
+	NormalizeDomain(raw)
+}
+
+/// Normalizes a non-empty ASCII-lowercased substring keyword matcher.
+pub fun NormalizeKeyword(raw: String) -> String ! RouterError {
+	let n = raw.Len()
+	if n == 0 {
+		return .Err(RouterError.New(.InvalidKeyword, "empty keyword"))
+	}
+	let buf: List[U8] = []
+	var i: I64 = 0
+	for i < n {
+		let b = raw.ByteAt(i)
+		if b <= 0x20u8 || b == 0x7Fu8 {
+			return .Err(RouterError.New(.InvalidKeyword, "keyword contains whitespace or control character"))
+		}
+		buf.Push(ToLowerAscii(b))
+		i += 1
+	}
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
+/// Domain matching strategy.
+pub enum DomainMatchKind {
+	Exact
+	Suffix
+	Keyword
+}
+
+def DomainMatchKind: Eq, ToString {
+	pub fun Eq(self, other: DomainMatchKind) -> Bool {
+		match self {
+			.Exact => match other {
+				.Exact => true
+				_ => false
+			}
+			.Suffix => match other {
+				.Suffix => true
+				_ => false
+			}
+			.Keyword => match other {
+				.Keyword => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Exact => "exact"
+			.Suffix => "suffix"
+			.Keyword => "keyword"
+		}
+	}
+}
+
+/// Normalized case-insensitive domain matcher.
+pub struct DomainMatcher {
+	pub kind: DomainMatchKind
+	pub pattern: String
+}
+
+def DomainMatcher {
+	/// Builds an exact-match domain rule (case-insensitive, trailing-dot safe).
+	pub fun Exact(domain: String) -> DomainMatcher ! RouterError {
+		let norm = try NormalizeDomain(domain)
+		.Ok(DomainMatcher{ kind: .Exact; pattern: norm })
+	}
+
+	/// Builds a label-boundary-safe suffix matcher (accepts `".example.com"` or `"example.com"`).
+	pub fun Suffix(suffix: String) -> DomainMatcher ! RouterError {
+		let norm = try NormalizeSuffix(suffix)
+		.Ok(DomainMatcher{ kind: .Suffix; pattern: norm })
+	}
+
+	/// Builds a case-insensitive keyword substring matcher.
+	pub fun Keyword(keyword: String) -> DomainMatcher ! RouterError {
+		let norm = try NormalizeKeyword(keyword)
+		.Ok(DomainMatcher{ kind: .Keyword; pattern: norm })
+	}
+
+	/// Matches an already-normalized lowercase domain string (without trailing dot).
+	pub fun MatchesNormalized(self, normDomain: String) -> Bool {
+		if normDomain.Len() == 0 {
+			return false
+		}
+		match self.kind {
+			.Exact => normDomain == self.pattern
+			.Suffix => {
+				if normDomain == self.pattern {
+					return true
+				}
+				let dLen = normDomain.Len()
+				let pLen = self.pattern.Len()
+				if dLen <= pLen {
+					return false
+				}
+				normDomain.ByteAt(dLen - pLen - 1) == b'.' && BytesEndsWith(normDomain, self.pattern)
+			}
+			.Keyword => BytesContains(normDomain, self.pattern)
+		}
+	}
+
+	/// Normalizes `domain` and tests whether it matches. Invalid domains return `false`.
+	pub fun Matches(self, domain: String) -> Bool {
+		match NormalizeDomain(domain) {
+			.Ok(norm) => self.MatchesNormalized(norm)
+			.Err(_) => false
+		}
+	}
+}
+
+def DomainMatcher: Eq, ToString {
+	pub fun Eq(self, other: DomainMatcher) -> Bool {
+		self.kind == other.kind && self.pattern == other.pattern
+	}
+
+	pub fun ToString(self) -> String {
+		match self.kind {
+			.Exact => "exact:" + self.pattern
+			.Suffix => "suffix:" + self.pattern
+			.Keyword => "keyword:" + self.pattern
+		}
+	}
+}
+
+/// Matched entry stored inside a compressed reversed-byte `DomainByteTree`.
+pub struct DomainTreeEntry[T] {
+	pub priority: I64
+	pub value: T
+	pub pattern: String
+	pub isSuffix: Bool
+}
+
+struct ByteTreeChild {
+	firstByte: U8
+	nodeIdx: I32
+}
+
+struct ByteTreeNode[T] {
+	edge: List[U8]
+	children: List[ByteTreeChild]
+	exact: ?DomainTreeEntry[T]
+	suffix: ?DomainTreeEntry[T]
+}
+
+/// Zero-allocation lookup compressed reversed-byte radix tree (`ByteTree`) for exact
+/// and label-boundary-safe suffix domain matching with deterministic priority ordering.
+pub struct DomainByteTree[T] {
+	nodes: List[ByteTreeNode[T]]
+	ruleCount: I64
+}
+
+fun FindByteTreeChild(children: List[ByteTreeChild], target: U8) -> I64 {
+	var lo: I64 = 0
+	var hi = children.Len()
+	for lo < hi {
+		let mid = lo + (hi - lo) / 2
+		let b = children[mid].firstByte
+		if b == target {
+			return mid
+		}
+		if b < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	-(lo + 1)
+}
+
+fun InsertByteTreeChildSorted(children: List[ByteTreeChild], pos: I64, item: ByteTreeChild) {
+	children.Push(item)
+	var i = children.Len() - 1
+	for i > pos {
+		children.Set(i, children[i - 1])
+		i -= 1
+	}
+	children.Set(pos, item)
+}
+
+fun SliceEdgeCopy(src: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(src.Len())
+	if src.Len() > 0 {
+		out.AppendSlice(src)
+	}
+	out
+}
+
+def[T] DomainByteTree[T] {
+	/// Creates an empty `DomainByteTree`.
+	pub fun New() -> DomainByteTree[T] {
+		let root = ByteTreeNode[T]{
+			edge: []
+			children: []
+			exact: .None
+			suffix: .None
+		}
+		let nodes: List[ByteTreeNode[T]] = [root]
+		DomainByteTree[T]{ nodes: nodes; ruleCount: 0 }
+	}
+
+	/// Returns the number of domain rules inserted into this radix tree.
+	pub fun Len(self) -> I64 {
+		self.ruleCount
+	}
+
+	/// Inserts an already-normalized lowercase domain exact or suffix rule with `priority` (smaller wins).
+	pub fun InsertNormalized(var self, isSuffix: Bool, normPattern: String, priority: I64, value: T) {
+		let n = normPattern.Len()
+		if n == 0 {
+			return
+		}
+		let rev = List[U8].WithCapacity(n)
+		var ri = n - 1
+		for ri >= 0 {
+			rev.Push(normPattern.ByteAt(ri))
+			ri -= 1
+		}
+		let revSlice = rev.AsSlice()
+		var curIdx: I64 = 0
+		var pos: I64 = 0
+		for pos < n {
+			let b = revSlice[pos]
+			let curNode = self.nodes[curIdx]
+			let found = FindByteTreeChild(curNode.children, b)
+			if found < 0 {
+				let insPos = -found - 1
+				let newIdx = self.nodes.Len()
+				let leaf = ByteTreeNode[T]{
+					edge: SliceEdgeCopy(revSlice[pos..n])
+					children: []
+					exact: .None
+					suffix: .None
+				}
+				self.nodes.Push(leaf)
+				InsertByteTreeChildSorted(
+					curNode.children,
+					insPos,
+					ByteTreeChild{ firstByte: b; nodeIdx: newIdx as I32 },
+				)
+				curIdx = newIdx
+				pos = n
+				break
+			}
+			let childIdx = curNode.children[found].nodeIdx as I64
+			var childNode = self.nodes[childIdx]
+			let edgeSlice = childNode.edge.AsSlice()
+			let edgeLen = edgeSlice.Len()
+			let rem = n - pos
+			let limit = if edgeLen < rem { edgeLen } else { rem }
+			var common: I64 = 0
+			for common < limit && edgeSlice[common] == revSlice[pos + common] {
+				common += 1
+			}
+			if common == edgeLen {
+				pos += edgeLen
+				curIdx = childIdx
+				continue
+			}
+			// Split compressed radix edge at `common`.
+			let splitIdx = self.nodes.Len()
+			let prefixEdge = SliceEdgeCopy(edgeSlice[0..common])
+			let childTail = SliceEdgeCopy(edgeSlice[common..edgeLen])
+			let childTailFirst = childTail[0]
+			childNode.edge = childTail
+			self.nodes.Set(childIdx, childNode)
+
+			let splitChildren: List[ByteTreeChild] = [
+				ByteTreeChild{ firstByte: childTailFirst; nodeIdx: childIdx as I32 },
+			]
+			let splitNode = ByteTreeNode[T]{
+				edge: prefixEdge
+				children: splitChildren
+				exact: .None
+				suffix: .None
+			}
+			self.nodes.Push(splitNode)
+			curNode.children.Set(found, ByteTreeChild{ firstByte: b; nodeIdx: splitIdx as I32 })
+
+			pos += common
+			curIdx = splitIdx
+			if pos < n {
+				let leafIdx = self.nodes.Len()
+				let leafFirst = revSlice[pos]
+				let leaf = ByteTreeNode[T]{
+					edge: SliceEdgeCopy(revSlice[pos..n])
+					children: []
+					exact: .None
+					suffix: .None
+				}
+				self.nodes.Push(leaf)
+				let spNode = self.nodes[splitIdx]
+				let spFound = FindByteTreeChild(spNode.children, leafFirst)
+				let spIns = if spFound < 0 { -spFound - 1 } else { spFound }
+				InsertByteTreeChildSorted(
+					spNode.children,
+					spIns,
+					ByteTreeChild{ firstByte: leafFirst; nodeIdx: leafIdx as I32 },
+				)
+				curIdx = leafIdx
+				pos = n
+			}
+			break
+		}
+
+		var dstNode = self.nodes[curIdx]
+		let entry = DomainTreeEntry[T]{
+			priority: priority
+			value: value
+			pattern: normPattern
+			isSuffix: isSuffix
+		}
+		if isSuffix {
+			match dstNode.suffix {
+				.None => {
+					dstNode.suffix = .Some(entry)
+				}
+				.Some(prev) => {
+					if priority < prev.priority {
+						dstNode.suffix = .Some(entry)
+					}
+				}
+			}
+		} else {
+			match dstNode.exact {
+				.None => {
+					dstNode.exact = .Some(entry)
+				}
+				.Some(prev) => {
+					if priority < prev.priority {
+						dstNode.exact = .Some(entry)
+					}
+				}
+			}
+		}
+		self.nodes.Set(curIdx, dstNode)
+		self.ruleCount += 1
+	}
+
+	/// Inserts an exact domain rule after normalizing `domain`.
+	pub fun InsertExact(var self, domain: String, priority: I64, value: T) -> Unit ! RouterError {
+		let norm = try NormalizeDomain(domain)
+		self.InsertNormalized(false, norm, priority, value)
+		.Ok(.())
+	}
+
+	/// Inserts a label-boundary-safe suffix rule after normalizing `suffix`.
+	pub fun InsertSuffix(var self, suffix: String, priority: I64, value: T) -> Unit ! RouterError {
+		let norm = try NormalizeSuffix(suffix)
+		self.InsertNormalized(true, norm, priority, value)
+		.Ok(.())
+	}
+
+	/// Zero-allocation lookup over an already-validated raw domain slice `rawDomain[0..end]`.
+	/// Performs on-the-fly ASCII lowercasing without allocating any temporary buffer or string.
+	pub fun LookupValidated(self, rawDomain: String, end: I64) -> ?DomainTreeEntry[T] {
+		if end <= 0 || self.ruleCount == 0 {
+			return .None
+		}
+		var best: ?DomainTreeEntry[T] = .None
+		var bestPrio: I64 = 0x7FFFFFFFFFFFFFFF
+		var curIdx: I64 = 0
+		var pos = end - 1
+
+		for pos >= 0 {
+			let b = ToLowerAscii(rawDomain.ByteAt(pos))
+			let found = FindByteTreeChild(self.nodes[curIdx].children, b)
+			if found < 0 {
+				break
+			}
+			let childIdx = self.nodes[curIdx].children[found].nodeIdx as I64
+			let edge = self.nodes[childIdx].edge
+			let edgeLen = edge.Len()
+			if pos + 1 < edgeLen {
+				break
+			}
+			var k: I64 = 0
+			var matched = true
+			for k < edgeLen {
+				if ToLowerAscii(rawDomain.ByteAt(pos - k)) != edge[k] {
+					matched = false
+					break
+				}
+				k += 1
+			}
+			if !matched {
+				break
+			}
+			pos -= edgeLen
+			curIdx = childIdx
+			if pos < 0 {
+				if let .Some(e) = self.nodes[curIdx].exact {
+					if e.priority < bestPrio {
+						best = .Some(e)
+						bestPrio = e.priority
+					}
+				}
+				if let .Some(s) = self.nodes[curIdx].suffix {
+					if s.priority < bestPrio {
+						best = .Some(s)
+						bestPrio = s.priority
+					}
+				}
+				break
+			}
+			if rawDomain.ByteAt(pos) == b'.' {
+				if let .Some(s) = self.nodes[curIdx].suffix {
+					if s.priority < bestPrio {
+						best = .Some(s)
+						bestPrio = s.priority
+					}
+				}
+			}
+		}
+		best
+	}
+
+	/// Validates `rawDomain` and performs a zero-allocation reversed-byte radix lookup.
+	pub fun Lookup(self, rawDomain: String) -> ?DomainTreeEntry[T] {
+		match ScanDomain(rawDomain) {
+			.Ok(scan) => self.LookupValidated(rawDomain, scan.end)
+			.Err(_) => .None
+		}
+	}
+}

@@ -1,0 +1,359 @@
+import std.fs
+import std.io
+import std.os
+import std.strings
+
+/// Result summary produced by `ScanRoot`.
+pub struct GateReport {
+	pub filesScanned: I64
+	pub violations: List[String]
+}
+
+struct Needle {
+	label: String
+	bytes: Slice[U8]
+}
+
+fun MakeNeedle(label: String, pattern: String) -> Needle {
+	Needle{ label: label; bytes: pattern.Bytes() }
+}
+
+fun BuildForbiddenNeedles() -> List[Needle] {
+	let list: List[Needle] = []
+	list.Push(MakeNeedle("github-token-gho", "gh" + "o_"))
+	list.Push(MakeNeedle("github-token-ghp", "gh" + "p_"))
+	list.Push(MakeNeedle("github-token-ghs", "gh" + "s_"))
+	list.Push(MakeNeedle("github-token-ghu", "gh" + "u_"))
+	list.Push(MakeNeedle("github-token-ghr", "gh" + "r_"))
+	list.Push(MakeNeedle("github-token-pat", "github_" + "pat_"))
+	list.Push(MakeNeedle("private-key-rsa", "BEGIN " + "RSA PRIVATE KEY"))
+	list.Push(MakeNeedle("private-key-openssh", "BEGIN " + "OPENSSH PRIVATE KEY"))
+	list.Push(MakeNeedle("private-key-ec", "BEGIN " + "EC PRIVATE KEY"))
+	list.Push(MakeNeedle("private-key-pkcs8", "BEGIN " + "PRIVATE KEY"))
+	list
+}
+
+fun BuildPureForbiddenNeedles() -> List[Needle] {
+	let list: List[Needle] = []
+	list.Push(MakeNeedle("ffi-std", "std." + "ffi"))
+	list.Push(MakeNeedle("ffi-core", "core." + "ffi"))
+	list.Push(MakeNeedle("attr-extern", "@" + "Extern"))
+	list.Push(MakeNeedle("attr-link", "@" + "Link"))
+	list
+}
+
+fun ContainsBytes(haystack: Slice[U8], needle: Slice[U8]) -> Bool {
+	let nLen = needle.Len()
+	let hLen = haystack.Len()
+	if nLen == 0 {
+		return true
+	}
+	if nLen > hLen {
+		return false
+	}
+	let first = needle[0]
+	let limit = hLen - nLen
+	var i: I64 = 0
+	for i <= limit {
+		if haystack[i] == first {
+			var matched = true
+			var j: I64 = 1
+			for j < nLen {
+				if haystack[i + j] != needle[j] {
+					matched = false
+					break
+				}
+				j = j + 1
+			}
+			if matched {
+				return true
+			}
+		}
+		i = i + 1
+	}
+	false
+}
+
+fun HasUtf8Bom(data: Slice[U8]) -> Bool {
+	data.Len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF
+}
+
+fun HasCrlf(data: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	let limit = data.Len() - 1
+	for i < limit {
+		if data[i] == 13 && data[i + 1] == 10 {
+			return true
+		}
+		i = i + 1
+	}
+	false
+}
+
+fun TrimTrailingSlash(p: String) -> String {
+	var s = p
+	for s.Len() > 1 && s.EndsWith("/") {
+		s = s.Slice(0, s.Len() - 1)
+	}
+	s
+}
+
+fun JoinPath(base: String, name: String) -> String {
+	if base == "" || base == "." {
+		return name
+	}
+	if base.EndsWith("/") {
+		return base + name
+	}
+	base + "/" + name
+}
+
+fun IsPureCrateFile(relPath: String) -> Bool {
+	if relPath.StartsWith("crates/wire/") {
+		return true
+	}
+	if relPath.StartsWith("crates/router/") {
+		return true
+	}
+	if relPath.StartsWith("crates/breeze_proto/") {
+		return true
+	}
+	relPath.StartsWith("crates/daemon/")
+}
+
+fun IsAllowedOssCrateName(name: String) -> Bool {
+	name == "wire" || name == "router" || name == "breeze_proto" || name == "daemon" || name == "ffi_sdk"
+}
+
+fun IsTestSource(relPath: String, data: Slice[U8], testDirective: Slice[U8]) -> Bool {
+	relPath.EndsWith("_test.lin") || ContainsBytes(data, testDirective)
+}
+
+fun CheckPureCrateLines(relPath: String, data: Slice[U8], pureNeedles: Slice[Needle], var violations: List[String]) {
+	let text = String.FromBytes(data)
+	let lines = text.Split("\n")
+	var lineIdx: I64 = 0
+	for lineIdx < lines.Len() {
+		let trimmed = lines[lineIdx].TrimLeft()
+		if !trimmed.StartsWith("//") {
+			let lineBytes = trimmed.Bytes()
+			var nIdx: I64 = 0
+			for nIdx < pureNeedles.Len() {
+				let needle = pureNeedles[nIdx]
+				if ContainsBytes(lineBytes, needle.bytes) {
+					violations.Push("[pure] " + relPath + ":" + (lineIdx + 1).ToString() + ": forbidden " + needle.label)
+				}
+				nIdx = nIdx + 1
+			}
+		}
+		lineIdx = lineIdx + 1
+	}
+}
+
+fun EntryExists(path: String) -> Bool {
+	match fs.Lstat(path) {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+fun WalkDir(
+	fullDir: String,
+	relDir: String,
+	forbiddenNeedles: Slice[Needle],
+	allocNeedle: Slice[U8],
+	pureNeedles: Slice[Needle],
+	testDirective: Slice[U8],
+	var filesScanned: I64,
+	var violations: List[String],
+) -> Unit ! io.IoError {
+	let entries = try fs.ListEntries(fullDir)
+	var i: I64 = 0
+	for i < entries.Len() {
+		let name = entries[i]
+		i = i + 1
+		if name == ".git" || name == ".lin" || name == "." || name == ".." {
+			continue
+		}
+		let fullPath = JoinPath(fullDir, name)
+		let relPath = if relDir == "" {
+			name
+		} else {
+			relDir + "/" + name
+		}
+		let meta = try fs.Lstat(fullPath)
+		if meta.isSymlink {
+			continue
+		}
+		if meta.isDir {
+			try WalkDir(
+				fullPath,
+				relPath,
+				forbiddenNeedles,
+				allocNeedle,
+				pureNeedles,
+				testDirective,
+				var filesScanned,
+				var violations,
+			)
+			continue
+		}
+		if !meta.isFile {
+			continue
+		}
+		filesScanned = filesScanned + 1
+		let data = try fs.ReadBytes(fullPath)
+		let dataSlice = data.AsSlice()
+
+		// Rule 1: Forbidden private paths and credential prefixes (all files).
+		var nIdx: I64 = 0
+		for nIdx < forbiddenNeedles.Len() {
+			let needle = forbiddenNeedles[nIdx]
+			if ContainsBytes(dataSlice, needle.bytes) {
+				violations.Push("[forbidden] " + relPath + ": matched " + needle.label)
+			}
+			nIdx = nIdx + 1
+		}
+
+		let isLin = relPath.EndsWith(".lin")
+		let isToml = relPath.EndsWith(".toml")
+
+		// Rule 4: UTF-8 BOM and CRLF in .lin / .toml files.
+		if isLin || isToml {
+			if HasUtf8Bom(dataSlice) {
+				violations.Push("[encoding] " + relPath + ": UTF-8 BOM detected")
+			}
+			if HasCrlf(dataSlice) {
+				violations.Push("[encoding] " + relPath + ": CRLF line ending detected")
+			}
+		}
+
+		// Rule 2: Deprecated alloc import/usage in .lin files.
+		if isLin && ContainsBytes(dataSlice, allocNeedle) {
+			violations.Push("[deprecated] " + relPath + ": forbidden deprecated alloc module reference")
+		}
+
+		// Rule 3: Non-test FFI / extern / link usage in pure crates.
+		if isLin && IsPureCrateFile(relPath) && !IsTestSource(relPath, dataSlice, testDirective) {
+			CheckPureCrateLines(relPath, dataSlice, pureNeedles, var violations)
+		}
+	}
+	.Ok(.())
+}
+
+/// Scans `root` for OSS hygiene and policy violations.
+/// When `releaseOss` is `true`, also rejects development-only crates.
+pub fun ScanRoot(root: String, releaseOss: Bool) -> GateReport ! io.IoError {
+	let cleanRoot = TrimTrailingSlash(root)
+	let forbiddenNeedles = BuildForbiddenNeedles()
+	let allocNeedle = ("std." + "alloc").Bytes()
+	let pureNeedles = BuildPureForbiddenNeedles()
+	let testDirective = ("@file:When(BuildTarget." + "IS_TEST)").Bytes()
+	var filesScanned: I64 = 0
+	var violations: List[String] = []
+
+	// Rule 5: Enforce OSS crate allowlist under crates/ in --release-oss mode.
+	if releaseOss {
+		let cratesDir = JoinPath(cleanRoot, "crates")
+		if EntryExists(cratesDir) {
+			let entries = try fs.ListEntries(cratesDir)
+			var ci: I64 = 0
+			for ci < entries.Len() {
+				let cname = entries[ci]
+				ci = ci + 1
+				if cname == "." || cname == ".." || cname.StartsWith(".") {
+					continue
+				}
+				if !IsAllowedOssCrateName(cname) {
+					violations.Push("[release-oss] non-OSS crate exists: crates/" + cname)
+				}
+			}
+		}
+	}
+
+	try WalkDir(
+		cleanRoot,
+		"",
+		forbiddenNeedles.AsSlice(),
+		allocNeedle,
+		pureNeedles.AsSlice(),
+		testDirective,
+		var filesScanned,
+		var violations,
+	)
+
+	.Ok(GateReport{ filesScanned: filesScanned; violations: violations })
+}
+
+fun PrintUsage() {
+	os.WriteStderr("usage: oss_gate [--dev [root] | --release-oss [root]]\n")
+}
+
+/// CLI entry point for `oss_gate`.
+pub fun Main() {
+	let args = os.Args()
+	var releaseOss = false
+	var modeSet = false
+	var root = "."
+	var rootSet = false
+
+	var i: I64 = 1
+	for i < args.Len() {
+		let arg = args[i]
+		if arg == "-h" || arg == "--help" {
+			PrintUsage()
+			os.Exit(0)
+		} else if arg == "--dev" {
+			if modeSet {
+				os.WriteStderr("oss_gate: duplicate mode flag\n")
+				PrintUsage()
+				os.Exit(2)
+			}
+			modeSet = true
+			releaseOss = false
+		} else if arg == "--release-oss" {
+			if modeSet {
+				os.WriteStderr("oss_gate: duplicate mode flag\n")
+				PrintUsage()
+				os.Exit(2)
+			}
+			modeSet = true
+			releaseOss = true
+		} else if arg.StartsWith("-") {
+			os.WriteStderr("oss_gate: unknown flag: " + arg + "\n")
+			PrintUsage()
+			os.Exit(2)
+		} else {
+			if rootSet {
+				os.WriteStderr("oss_gate: unexpected argument: " + arg + "\n")
+				PrintUsage()
+				os.Exit(2)
+			}
+			root = arg
+			rootSet = true
+		}
+		i = i + 1
+	}
+
+	let modeLabel = if releaseOss { "release-oss" } else { "dev" }
+	match ScanRoot(root, releaseOss) {
+		.Err(e) => {
+			os.WriteStderr("oss_gate: error scanning " + root + ": " + e.ToString() + "\n")
+			os.Exit(1)
+		}
+		.Ok(report) => {
+			if report.violations.Len() == 0 {
+				os.WriteStdout("oss_gate [${modeLabel}]: PASS (${report.filesScanned} files scanned, 0 violations)\n")
+				os.Exit(0)
+			} else {
+				var vIdx: I64 = 0
+				for vIdx < report.violations.Len() {
+					os.WriteStderr(report.violations[vIdx] + "\n")
+					vIdx = vIdx + 1
+				}
+				os.WriteStderr("oss_gate [${modeLabel}]: FAIL (${report.filesScanned} files scanned, ${report.violations.Len()} violations)\n")
+				os.Exit(1)
+			}
+		}
+	}
+}

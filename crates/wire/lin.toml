@@ -1,0 +1,13 @@
+[package]
+name = "wire"
+version = "0.1.0"
+lin = ">=0.22.0-rc.1"
+entry = "src"
+description = "Zero-OS pure-Lin proxy protocol wire codecs (SOCKS5, HTTP CONNECT, Shadowsocks 2022, Trojan)."
+description_zh = "零 OS 纯 Lin 代理协议线格式编解码内核（SOCKS5、HTTP CONNECT、SS2022、Trojan）。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/blake3" = ">=0.1.3"
+"lin-community/hmac" = ">=0.2.2"
+"lin-community/crypto" = ">=0.3.1"

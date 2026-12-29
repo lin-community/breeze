@@ -1,0 +1,16 @@
+.lin/
+*.exe
+*.out
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.o
+*.obj
+*.tmp
+*.bench.tmp
+*.prof
+bench-out/
+target/
+dist/

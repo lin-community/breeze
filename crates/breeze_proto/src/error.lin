@@ -1,0 +1,376 @@
+//! Structured errors, global wire constants, and byte-order helpers for breeze-mux v1.
+
+import core.atomic
+import std.crypto
+import std.rand
+
+struct AtomicCounterCell {
+	pub val: atomic.U64
+}
+
+/// Heap-boxed thread-safe atomic U64 counter safe to copy by value across tasks.
+pub struct AtomicCounter {
+	cell: ^AtomicCounterCell
+}
+
+def AtomicCounter {
+	pub fun New(init: U64) -> AtomicCounter {
+		AtomicCounter{ cell: box AtomicCounterCell{ val: atomic.U64.New(init) } }
+	}
+
+	pub fun Add(self, delta: U64) -> U64 {
+		let c = self.cell
+		(*c).val.FetchAdd(delta)
+	}
+
+	pub fun Load(self) -> U64 {
+		let c = self.cell
+		(*c).val.Load()
+	}
+
+	pub fun Store(self, v: U64) {
+		let c = self.cell
+		(*c).val.Store(v)
+	}
+}
+
+/// Wire protocol version and global bounds aligned byte-for-byte with breeze-mux v1.
+pub const VERSION_V1: U8 = 0x01u8
+pub const MAX_FRAME_BODY: I64 = 16384
+pub const MAX_TICKET_LEN: I64 = 512
+pub const MAX_PADDING_LEN: I64 = 512
+pub const MAX_ENCRYPTED_EXT_LEN: I64 = 640
+pub const MAX_CLIENT_INIT: I64 = 2304
+pub const MAX_SERVER_ACCEPT: I64 = 2312
+pub const TIMESTAMP_WINDOW_SEC: I64 = 30
+pub const REKEY_FRAME_LIMIT: U64 = 281474976710656u64 // 1 << 48
+pub const REKEY_WARN_THRESHOLD: U64 = 140737488355328u64 // 1 << 47
+
+pub const DEFAULT_INITIAL_TUNNEL_WINDOW: U32 = 8388608u32 // 8 MiB
+pub const DEFAULT_STREAM_WINDOW: U32 = 2097152u32 // 2 MiB
+pub const DEFAULT_MAX_STREAMS: I64 = 256
+
+/// Carrier identifiers defined by breeze-mux v1.
+pub const CARRIER_TCP_REALITY: U8 = 0x01u8
+pub const CARRIER_UDP_QUIC: U8 = 0x02u8
+pub const CARRIER_HTTPS_XHTTP: U8 = 0x03u8
+
+/// AEAD cipher suites defined by breeze-mux v1.
+pub const CIPHER_AES256_GCM: U8 = 0x01u8
+pub const CIPHER_CHACHA20_POLY1305: U8 = 0x02u8
+
+/// Reports whether `carrier` is a valid v1 carrier identifier.
+pub fun IsValidCarrier(carrier: U8) -> Bool {
+	carrier == CARRIER_TCP_REALITY || carrier == CARRIER_UDP_QUIC || carrier == CARRIER_HTTPS_XHTTP
+}
+
+/// Returns the 0-RTT AllowedCarriersMask bit for `carrier`.
+pub fun CarrierMaskBit(carrier: U8) -> U8 {
+	if carrier == CARRIER_TCP_REALITY {
+		return 0x01u8
+	}
+	if carrier == CARRIER_UDP_QUIC {
+		return 0x02u8
+	}
+	if carrier == CARRIER_HTTPS_XHTTP {
+		return 0x04u8
+	}
+	0x00u8
+}
+
+/// Returns the canonical name for a carrier identifier.
+pub fun CarrierName(carrier: U8) -> String {
+	if carrier == CARRIER_TCP_REALITY {
+		return "tcp_reality"
+	}
+	if carrier == CARRIER_UDP_QUIC {
+		return "udp_quic"
+	}
+	if carrier == CARRIER_HTTPS_XHTTP {
+		return "http_xhttp"
+	}
+	"unknown"
+}
+
+/// Reports whether `suite` is a supported v1 AEAD cipher suite.
+pub fun IsValidCipher(suite: U8) -> Bool {
+	suite == CIPHER_AES256_GCM || suite == CIPHER_CHACHA20_POLY1305
+}
+
+/// Returns the canonical name for a cipher suite.
+pub fun CipherName(suite: U8) -> String {
+	if suite == CIPHER_AES256_GCM {
+		return "aes-256-gcm"
+	}
+	if suite == CIPHER_CHACHA20_POLY1305 {
+		return "chacha20-poly1305"
+	}
+	"unknown"
+}
+
+/// Structured error categories returned by the breeze-mux v1 protocol kernel.
+pub enum ProtoErrorKind {
+	EmptyUsers
+	InvalidUser
+	DuplicateUser
+	InvalidNodePSK
+	InvalidConfig
+	UnsupportedVersion
+	UnsupportedCarrier
+	UnsupportedCipher
+	PreAuthFailed
+	ServerAuthFailed
+	TimestampSkew
+	ReplayDetected
+	InvalidHandshake
+	InvalidTicket
+	TicketExpired
+	InvalidFrame
+	FrameTooLarge
+	RecordAuthFailed
+	RekeyRequired
+	StreamLimit
+	SessionDraining
+	AdmissionRejected
+	StreamReset
+	FlowControlOverflow
+	CryptoFailure
+	EntropyFailure
+	Closed
+}
+
+/// Structured protocol error carrying a typed `kind`, human-readable `message`, and optional wire `code`.
+pub struct ProtoError {
+	pub kind: ProtoErrorKind
+	pub message: String
+	pub code: U8
+}
+
+def ProtoError {
+	pub fun New(kind: ProtoErrorKind, message: String) -> ProtoError {
+		ProtoError{ kind: kind; message: message; code: 0u8 }
+	}
+
+	pub fun WithCode(kind: ProtoErrorKind, code: U8, message: String) -> ProtoError {
+		ProtoError{ kind: kind; message: message; code: code }
+	}
+
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+/// Reads an unsigned 16-bit big-endian integer from `buf` at `off`.
+pub fun ReadU16BE(buf: Slice[U8], off: I64) -> U16 {
+	((buf[off] as U16) << 8u16) | (buf[off + 1] as U16)
+}
+
+/// Reads an unsigned 32-bit big-endian integer from `buf` at `off`.
+pub fun ReadU32BE(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
+		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
+}
+
+/// Reads an unsigned 64-bit big-endian integer from `buf` at `off`.
+pub fun ReadU64BE(buf: Slice[U8], off: I64) -> U64 {
+	((buf[off] as U64) << 56u64) | ((buf[off + 1] as U64) << 48u64) |
+		((buf[off + 2] as U64) << 40u64) | ((buf[off + 3] as U64) << 32u64) |
+		((buf[off + 4] as U64) << 24u64) | ((buf[off + 5] as U64) << 16u64) |
+		((buf[off + 6] as U64) << 8u64) | (buf[off + 7] as U64)
+}
+
+/// Reads an unsigned 64-bit little-endian integer from `buf` at `off`.
+pub fun ReadU64LE(buf: Slice[U8], off: I64) -> U64 {
+	(buf[off] as U64) | ((buf[off + 1] as U64) << 8u64) | ((buf[off + 2] as U64) << 16u64) |
+		((buf[off + 3] as U64) << 24u64) | ((buf[off + 4] as U64) << 32u64) |
+		((buf[off + 5] as U64) << 40u64) | ((buf[off + 6] as U64) << 48u64) |
+		((buf[off + 7] as U64) << 56u64)
+}
+
+/// Appends an unsigned 16-bit big-endian integer to `dst`.
+pub fun AppendU16BE(dst: List[U8], v: U16) {
+	dst.Push(((v >> 8u16) & 0xFFu16) as U8)
+	dst.Push((v & 0xFFu16) as U8)
+}
+
+/// Appends an unsigned 32-bit big-endian integer to `dst`.
+pub fun AppendU32BE(dst: List[U8], v: U32) {
+	dst.Push(((v >> 24u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 16u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 8u32) & 0xFFu32) as U8)
+	dst.Push((v & 0xFFu32) as U8)
+}
+
+/// Appends an unsigned 64-bit big-endian integer to `dst`.
+pub fun AppendU64BE(dst: List[U8], v: U64) {
+	dst.Push(((v >> 56u64) & 0xFFu64) as U8)
+	dst.Push(((v >> 48u64) & 0xFFu64) as U8)
+	dst.Push(((v >> 40u64) & 0xFFu64) as U8)
+	dst.Push(((v >> 32u64) & 0xFFu64) as U8)
+	dst.Push(((v >> 24u64) & 0xFFu64) as U8)
+	dst.Push(((v >> 16u64) & 0xFFu64) as U8)
+	dst.Push(((v >> 8u64) & 0xFFu64) as U8)
+	dst.Push((v & 0xFFu64) as U8)
+}
+
+/// Appends UTF-8 bytes of `s` to `dst`.
+pub fun AppendStringBytes(dst: List[U8], s: String) {
+	var i: I64 = 0
+	for i < s.Len() {
+		dst.Push(s.ByteAt(i))
+		i += 1
+	}
+}
+
+/// Appends all bytes of `src` slice to `dst`.
+pub fun AppendSliceBytes(dst: List[U8], src: Slice[U8]) {
+	dst.AppendSlice(src)
+}
+
+/// Converts a UTF-8 `String` to a `List[U8]`.
+pub fun StringToByteList(s: String) -> List[U8] {
+	let out = List[U8].WithCapacity(s.Len())
+	AppendStringBytes(out, s)
+	out
+}
+
+/// Copies a `Slice[U8]` into a fresh `List[U8]`.
+pub fun CloneSlice(src: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(src.Len())
+	out.AppendSlice(src)
+	out
+}
+
+/// Copies a `List[U8]` into a fresh `List[U8]`.
+pub fun CloneList(src: List[U8]) -> List[U8] {
+	CloneSlice(src.AsSlice())
+}
+
+/// Constant-time check reporting whether every byte in `buf` is zero.
+pub fun IsAllZero(buf: Slice[U8]) -> Bool {
+	var acc: U8 = 0u8
+	var i: I64 = 0
+	for i < buf.Len() {
+		acc |= buf[i]
+		i += 1
+	}
+	acc == 0u8
+}
+
+/// Scrubs all bytes of `buf` in place.
+pub fun ZeroizeList(buf: List[U8]) {
+	if buf.Len() > 0 {
+		crypto.Zeroize(buf.AsSlice())
+	}
+}
+
+/// Scrubs an 8-byte array in place.
+pub fun ZeroizeArr8(var a: Array[U8, 8]) {
+	var i: I64 = 0
+	for i < 8 {
+		a[i] = 0u8
+		i += 1
+	}
+}
+
+/// Scrubs a 12-byte array in place.
+pub fun ZeroizeArr12(var a: Array[U8, 12]) {
+	var i: I64 = 0
+	for i < 12 {
+		a[i] = 0u8
+		i += 1
+	}
+}
+
+/// Scrubs a 16-byte array in place.
+pub fun ZeroizeArr16(var a: Array[U8, 16]) {
+	var i: I64 = 0
+	for i < 16 {
+		a[i] = 0u8
+		i += 1
+	}
+}
+
+/// Scrubs a 32-byte array in place.
+pub fun ZeroizeArr32(var a: Array[U8, 32]) {
+	var i: I64 = 0
+	for i < 32 {
+		a[i] = 0u8
+		i += 1
+	}
+}
+
+/// Copies 8 bytes from `src[off..off+8]` into an `Array[U8, 8]`.
+pub fun SliceToArr8(src: Slice[U8], off: I64) -> Array[U8, 8] {
+	var out: Array[U8, 8] = Array.Zero()
+	var i: I64 = 0
+	for i < 8 {
+		out[i] = src[off + i]
+		i += 1
+	}
+	out
+}
+
+/// Copies 12 bytes from `src[off..off+12]` into an `Array[U8, 12]`.
+pub fun SliceToArr12(src: Slice[U8], off: I64) -> Array[U8, 12] {
+	var out: Array[U8, 12] = Array.Zero()
+	var i: I64 = 0
+	for i < 12 {
+		out[i] = src[off + i]
+		i += 1
+	}
+	out
+}
+
+/// Copies 16 bytes from `src[off..off+16]` into an `Array[U8, 16]`.
+pub fun SliceToArr16(src: Slice[U8], off: I64) -> Array[U8, 16] {
+	var out: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		out[i] = src[off + i]
+		i += 1
+	}
+	out
+}
+
+/// Copies 32 bytes from `src[off..off+32]` into an `Array[U8, 32]`.
+pub fun SliceToArr32(src: Slice[U8], off: I64) -> Array[U8, 32] {
+	var out: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		out[i] = src[off + i]
+		i += 1
+	}
+	out
+}
+
+/// Generates `count` cryptographically secure random bytes via OS CSPRNG.
+pub fun RandomBytesChecked(count: I64) -> List[U8] ! ProtoError {
+	if count == 0 {
+		return .Ok([])
+	}
+	let bs = match rand.Bytes(count) {
+		.Ok(v) => v
+		.Err(e) => return .Err(ProtoError.New(.EntropyFailure, "breeze-mux: CSPRNG failure: ${e.ToString()}"))
+	}
+	if bs.Len() != count {
+		return .Err(ProtoError.New(.EntropyFailure, "breeze-mux: CSPRNG returned unexpected byte count"))
+	}
+	.Ok(bs)
+}
+
+/// Generates a 16-byte CSPRNG array.
+pub fun RandomArr16() -> Array[U8, 16] ! ProtoError {
+	let bs = try RandomBytesChecked(16)
+	let out = SliceToArr16(bs.AsSlice(), 0)
+	ZeroizeList(bs)
+	.Ok(out)
+}
+
+/// Generates a 32-byte CSPRNG array.
+pub fun RandomArr32() -> Array[U8, 32] ! ProtoError {
+	let bs = try RandomBytesChecked(32)
+	let out = SliceToArr32(bs.AsSlice(), 0)
+	ZeroizeList(bs)
+	.Ok(out)
+}

@@ -1,0 +1,763 @@
+//! Exhaustive unit tests, Go-compatible test vectors, and deterministic adversarial tests for `wire`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun TestBytesToHex(data: Slice[U8]) -> String {
+	let digits = b"0123456789abcdef"
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < data.Len() {
+		let b = data[i] as I64
+		sb.AppendByte(digits[(b >> 4) & 0xF])
+		sb.AppendByte(digits[b & 0xF])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun MakeSeqBytes(n: I64, start: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push((start as I64 + i) as U8)
+		i += 1
+	}
+	out
+}
+
+// ============================================================================
+// TargetAddr & Authority Tests
+// ============================================================================
+
+@Test
+fun TestTargetAddrRoundTripAndCanonicalization(t: ^testing.Test) {
+	// IPv4
+	let v4 = TargetAddr.Ipv4([192u8, 168u8, 1u8, 10u8], 443u16)
+	let raw4 = t.AssertOk(TargetAddrToBytes(v4))
+	t.Equal(raw4.Len(), 7)
+	t.Equal(TestBytesToHex(raw4.AsSlice()), "01c0a8010a01bb")
+	let dec4 = t.AssertOk(DecodeTargetAddr(raw4.AsSlice()))
+	t.Assert(dec4.addr.Equals(v4))
+	t.Equal(dec4.consumed, 7)
+	t.Equal(v4.AuthorityString(), "192.168.1.10:443")
+
+	// IPv6 (including IPv4-mapped IPv6 preserved as IPv6 without unmapping)
+	let v6 = TargetAddr.Ipv6(
+		[0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 127u8, 0u8, 0u8, 1u8],
+		8080u16,
+	)
+	let raw6 = t.AssertOk(TargetAddrToBytes(v6))
+	t.Equal(raw6.Len(), 19)
+	let dec6 = t.AssertOk(DecodeTargetAddr(raw6.AsSlice()))
+	t.Assert(dec6.addr.Equals(v6))
+	t.Equal(dec6.consumed, 19)
+
+	// Domain round-trip
+	let dom = TargetAddr.Domain("api.example.com", 8443u16)
+	let rawDom = t.AssertOk(TargetAddrToBytes(dom))
+	let decDom = t.AssertOk(DecodeTargetAddr(rawDom.AsSlice()))
+	t.Assert(decDom.addr.Equals(dom))
+	t.Equal(dom.AuthorityString(), "api.example.com:8443")
+
+	// Domain "127.0.0.1." sent as ATYP_DOMAIN canonicalizes to IPv4
+	let ipAsDom = TargetAddr.Domain("127.0.0.1.", 80u16)
+	let rawIpDom = t.AssertOk(TargetAddrToBytes(ipAsDom))
+	let decIpDom = t.AssertOk(DecodeTargetAddr(rawIpDom.AsSlice()))
+	t.Assert(decIpDom.addr.Equals(TargetAddr.Ipv4([127u8, 0u8, 0u8, 1u8], 80u16)))
+
+	// ParseAuthority IPv4, IPv6, Domain, embedded IPv4
+	t.Assert(t.AssertOk(ParseAuthority("example.com:443")).Equals(TargetAddr.Domain("example.com", 443u16)))
+	t.Assert(t.AssertOk(ParseAuthority("1.2.3.4:53")).Equals(TargetAddr.Ipv4([1u8, 2u8, 3u8, 4u8], 53u16)))
+	let parsedV6 = t.AssertOk(ParseAuthority("[2001:db8::1]:443"))
+	t.Equal(parsedV6.AuthorityString(), "[2001:db8::1]:443")
+	let mapped = t.AssertOk(ParseAuthority("[::ffff:127.0.0.1]:8080"))
+	t.Assert(mapped.Equals(v6))
+}
+
+@Test
+fun TestTargetAddrAdversarialMalformed(t: ^testing.Test) {
+	let empty: List[U8] = []
+	_ = t.AssertErr(DecodeTargetAddr(empty.AsSlice()))
+	let truncV4: List[U8] = [0x01u8, 1u8, 2u8, 3u8]
+	_ = t.AssertErr(DecodeTargetAddr(truncV4.AsSlice()))
+	let truncV6: List[U8] = [0x04u8, 0u8, 0u8, 0u8]
+	_ = t.AssertErr(DecodeTargetAddr(truncV6.AsSlice()))
+	let zeroDom: List[U8] = [0x03u8, 0u8, 0u8, 80u8]
+	_ = t.AssertErr(DecodeTargetAddr(zeroDom.AsSlice()))
+	let badAtyp: List[U8] = [0x09u8, 1u8, 2u8, 3u8, 4u8, 0u8, 80u8]
+	let errAtyp = t.AssertErr(DecodeTargetAddr(badAtyp.AsSlice()))
+	t.Assert(errAtyp.Is(.UnsupportedAddrType))
+
+	// Injection domains
+	_ = t.AssertErr(TargetAddrToBytes(TargetAddr.Domain("", 80u16)))
+	_ = t.AssertErr(TargetAddrToBytes(TargetAddr.Domain(".evil.com", 80u16)))
+	_ = t.AssertErr(TargetAddrToBytes(TargetAddr.Domain("a..b.com", 80u16)))
+	_ = t.AssertErr(TargetAddrToBytes(TargetAddr.Domain("evil.com\r\n", 80u16)))
+	_ = t.AssertErr(TargetAddrToBytes(TargetAddr.Domain("evil.com:80", 80u16)))
+	_ = t.AssertErr(TargetAddrToBytes(TargetAddr.Domain("fe80::1%eth0", 80u16)))
+
+	// Authority edge rejections
+	_ = t.AssertErr(ParseAuthority("example.com:0"))
+	_ = t.AssertErr(ParseAuthority("example.com:080"))
+	_ = t.AssertErr(ParseAuthority("example.com:65536"))
+	_ = t.AssertErr(ParseAuthority("http://example.com:80"))
+	_ = t.AssertErr(ParseAuthority("user@example.com:80"))
+	_ = t.AssertErr(ParseAuthority("example.com:80/path"))
+	_ = t.AssertErr(ParseAuthority("[::1]::80"))
+	_ = t.AssertErr(ParseAuthority("[1:2:3:4:5:6:7:8::]:80"))
+}
+
+// ============================================================================
+// BoundedRing & ByteCursor Tests
+// ============================================================================
+
+@Test
+fun TestBoundedRingAndCursor(t: ^testing.Test) {
+	var ring = t.AssertOk(BoundedRing.New(16))
+	t.Equal(ring.Capacity(), 16)
+	t.Assert(ring.IsEmpty())
+	t.AssertOk(ring.Push("HELLO\r\nWORLD".Bytes()))
+	t.Equal(ring.Len(), 12)
+	t.Equal(ring.Free(), 4)
+	t.Equal(t.AssertSome(ring.FindCrlf()), 5)
+
+	// Overflow must fail atomically without mutating length
+	let overErr = t.AssertErr(ring.Push("12345".Bytes()))
+	t.Assert(overErr.Is(.CapacityExceeded))
+	t.Equal(ring.Len(), 12)
+
+	// Wrap-around test
+	let consumed: List[U8] = []
+	t.Equal(ring.ReadInto(consumed, 7), 7)
+	t.Equal(AsciiSliceToString(consumed.AsSlice()), "HELLO\r\n")
+	t.AssertOk(ring.Push("\r\n\r\nTAIL".Bytes()))
+	t.Equal(t.AssertSome(ring.FindDoubleCrlf()), 5)
+	ring.Zeroize()
+	t.Assert(ring.IsEmpty())
+
+	// ByteCursor bounds checks
+	let buf: List[U8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+	var cur = ByteCursor.New(buf.AsSlice())
+	t.Equal(t.AssertOk(cur.PeekU8()), 0x01u8)
+	t.Equal(t.AssertOk(cur.ReadU16BE()), 0x0102u16)
+	t.Equal(cur.Remaining(), 2)
+	_ = t.AssertErr(cur.ReadU32BE())
+	t.Equal(t.AssertOk(cur.ReadU16BE()), 0x0304u16)
+	t.Assert(cur.IsEmpty())
+	_ = t.AssertErr(cur.ReadU8())
+}
+
+// ============================================================================
+// ReplayCache Tests
+// ============================================================================
+
+@Test
+fun TestReplayCacheRotationAndCapacity(t: ^testing.Test) {
+	var cache = t.AssertOk(ReplayCache.NewWithSeed(8, 30, 1000, 0x1111222233334444u64, 0x5555666677778888u64))
+	t.Assert(cache.MemoryBytes() <= MAX_REPLAY_MEMORY_BYTES)
+
+	// Empty salt rejected
+	let empty: List[U8] = []
+	t.Assert(!cache.CheckSalt(empty.AsSlice(), 1000))
+
+	// Fresh salt accepted, immediate replay rejected
+	let s1 = MakeSeqBytes(16, 1u8)
+	t.Assert(cache.CheckSalt(s1.AsSlice(), 1000))
+	t.Assert(!cache.CheckSalt(s1.AsSlice(), 1005))
+
+	// Distinct domain: same bytes as nonce accepted separately from salt
+	t.Assert(cache.CheckNonce(s1.AsSlice(), 1005))
+	t.Assert(!cache.CheckNonce(s1.AsSlice(), 1006))
+
+	// After 1 epoch (30s): s1 rotates to prev, still rejected!
+	t.Assert(!cache.CheckSalt(s1.AsSlice(), 1030))
+	let s2 = MakeSeqBytes(16, 50u8)
+	t.Assert(cache.CheckSalt(s2.AsSlice(), 1031))
+
+	// After 2 epochs (>= 60s from 1030): both cleared, s1 accepted again
+	t.Assert(cache.CheckSalt(s1.AsSlice(), 1100))
+
+	// UDP packet + user-scoped replay
+	t.Assert(cache.CheckUdpPacket(42u64, 1u64, 1100))
+	t.Assert(!cache.CheckUdpPacket(42u64, 1u64, 1101))
+	t.Assert(cache.CheckUdpPacket(42u64, 2u64, 1101))
+
+	var uA: Array[U8, 16] = Array.Zero()
+	var uB: Array[U8, 16] = Array.Zero()
+	uA[0] = 0xAAu8
+	uB[0] = 0xBBu8
+	t.Assert(cache.CheckUdpPacketForUser(uA, 99u64, 7u64, 1101))
+	t.Assert(!cache.CheckUdpPacketForUser(uA, 99u64, 7u64, 1102))
+	// Different user with identical sessionId/packetId is independent
+	t.Assert(cache.CheckUdpPacketForUser(uB, 99u64, 7u64, 1102))
+
+	// Capacity-triggered rotation
+	let beforeRot = cache.Stats().rotations
+	var k: I64 = 0
+	for k < 12 {
+		let item = MakeSeqBytes(16, (100 + k) as U8)
+		t.Assert(cache.CheckSalt(item.AsSlice(), 1102))
+		k += 1
+	}
+	t.Assert(cache.Stats().rotations > beforeRot)
+}
+
+// ============================================================================
+// SOCKS5 (RFC 1928 / RFC 1929) Tests
+// ============================================================================
+
+@Test
+fun TestSocks5HandshakeRequestReplyAndUdp(t: ^testing.Test) {
+	// Greeting + Method Selection
+	let greetBuf: List[U8] = []
+	let offered: List[U8] = [SOCKS5_METHOD_NO_AUTH, SOCKS5_METHOD_USER_PASS]
+	t.AssertOk(EncodeSocks5Greeting(greetBuf, offered.AsSlice()))
+	let greet = t.AssertOk(DecodeSocks5Greeting(greetBuf.AsSlice()))
+	t.Equal(greet.consumed, 4)
+	t.Assert(greet.HasMethod(SOCKS5_METHOD_NO_AUTH))
+	t.Assert(greet.HasMethod(SOCKS5_METHOD_USER_PASS))
+	t.Equal(SelectSocks5Method(greet, false), SOCKS5_METHOD_NO_AUTH)
+	t.Equal(SelectSocks5Method(greet, true), SOCKS5_METHOD_USER_PASS)
+
+	let selBuf: List[U8] = []
+	EncodeSocks5MethodSelection(selBuf, SOCKS5_METHOD_USER_PASS)
+	t.Equal(t.AssertOk(DecodeSocks5MethodSelection(selBuf.AsSlice())), SOCKS5_METHOD_USER_PASS)
+
+	// RFC 1929 UserPass
+	let upBuf: List[U8] = []
+	t.AssertOk(EncodeSocks5UserPassRequest(upBuf, "alice".Bytes(), "s3cr3t!".Bytes()))
+	var up = t.AssertOk(DecodeSocks5UserPassRequest(upBuf.AsSlice()))
+	t.Equal(up.UsernameString(), "alice")
+	t.Equal(up.PasswordString(), "s3cr3t!")
+	t.Equal(up.consumed, 15)
+	up.Zeroize()
+
+	let upRep: List[U8] = []
+	EncodeSocks5UserPassReply(upRep, SOCKS5_AUTH_SUCCESS)
+	t.Equal(t.AssertOk(DecodeSocks5UserPassReply(upRep.AsSlice())), SOCKS5_AUTH_SUCCESS)
+
+	// CONNECT & UDP ASSOCIATE Request/Reply
+	let target = TargetAddr.Domain("dns.google", 443u16)
+	let reqBuf: List[U8] = []
+	t.AssertOk(EncodeSocks5Request(reqBuf, SOCKS5_CMD_CONNECT, target))
+	let req = t.AssertOk(DecodeSocks5Request(reqBuf.AsSlice()))
+	t.Equal(req.command, SOCKS5_CMD_CONNECT)
+	t.Assert(req.addr.Equals(target))
+
+	let udpAssocBuf: List[U8] = []
+	let wild = TargetAddr.Ipv4([0u8, 0u8, 0u8, 0u8], 0u16)
+	t.AssertOk(EncodeSocks5Request(udpAssocBuf, SOCKS5_CMD_UDP_ASSOCIATE, wild))
+	let udpReq = t.AssertOk(DecodeSocks5Request(udpAssocBuf.AsSlice()))
+	t.Equal(udpReq.command, SOCKS5_CMD_UDP_ASSOCIATE)
+	t.Assert(udpReq.addr.Equals(wild))
+
+	let bind = TargetAddr.Ipv4([127u8, 0u8, 0u8, 1u8], 1080u16)
+	let repBuf: List[U8] = []
+	t.AssertOk(EncodeSocks5Reply(repBuf, SOCKS5_REP_SUCCEEDED, bind))
+	let rep = t.AssertOk(DecodeSocks5Reply(repBuf.AsSlice()))
+	t.Equal(rep.replyCode, SOCKS5_REP_SUCCEEDED)
+	t.Assert(rep.bindAddr.Equals(bind))
+
+	// Truncation sweep on request frame (every strict prefix must error without panic)
+	var cut: I64 = 0
+	for cut < reqBuf.Len() {
+		_ = t.AssertErr(DecodeSocks5Request(reqBuf.AsSlice()[0..cut]))
+		cut += 1
+	}
+
+	// UDP Datagram round-trip + FRAG != 0 rejection
+	let udpBuf: List[U8] = []
+	let udpTarget = TargetAddr.Ipv4([8u8, 8u8, 8u8, 8u8], 53u16)
+	t.AssertOk(EncodeSocks5UdpPacket(udpBuf, udpTarget, "dns-query".Bytes()))
+	let udpPkt = t.AssertOk(DecodeSocks5UdpPacket(udpBuf.AsSlice()))
+	t.Assert(udpPkt.addr.Equals(udpTarget))
+	t.Equal(AsciiSliceToString(udpPkt.PayloadSlice(udpBuf.AsSlice())), "dns-query")
+
+	// Reject FRAG != 0
+	udpBuf.Set(2, 0x01u8)
+	let fragErr = t.AssertErr(DecodeSocks5UdpPacket(udpBuf.AsSlice()))
+	t.Assert(fragErr.Is(.UnsupportedFragment))
+
+	// Reject bad version, non-zero RSV, unsupported CMD BIND
+	let badVer: List[U8] = [0x04u8, 0x01u8, 0x00u8]
+	_ = t.AssertErr(DecodeSocks5Greeting(badVer.AsSlice()))
+	let badRsv: List[U8] = [0x05u8, 0x01u8, 0x01u8, 0x01u8, 1u8, 2u8, 3u8, 4u8, 0u8, 80u8]
+	_ = t.AssertErr(DecodeSocks5Request(badRsv.AsSlice()))
+	let badCmd: List[U8] = [0x05u8, 0x02u8, 0x00u8, 0x01u8, 1u8, 2u8, 3u8, 4u8, 0u8, 80u8]
+	let cmdErr = t.AssertErr(DecodeSocks5Request(badCmd.AsSlice()))
+	t.Assert(cmdErr.Is(.UnsupportedCommand))
+}
+
+// ============================================================================
+// HTTP CONNECT & PeekProtocol Tests
+// ============================================================================
+
+@Test
+fun TestHttpConnectRoundTripBasicAuthAndPeek(t: ^testing.Test) {
+	// PeekProtocol
+	let s5Lead: List[U8] = [0x05u8]
+	match PeekProtocol(s5Lead.AsSlice()) {
+		.Socks5 => {}
+		_ => t.Fail("expected Socks5")
+	}
+	match PeekProtocol("CONNECT ".Bytes()) {
+		.Http => {}
+		_ => t.Fail("expected Http")
+	}
+	match PeekProtocol("GET /".Bytes()) {
+		.Http => {}
+		_ => t.Fail("expected Http for GET")
+	}
+	let tlsLead: List[U8] = [0x16u8]
+	match PeekProtocol(tlsLead.AsSlice()) {
+		.Unknown => {}
+		_ => t.Fail("expected Unknown")
+	}
+
+	// Basic auth RFC 7617 vector: Aladdin:open sesame -> QWxhZGRpbjpvcGVuIHNlc2FtZQ==
+	let authHdr = t.AssertOk(EncodeBasicAuthHeader("Aladdin", "open sesame"))
+	t.Equal(authHdr, "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
+	let creds = t.AssertOk(DecodeBasicAuthHeader(authHdr))
+	t.Equal(creds.username, "Aladdin")
+	t.Equal(creds.password, "open sesame")
+
+	// Build + Parse HTTP CONNECT request with pipelined payload
+	let target = TargetAddr.Domain("example.com", 443u16)
+	let extras: List[HttpHeader] = [HttpHeader{ name: "User-Agent"; value: "breeze/0.1" }]
+	let reqBytes = t.AssertOk(BuildHttpConnectRequest(target, .Some(BasicCredentials{ username: "alice"; password: "p:w" }), extras.AsSlice()))
+	let pipelined = SliceToList(reqBytes.AsSlice())
+	pipelined.AppendSlice("TLS-HELLO".Bytes())
+
+	let parsed = t.AssertOk(ParseHttpConnectRequest(pipelined.AsSlice(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+	t.Assert(parsed.target.Equals(target))
+	t.Equal(parsed.versionMinor, 1u8)
+	t.Equal(parsed.host, "example.com:443")
+	t.Equal(parsed.headerLen, reqBytes.Len())
+	t.Equal(AsciiSliceToString(pipelined.AsSlice()[parsed.headerLen..pipelined.Len()]), "TLS-HELLO")
+	let authVal = t.AssertSome(parsed.proxyAuth)
+	let c = t.AssertOk(DecodeBasicAuthHeader(authVal))
+	t.Equal(c.username, "alice")
+	t.Equal(c.password, "p:w")
+
+	// Response 200 and 407 round-trip
+	let r200 = BuildHttpConnectResponse200()
+	let p200 = t.AssertOk(ParseHttpConnectResponse(r200.AsSlice(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+	t.Equal(p200.statusCode, 200u16)
+	t.Equal(p200.headerLen, r200.Len())
+
+	let r407 = t.AssertOk(BuildHttpConnectResponse407("relay"))
+	let p407 = t.AssertOk(ParseHttpConnectResponse(r407.AsSlice(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+	t.Equal(p407.statusCode, 407u16)
+}
+
+@Test
+fun TestHttpConnectSmugglingAndInjectionRejections(t: ^testing.Test) {
+	// Bare LF rejection
+	let bareLf = "CONNECT example.com:443 HTTP/1.1\nHost: example.com:443\n\n"
+	let e1 = t.AssertErr(ParseHttpConnectRequest(bareLf.Bytes(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+	t.Assert(e1.Is(.InvalidCrlf))
+
+	// Bare CR rejection
+	let bareCr = "CONNECT example.com:443 HTTP/1.1\rHost: example.com:443\r\n\r\n"
+	let eCr = t.AssertErr(ParseHttpConnectRequest(bareCr.Bytes(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+	t.Assert(eCr.Is(.InvalidCrlf))
+
+	// Transfer-Encoding / Content-Length smuggling rejection
+	let teReq = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: chunked\r\n\r\n"
+	let e2 = t.AssertErr(ParseHttpConnectRequest(teReq.Bytes(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+	t.Assert(e2.Is(.RequestSmuggling))
+	let clReq = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 5\r\n\r\n"
+	let e3 = t.AssertErr(ParseHttpConnectRequest(clReq.Bytes(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+	t.Assert(e3.Is(.RequestSmuggling))
+
+	// Space before colon in header name
+	let spaceHdr = "CONNECT example.com:443 HTTP/1.1\r\nHost : example.com:443\r\n\r\n"
+	_ = t.AssertErr(ParseHttpConnectRequest(spaceHdr.Bytes(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+
+	// Obs-fold rejection
+	let obsFold = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n folded: value\r\n\r\n"
+	let eFold = t.AssertErr(ParseHttpConnectRequest(obsFold.Bytes(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+	t.Assert(eFold.Is(.RequestSmuggling))
+
+	// Duplicate Host and missing Host on HTTP/1.1
+	let dupHost = "CONNECT example.com:443 HTTP/1.1\r\nHost: a.com:443\r\nHost: b.com:443\r\n\r\n"
+	_ = t.AssertErr(ParseHttpConnectRequest(dupHost.Bytes(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+	let noHost = "CONNECT example.com:443 HTTP/1.1\r\nUser-Agent: test\r\n\r\n"
+	_ = t.AssertErr(ParseHttpConnectRequest(noHost.Bytes(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+
+	// Oversized header rejection
+	let smallCapReq = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Pad: aaaaaaaaaaaaaaaaaaaa\r\n\r\n"
+	let eOver = t.AssertErr(ParseHttpConnectRequest(smallCapReq.Bytes(), 32))
+	t.Assert(eOver.Is(.Oversized))
+
+	// 200 response with Content-Length / Transfer-Encoding rejected
+	let bad200 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+	let eResp = t.AssertErr(ParseHttpConnectResponse(bad200.Bytes(), HTTP_DEFAULT_MAX_HEADER_BYTES))
+	t.Assert(eResp.Is(.RequestSmuggling))
+
+	// Header injection on builder & strict base64 padding bits
+	let badExtra: List[HttpHeader] = [HttpHeader{ name: "X-Evil"; value: "ok\r\nInjected: 1" }]
+	_ = t.AssertErr(BuildHttpConnectRequest(TargetAddr.Domain("example.com", 443u16), .None, badExtra.AsSlice()))
+	_ = t.AssertErr(BuildHttpConnectResponse407("bad\"realm"))
+	_ = t.AssertErr(Base64StdDecode("AB=="))
+	_ = t.AssertErr(Base64StdDecode("A B="))
+}
+
+// ============================================================================
+// Shadowsocks 2022 (SIP022 / SIP023) Tests
+// ============================================================================
+
+@Test
+fun TestSs2022TcpAllThreeCiphersAndChunks(t: ^testing.Test) {
+	let methods: List[Ss2022Method] = [.Aes128Gcm, .Aes256Gcm, .ChaCha20Poly1305]
+	let nowSec: I64 = 1700000000
+	let target = TargetAddr.Domain("ss2022.example.org", 443u16)
+	let emptyEih: List[List[U8]] = []
+
+	var mIdx: I64 = 0
+	for mIdx < methods.Len() {
+		let m = methods[mIdx]
+		let psk = MakeSeqBytes(m.KeyLen(), 0x10u8)
+		let reqSalt = MakeSeqBytes(m.SaltLen(), 0xA0u8)
+		let respSalt = MakeSeqBytes(m.SaltLen(), 0x50u8)
+		let pad = MakeSeqBytes(24, 0x33u8)
+
+		// Client TCP Request -> Server Decode
+		let reqWire = t.AssertOk(EncodeSs2022TcpRequest(
+			m,
+			psk.AsSlice(),
+			emptyEih.AsSlice(),
+			reqSalt.AsSlice(),
+			nowSec as U64,
+			target,
+			pad.AsSlice(),
+			"GET / HTTP/1.1\r\n".Bytes(),
+		))
+
+		var reqDec = t.AssertOk(DecodeSs2022TcpRequest(m, psk.AsSlice(), reqWire.AsSlice(), nowSec + 15))
+		t.Equal(reqDec.consumed, reqWire.Len())
+		t.Equal(reqDec.timestamp, nowSec as U64)
+		t.Equal(reqDec.paddingLen, 24u16)
+		t.Assert(reqDec.target.Equals(target))
+		t.Equal(AsciiSliceToString(reqDec.initialPayload.AsSlice()), "GET / HTTP/1.1\r\n")
+
+		// Subsequent AEAD chunks (client -> server)
+		let subkey = t.AssertOk(DeriveSs2022SessionSubkey(psk.AsSlice(), reqSalt.AsSlice()))
+		var cliAead = t.AssertOk(Ss2022Aead.New(m, subkey.AsSlice()))
+		var cliNonce = NonceCounter.New()
+		t.AssertOk(cliNonce.Increment()) // fixed hdr
+		t.AssertOk(cliNonce.Increment()) // var hdr
+
+		let chunkWire: List[U8] = []
+		t.AssertOk(EncodeSs2022Chunk(chunkWire, cliAead, var cliNonce, "chunk-one".Bytes()))
+		t.AssertOk(EncodeSs2022Chunk(chunkWire, cliAead, var cliNonce, "chunk-two-payload".Bytes()))
+
+		let plain1: List[U8] = []
+		let c1 = t.AssertOk(DecodeSs2022Chunk(plain1, reqDec.aead, var reqDec.nonce, chunkWire.AsSlice()))
+		t.Equal(AsciiSliceToString(plain1.AsSlice()), "chunk-one")
+
+		let plain2: List[U8] = []
+		let c2 = t.AssertOk(DecodeSs2022Chunk(plain2, reqDec.aead, var reqDec.nonce, chunkWire.AsSlice()[c1..chunkWire.Len()]))
+		t.Equal(c1 + c2, chunkWire.Len())
+		t.Equal(AsciiSliceToString(plain2.AsSlice()), "chunk-two-payload")
+
+		cliAead.Zeroize()
+		reqDec.aead.Zeroize()
+
+		// Server TCP Response -> Client Decode
+		let respWire = t.AssertOk(EncodeSs2022TcpResponse(
+			m,
+			psk.AsSlice(),
+			respSalt.AsSlice(),
+			reqSalt.AsSlice(),
+			(nowSec + 2) as U64,
+			"HTTP/1.1 200 OK\r\n".Bytes(),
+		))
+		var respDec = t.AssertOk(DecodeSs2022TcpResponse(m, psk.AsSlice(), reqSalt.AsSlice(), respWire.AsSlice(), nowSec + 5))
+		t.Equal(respDec.consumed, respWire.Len())
+		t.Equal(AsciiSliceToString(respDec.firstPayload.AsSlice()), "HTTP/1.1 200 OK\r\n")
+		respDec.aead.Zeroize()
+
+		// Wrong expectedReqSalt rejected
+		let wrongSalt = MakeSeqBytes(m.SaltLen(), 0xBBu8)
+		_ = t.AssertErr(DecodeSs2022TcpResponse(m, psk.AsSlice(), wrongSalt.AsSlice(), respWire.AsSlice(), nowSec + 5))
+
+		// Timestamp skew > 30s rejected
+		let eFuture = t.AssertErr(DecodeSs2022TcpRequest(m, psk.AsSlice(), reqWire.AsSlice(), nowSec + 31))
+		t.Assert(eFuture.Is(.TimestampSkew))
+		let ePast = t.AssertErr(DecodeSs2022TcpRequest(m, psk.AsSlice(), reqWire.AsSlice(), nowSec - 31))
+		t.Assert(ePast.Is(.TimestampSkew))
+
+		// Tampered ciphertext rejected
+		let tampered = SliceToList(reqWire.AsSlice())
+		tampered.Set(tampered.Len() - 1, tampered[tampered.Len() - 1] ^ 0x01u8)
+		_ = t.AssertErr(DecodeSs2022TcpRequest(m, psk.AsSlice(), tampered.AsSlice(), nowSec))
+
+		// Truncated prefix sweep
+		_ = t.AssertErr(DecodeSs2022TcpRequest(m, psk.AsSlice(), reqWire.AsSlice()[0..reqWire.Len() - 1], nowSec))
+
+		mIdx += 1
+	}
+}
+
+@Test
+fun TestSs2022MultiUserEihTcpAndUdp(t: ^testing.Test) {
+	let nowSec: I64 = 1700000100
+	let serverIPsk = MakeSeqBytes(16, 0x01u8)
+	let user1Psk = MakeSeqBytes(16, 0x21u8)
+	let user2Psk = MakeSeqBytes(16, 0x41u8)
+	let users: List[Ss2022UserKey] = [
+		t.AssertOk(Ss2022UserKey.New("alice", user1Psk.AsSlice())),
+		t.AssertOk(Ss2022UserKey.New("bob", user2Psk.AsSlice())),
+	]
+	let eihChain: List[List[U8]] = [serverIPsk]
+	let salt = MakeSeqBytes(16, 0x90u8)
+	let pad = MakeSeqBytes(12, 0x77u8)
+	let target = TargetAddr.Ipv4([1u8, 1u8, 1u8, 1u8], 53u16)
+
+	// TCP EIH
+	let wire = t.AssertOk(EncodeSs2022TcpRequest(
+		.Aes128Gcm,
+		user2Psk.AsSlice(),
+		eihChain.AsSlice(),
+		salt.AsSlice(),
+		nowSec as U64,
+		target,
+		pad.AsSlice(),
+		"hello-bob".Bytes(),
+	))
+	var dec = t.AssertOk(DecodeSs2022TcpRequestWithEih(.Aes128Gcm, serverIPsk.AsSlice(), users.AsSlice(), wire.AsSlice(), nowSec))
+	t.Equal(dec.userId, "bob")
+	t.Assert(dec.target.Equals(target))
+	t.Equal(AsciiSliceToString(dec.initialPayload.AsSlice()), "hello-bob")
+	dec.aead.Zeroize()
+
+	// Unknown user rejected
+	let roguePsk = MakeSeqBytes(16, 0xF0u8)
+	let rogueWire = t.AssertOk(EncodeSs2022TcpRequest(
+		.Aes128Gcm,
+		roguePsk.AsSlice(),
+		eihChain.AsSlice(),
+		salt.AsSlice(),
+		nowSec as U64,
+		target,
+		pad.AsSlice(),
+		"nope".Bytes(),
+	))
+	let errUnknown = t.AssertErr(DecodeSs2022TcpRequestWithEih(.Aes128Gcm, serverIPsk.AsSlice(), users.AsSlice(), rogueWire.AsSlice(), nowSec))
+	t.Assert(errUnknown.Is(.UnknownUser))
+
+	// ChaCha20 EIH must fail closed
+	let psk32 = MakeSeqBytes(32, 0x02u8)
+	let chain32: List[List[U8]] = [psk32]
+	let salt32 = MakeSeqBytes(32, 0x09u8)
+	_ = t.AssertErr(EncodeSs2022TcpRequest(
+		.ChaCha20Poly1305,
+		psk32.AsSlice(),
+		chain32.AsSlice(),
+		salt32.AsSlice(),
+		nowSec as U64,
+		target,
+		pad.AsSlice(),
+		"x".Bytes(),
+	))
+
+	// UDP EIH (AES-128-GCM)
+	let udpWire = t.AssertOk(EncodeSs2022UdpPacketWithEih(
+		.Aes128Gcm,
+		serverIPsk.AsSlice(),
+		user1Psk.AsSlice(),
+		0x1122334455667788u64,
+		7u64,
+		nowSec as U64,
+		pad.AsSlice(),
+		target,
+		"udp-eih-data".Bytes(),
+	))
+	let udpDec = t.AssertOk(DecodeSs2022UdpPacketWithEih(.Aes128Gcm, serverIPsk.AsSlice(), users.AsSlice(), udpWire.AsSlice(), nowSec))
+	t.Equal(udpDec.userId, "alice")
+	t.Equal(udpDec.sessionId, 0x1122334455667788u64)
+	t.Equal(udpDec.packetId, 7u64)
+	t.Equal(AsciiSliceToString(udpDec.payload.AsSlice()), "udp-eih-data")
+}
+
+@Test
+fun TestSs2022UdpAllThreeCiphersClientAndServer(t: ^testing.Test) {
+	let methods: List[Ss2022Method] = [.Aes128Gcm, .Aes256Gcm, .ChaCha20Poly1305]
+	let nowSec: I64 = 1700000200
+	let target = TargetAddr.Ipv4([8u8, 8u8, 4u8, 4u8], 53u16)
+	let nonce24 = MakeSeqBytes(24, 0xC0u8)
+	let pad = MakeSeqBytes(8, 0x55u8)
+
+	var i: I64 = 0
+	for i < methods.Len() {
+		let m = methods[i]
+		let psk = MakeSeqBytes(m.KeyLen(), 0x30u8)
+
+		// Client -> Server UDP
+		let cWire = t.AssertOk(EncodeSs2022UdpPacket(
+			m,
+			psk.AsSlice(),
+			false,
+			0x0102030405060708u64,
+			1u64,
+			0u64,
+			nowSec as U64,
+			pad.AsSlice(),
+			target,
+			"client-udp".Bytes(),
+			nonce24.AsSlice(),
+		))
+		let cDec = t.AssertOk(DecodeSs2022UdpPacket(m, psk.AsSlice(), false, cWire.AsSlice(), nowSec))
+		t.Equal(cDec.sessionId, 0x0102030405060708u64)
+		t.Equal(cDec.packetId, 1u64)
+		t.Equal(cDec.paddingLen, 8u16)
+		t.Assert(cDec.target.Equals(target))
+		t.Equal(AsciiSliceToString(cDec.payload.AsSlice()), "client-udp")
+
+		// Server -> Client UDP (with clientSessionId)
+		let sWire = t.AssertOk(EncodeSs2022UdpPacket(
+			m,
+			psk.AsSlice(),
+			true,
+			0x9988776655443322u64,
+			2u64,
+			0x0102030405060708u64,
+			nowSec as U64,
+			pad.AsSlice(),
+			target,
+			"server-udp".Bytes(),
+			nonce24.AsSlice(),
+		))
+		let sDec = t.AssertOk(DecodeSs2022UdpPacket(m, psk.AsSlice(), true, sWire.AsSlice(), nowSec))
+		t.Equal(sDec.sessionId, 0x9988776655443322u64)
+		t.Equal(sDec.packetId, 2u64)
+		t.Equal(sDec.clientSessionId, 0x0102030405060708u64)
+		t.Equal(AsciiSliceToString(sDec.payload.AsSlice()), "server-udp")
+
+		// Padding > 900 rejected
+		let hugePad = MakeSeqBytes(901, 0u8)
+		_ = t.AssertErr(EncodeSs2022UdpPacket(
+			m,
+			psk.AsSlice(),
+			false,
+			1u64,
+			1u64,
+			0u64,
+			nowSec as U64,
+			hugePad.AsSlice(),
+			target,
+			"x".Bytes(),
+			nonce24.AsSlice(),
+		))
+
+		// Random helpers sanity
+		let rSalt = t.AssertOk(GenerateSs2022Salt(m))
+		t.Equal(rSalt.Len(), m.SaltLen())
+		let rPad = t.AssertOk(GenerateSs2022Padding(16, 64))
+		t.Assert(rPad.Len() >= 16 && rPad.Len() <= 64)
+
+		i += 1
+	}
+}
+
+@Test
+fun TestSs2022NonceCeilingAndPaddingRules(t: ^testing.Test) {
+	// Empty padding with empty initialPayload rejected per SIP022
+	let dst: List[U8] = []
+	let empty: List[U8] = []
+	let ePad = t.AssertErr(EncodeSs2022RequestVarHeader(dst, TargetAddr.Ipv4([1u8, 2u8, 3u8, 4u8], 80u16), empty.AsSlice(), empty.AsSlice()))
+	t.Assert(ePad.Is(.InvalidPadding))
+
+	// NonceCounter ceiling enforcement
+	var nc = NonceCounter{ nonce: Array.Zero(); ops: SS2022_MAX_NONCE_OPS }
+	let eNonce = t.AssertErr(nc.Increment())
+	t.Assert(eNonce.Is(.NonceExhausted))
+
+	// Little-endian carry propagation across byte 0 -> byte 1
+	var carryNc = NonceCounter{
+		nonce: [0xFFu8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+		ops: 255u64
+	}
+	t.AssertOk(carryNc.Increment())
+	t.Equal(carryNc.nonce[0], 0x00u8)
+	t.Equal(carryNc.nonce[1], 0x01u8)
+}
+
+// ============================================================================
+// Trojan Tests (Go-compatible SHA-224 vectors + Streaming Classifier + UDP)
+// ============================================================================
+
+@Test
+fun TestTrojanVectorsStreamingClassifierUdpAndConstantTimeAuth(t: ^testing.Test) {
+	// FIPS 180-4 SHA-224("abc") == 23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7
+	let abcHash = TrojanHashPassword("abc")
+	t.Equal(AsciiSliceToString(abcHash.AsSlice()), "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7")
+
+	// Auth table constant-time lookup
+	var auth = TrojanAuthTable.New()
+	auth.AddPassword("user-1", "pass-one")
+	auth.AddPassword("user-2", "abc")
+	auth.AddPassword("user-3", "pass-three")
+	t.Equal(t.AssertSome(auth.Lookup(abcHash)), "user-2")
+	t.AssertNone(auth.Lookup(TrojanHashPassword("wrong")))
+	auth.Zeroize()
+	t.Equal(auth.Len(), 0)
+
+	// Encode + Decode TCP header + incremental prefix classification
+	let target = TargetAddr.Domain("trojan.example.com", 443u16)
+	let wire: List[U8] = []
+	t.AssertOk(EncodeTrojanRequestHeader(wire, abcHash, TROJAN_CMD_CONNECT, target))
+	wire.AppendSlice("FIRST-APP-BYTES".Bytes())
+
+	// Every strict prefix of header must classify as Incomplete
+	let hdrLen = wire.Len() - 15
+	var pLen: I64 = 0
+	for pLen < hdrLen {
+		let cls = ClassifyTrojanHeader(wire.AsSlice()[0..pLen])
+		match cls.state {
+			.Incomplete => {}
+			_ => t.Fail("expected Incomplete for valid prefix")
+		}
+		pLen += 1
+	}
+
+	var dec = t.AssertOk(DecodeTrojanRequestHeader(wire.AsSlice()))
+	t.Equal(dec.consumed, hdrLen)
+	t.Equal(dec.command, TROJAN_CMD_CONNECT)
+	t.Assert(dec.addr.Equals(target))
+	t.Equal(AsciiSliceToString(wire.AsSlice()[dec.consumed..wire.Len()]), "FIRST-APP-BYTES")
+	dec.Zeroize()
+
+	// HTTP probe fails fast at byte 0 (uppercase 'G' is not lowercase hex)
+	let probe = ClassifyTrojanHeader("GET / HTTP/1.1\r\n".Bytes())
+	match probe.state {
+		.Invalid => {}
+		_ => t.Fail("HTTP probe must classify Invalid immediately")
+	}
+
+	// Trojan UDP packet round-trip + malformed CRLF & truncation rejection
+	let udpBuf: List[U8] = []
+	let udpDst = TargetAddr.Ipv4([9u8, 9u8, 9u8, 9u8], 53u16)
+	t.AssertOk(EncodeTrojanUdpPacket(udpBuf, udpDst, "trojan-udp-payload".Bytes()))
+	let udpPkt = t.AssertOk(DecodeTrojanUdpPacket(udpBuf.AsSlice()))
+	t.Assert(udpPkt.addr.Equals(udpDst))
+	t.Equal(udpPkt.payloadLen, 18u16)
+	t.Equal(udpPkt.totalLen, udpBuf.Len())
+	t.Equal(AsciiSliceToString(udpPkt.PayloadSlice(udpBuf.AsSlice())), "trojan-udp-payload")
+
+	// Truncation sweep on UDP packet
+	var uCut: I64 = 0
+	for uCut < udpBuf.Len() {
+		_ = t.AssertErr(DecodeTrojanUdpPacket(udpBuf.AsSlice()[0..uCut]))
+		uCut += 1
+	}
+
+	// Corrupt CRLF in UDP header
+	let badUdp = SliceToList(udpBuf.AsSlice())
+	badUdp.Set(7 + 2, 0x0Au8)
+	let crlfErr = t.AssertErr(DecodeTrojanUdpPacket(badUdp.AsSlice()))
+	t.Assert(crlfErr.Is(.InvalidCrlf))
+}

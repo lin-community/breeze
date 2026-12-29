@@ -1,0 +1,172 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+fun MakeTempRoot(t: ^testing.Test, tag: String) -> String {
+	let dir = t.TempDir() + "/oss_gate_test_" + tag
+	_ = fs.RemoveAll(dir)
+	t.AssertOk(fs.EnsureDir(dir))
+	dir
+}
+
+fun WriteFileText(t: ^testing.Test, path: String, content: String) {
+	t.AssertOk(fs.WriteText(path, content))
+}
+
+fun HasViolation(violations: List[String], needle: String) -> Bool {
+	var i: I64 = 0
+	for i < violations.Len() {
+		if violations[i].Contains(needle) {
+			return true
+		}
+		i = i + 1
+	}
+	false
+}
+
+@Test
+fun TestCleanTreePassesDevAndRelease(t: ^testing.Test) {
+	let root = MakeTempRoot(t, "clean")
+	defer {
+		_ = fs.RemoveAll(root)
+	}
+
+	t.AssertOk(fs.EnsureDir(root + "/crates/wire/src"))
+	t.AssertOk(fs.EnsureDir(root + "/crates/router/src"))
+	t.AssertOk(fs.EnsureDir(root + "/.git"))
+	t.AssertOk(fs.EnsureDir(root + "/.lin"))
+
+	WriteFileText(t, root + "/README.md", "# clean repo\n")
+	WriteFileText(t, root + "/crates/wire/lin.toml", #"[package]\#nname = "wire"\#n"#)
+	WriteFileText(t, root + "/crates/wire/src/wire.lin", "pub fun Ok() -> Bool { true }\n")
+	// Test file in pure crate may reference FFI/extern helpers.
+	WriteFileText(t, root + "/crates/wire/src/wire_test.lin", "import " + "std." + "ffi\n")
+	// Comment in non-test pure crate mentioning FFI is ignored.
+	WriteFileText(
+		t,
+		root + "/crates/router/src/router.lin",
+		"// pure Lin, no " + "std." + "ffi\npub fun Route() -> Bool { true }\n",
+	)
+	// Files inside .git and .lin are skipped.
+	WriteFileText(t, root + "/.git/config", "tok=" + "gh" + "p_" + "ignored\n")
+	WriteFileText(t, root + "/.lin/cache.txt", "gh" + "o_" + "ignored\n")
+
+	let devReport = t.AssertOk(ScanRoot(root, false))
+	t.Equal(devReport.violations.Len(), 0)
+	t.Assert(devReport.filesScanned >= 5)
+
+	let relReport = t.AssertOk(ScanRoot(root, true))
+	t.Equal(relReport.violations.Len(), 0)
+}
+
+@Test
+fun TestDetectsForbiddenPathsAndSecrets(t: ^testing.Test) {
+	let root = MakeTempRoot(t, "secrets")
+	defer {
+		_ = fs.RemoveAll(root)
+	}
+
+	WriteFileText(t, root + "/a.txt", "tok=" + "github_" + "pat_" + "12345\n")
+	WriteFileText(t, root + "/b.txt", "tok=" + "gh" + "o_" + "12345\n")
+	WriteFileText(t, root + "/c.txt", "tok=" + "gh" + "p_" + "67890\n")
+	WriteFileText(t, root + "/d.pem", "-----" + "BEGIN " + "RSA PRIVATE KEY-----\n")
+	WriteFileText(t, root + "/e.pem", "-----" + "BEGIN " + "OPENSSH PRIVATE KEY-----\n")
+	WriteFileText(t, root + "/f.pem", "-----" + "BEGIN " + "EC PRIVATE KEY-----\n")
+
+	let report = t.AssertOk(ScanRoot(root, false))
+	t.Assert(HasViolation(report.violations, "github-token-pat"))
+	t.Assert(HasViolation(report.violations, "github-token-gho"))
+	t.Assert(HasViolation(report.violations, "github-token-ghp"))
+	t.Assert(HasViolation(report.violations, "private-key-rsa"))
+	t.Assert(HasViolation(report.violations, "private-key-openssh"))
+	t.Assert(HasViolation(report.violations, "private-key-ec"))
+}
+
+@Test
+fun TestDetectsDeprecatedAllocImport(t: ^testing.Test) {
+	let root = MakeTempRoot(t, "alloc")
+	defer {
+		_ = fs.RemoveAll(root)
+	}
+
+	WriteFileText(t, root + "/bad.lin", "import " + "std." + "alloc\n")
+	WriteFileText(t, root + "/note.md", "mentions " + "std." + "alloc\n")
+
+	let report = t.AssertOk(ScanRoot(root, false))
+	t.Equal(report.violations.Len(), 1)
+	t.Assert(HasViolation(report.violations, "[deprecated] bad.lin"))
+}
+
+@Test
+fun TestDetectsFfiInPureCratesOnlyForNonTest(t: ^testing.Test) {
+	let root = MakeTempRoot(t, "pure")
+	defer {
+		_ = fs.RemoveAll(root)
+	}
+
+	t.AssertOk(fs.EnsureDir(root + "/crates/wire/src"))
+	t.AssertOk(fs.EnsureDir(root + "/crates/router/src"))
+	t.AssertOk(fs.EnsureDir(root + "/crates/daemon/src"))
+	t.AssertOk(fs.EnsureDir(root + "/tools/src"))
+
+	WriteFileText(t, root + "/crates/wire/src/a.lin", "import " + "std." + "ffi\n")
+	WriteFileText(t, root + "/crates/router/src/b.lin", "import " + "core." + "ffi\n")
+	WriteFileText(t, root + "/crates/daemon/src/c.lin", "@" + #"Extern("foo")\#nfun F()\#n"#)
+	WriteFileText(t, root + "/crates/daemon/src/d.lin", "@" + #"Link("c")\#n"#)
+	// Guarded by BuildTarget.IS_TEST should be skipped.
+	WriteFileText(
+		t,
+		root + "/crates/wire/src/helper.lin",
+		"@file:When(BuildTarget." + "IS_TEST)\nimport " + "std." + "ffi\n",
+	)
+	// Outside pure crates is allowed.
+	WriteFileText(t, root + "/tools/src/tool.lin", "import " + "std." + "ffi\n")
+
+	let report = t.AssertOk(ScanRoot(root, false))
+	t.Equal(report.violations.Len(), 4)
+	t.Assert(HasViolation(report.violations, "ffi-std"))
+	t.Assert(HasViolation(report.violations, "ffi-core"))
+	t.Assert(HasViolation(report.violations, "attr-extern"))
+	t.Assert(HasViolation(report.violations, "attr-link"))
+}
+
+@Test
+fun TestDetectsBomAndCrlf(t: ^testing.Test) {
+	let root = MakeTempRoot(t, "encoding")
+	defer {
+		_ = fs.RemoveAll(root)
+	}
+
+	let bomBytes: List[U8] = [0xEF, 0xBB, 0xBF, 112, 117, 98, 10]
+	t.AssertOk(fs.WriteBytes(root + "/bom.lin", bomBytes.AsSlice()))
+	WriteFileText(t, root + "/crlf.toml", "[package]\r\nname = \"x\"\r\n")
+	// Non-.lin/.toml CRLF should not trigger encoding rule.
+	WriteFileText(t, root + "/other.txt", "line1\r\nline2\r\n")
+
+	let report = t.AssertOk(ScanRoot(root, false))
+	t.Equal(report.violations.Len(), 2)
+	t.Assert(HasViolation(report.violations, "bom.lin: UTF-8 BOM"))
+	t.Assert(HasViolation(report.violations, "crlf.toml: CRLF"))
+}
+
+@Test
+fun TestReleaseOssForbidsNonOssCrates(t: ^testing.Test) {
+	let root = MakeTempRoot(t, "release")
+	defer {
+		_ = fs.RemoveAll(root)
+	}
+
+	t.AssertOk(fs.EnsureDir(root + "/crates/experimental_proto/src"))
+	t.AssertOk(fs.EnsureDir(root + "/crates/sandbox_dev/src"))
+	WriteFileText(t, root + "/crates/experimental_proto/src/mod.lin", "pub fun A() -> Bool { true }\n")
+	WriteFileText(t, root + "/crates/sandbox_dev/src/mod.lin", "pub fun B() -> Bool { true }\n")
+
+	let devReport = t.AssertOk(ScanRoot(root, false))
+	t.Equal(devReport.violations.Len(), 0)
+
+	let relReport = t.AssertOk(ScanRoot(root, true))
+	t.Equal(relReport.violations.Len(), 2)
+	t.Assert(HasViolation(relReport.violations, "crates/experimental_proto"))
+	t.Assert(HasViolation(relReport.violations, "crates/sandbox_dev"))
+}

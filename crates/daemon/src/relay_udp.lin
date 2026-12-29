@@ -1,0 +1,468 @@
+//! Sharded bounded NAT UDP association table with idle reaper supporting SOCKS5, SS2022, and Trojan UDP.
+
+import core.atomic
+import router
+import std.io
+import std.net
+import std.time
+import wire
+
+/// Number of independent NAT table shards to minimize lock contention.
+pub const UDP_NAT_SHARDS: I64 = 16
+
+/// Maximum UDP datagram buffer size.
+pub const UDP_MAX_PACKET_SIZE: I64 = 65535
+
+/// Number of datagrams drained per `RecvFromBatch` / `SendToBatch` burst.
+pub const UDP_RELAY_BATCH_SIZE: I64 = 16
+
+/// High-water capacity cap for reusable UDP batch buffers before shrinking.
+const UDP_BATCH_BUF_MAX_RETAIN: I64 = 16_384
+
+struct UdpNatEntry {
+	key: String
+	sock: net.UdpSocket
+	lastActiveMs: ^atomic.I64
+	closed: ^atomic.Bool
+}
+
+struct UdpNatShard {
+	entries: Map[String, UdpNatEntry]
+}
+
+/// Callback invoked when a reply datagram arrives from a remote UDP peer for an association.
+pub alias UdpReplyHandler = (wire.TargetAddr, Slice[U8]) -> Unit
+
+/// Sharded bounded UDP NAT association table with periodic idle reaping.
+pub struct UdpNatTable {
+	shards: List[Mutex[UdpNatShard]]
+	activeCount: ^atomic.I64
+	maxSessions: I64
+	idleTimeoutMs: I64
+	ssrfGuard: router.SsrfGuard
+	stopped: ^atomic.Bool
+}
+
+def UdpNatTable {
+	/// Creates a sharded bounded `UdpNatTable` enforcing `maxSessions`, `idleTimeoutMs`, and `ssrfGuard`.
+	pub fun New(maxSessions: I64, idleTimeoutMs: I64, ssrfGuard: router.SsrfGuard) -> UdpNatTable {
+		let shards: List[Mutex[UdpNatShard]] = List[Mutex[UdpNatShard]].WithCapacity(UDP_NAT_SHARDS)
+		var i: I64 = 0
+		for i < UDP_NAT_SHARDS {
+			shards.Push(Mutex[UdpNatShard].New(UdpNatShard{ entries: [:] }))
+			i += 1
+		}
+		let effMax = if maxSessions > 0 { maxSessions } else { 4096 }
+		let effIdle = if idleTimeoutMs > 0 {
+			idleTimeoutMs
+		} else {
+			60_000
+		}
+		UdpNatTable{
+			shards: shards
+			activeCount: box atomic.I64.New(0)
+			maxSessions: effMax
+			idleTimeoutMs: effIdle
+			ssrfGuard: ssrfGuard
+			stopped: box atomic.Bool.New(false)
+		}
+	}
+
+	/// Starts a background reaper coroutine that evicts idle associations every `intervalMs`.
+	pub fun StartReaper(self, intervalMs: I64) {
+		let step = if intervalMs > 0 { intervalMs } else { 2_000 }
+		let tbl = self
+		_ = spawn {
+			for !(*tbl.stopped).Load() {
+				time.SleepMillis(step)
+				if (*tbl.stopped).Load() {
+					break
+				}
+				_ = tbl.ReapIdle(NowMonotonicMs())
+			}
+		}
+	}
+
+	/// Returns the number of currently active UDP NAT associations.
+	pub fun Len(self) -> I64 {
+		(*self.activeCount).Load()
+	}
+
+	/// Resolves `target`, enforces `SsrfGuard`, and sends `payload` through the NAT entry for `sessionKey`.
+	/// Creates a new outbound UDP socket and reply pump on first packet if under `maxSessions`.
+	pub fun SendPacket(
+		self,
+		sessionKey: String,
+		target: wire.TargetAddr,
+		payload: Slice[U8],
+		onReply: UdpReplyHandler,
+	) -> Unit ! io.IoError {
+		if (*self.stopped).Load() {
+			return .Err(io.IoError.New(.BrokenPipe, "udp_nat: table stopped"))
+		}
+		let dstAddr = try ResolveAndCheckTargetUdp(target, self.ssrfGuard)
+		let entry = try self.GetOrCreateEntry(sessionKey, dstAddr.ip.IsV6(), onReply)
+		(*entry.lastActiveMs).Store(NowMonotonicMs())
+		var sock = entry.sock
+		_ = try sock.SendTo(payload, dstAddr)
+		.Ok(.())
+	}
+
+	/// Sends a batch of addressed payloads through the NAT entry for `sessionKey` via `UdpSocket.SendToBatch`
+	/// (`sendmmsg(2)` on Linux), enforcing `SsrfGuard` on every target.
+	pub fun SendPacketBatch(
+		self,
+		sessionKey: String,
+		targets: Slice[wire.TargetAddr],
+		payloads: Slice[List[U8]],
+		onReply: UdpReplyHandler,
+	) -> I64 ! io.IoError {
+		if (*self.stopped).Load() {
+			return .Err(io.IoError.New(.BrokenPipe, "udp_nat: table stopped"))
+		}
+		let count = if targets.Len() < payloads.Len() {
+			targets.Len()
+		} else {
+			payloads.Len()
+		}
+		if count == 0 {
+			return .Ok(0)
+		}
+		let firstDst = try ResolveAndCheckTargetUdp(targets[0], self.ssrfGuard)
+		let entry = try self.GetOrCreateEntry(sessionKey, firstDst.ip.IsV6(), onReply)
+		(*entry.lastActiveMs).Store(NowMonotonicMs())
+		var sock = entry.sock
+		var sentTotal: I64 = 0
+		var off: I64 = 0
+		let emptyData: Slice[U8] = b""
+		for off < count {
+			let rem = count - off
+			let chunk = if rem > UDP_RELAY_BATCH_SIZE {
+				UDP_RELAY_BATCH_SIZE
+			} else {
+				rem
+			}
+			var batch: Array[net.UdpDatagram, 16] = [
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+				net.UdpDatagram{ data: emptyData; addr: firstDst },
+			]
+			var i: I64 = 0
+			for i < chunk {
+				let dstAddr = if off + i == 0 {
+					firstDst
+				} else {
+					try ResolveAndCheckTargetUdp(targets[off + i], self.ssrfGuard)
+				}
+				batch[i] = net.UdpDatagram{ data: payloads[off + i].AsSlice(); addr: dstAddr }
+				i += 1
+			}
+			let sent = try sock.SendToBatch(batch.AsSlice()[0..chunk])
+			sentTotal += sent
+			if sent < chunk {
+				break
+			}
+			off += chunk
+		}
+		.Ok(sentTotal)
+	}
+
+	/// Evicts and closes all associations idle for at least `idleTimeoutMs`. Returns count evicted.
+	pub fun ReapIdle(self, nowMs: I64) -> I64 {
+		var evicted: I64 = 0
+		var i: I64 = 0
+		for i < UDP_NAT_SHARDS {
+			let toClose: List[UdpNatEntry] = []
+			self.shards[i].With { sh =>
+				let expiredKeys: List[String] = []
+				for k, e in (*sh).entries {
+					let idle = nowMs - (*e.lastActiveMs).Load()
+					if idle >= self.idleTimeoutMs || (*e.closed).Load() {
+						expiredKeys.Push(k)
+						toClose.Push(e)
+					}
+				}
+				for k in expiredKeys {
+					_ = (*sh).entries.Delete(k)
+				}
+			}
+			for e in toClose {
+				(*e.closed).Store(true)
+				var s = e.sock
+				s.Close()
+				_ = (*self.activeCount).FetchSub(1)
+				evicted += 1
+			}
+			i += 1
+		}
+		evicted
+	}
+
+	/// Removes and closes a specific NAT association by `sessionKey`.
+	pub fun Remove(self, sessionKey: String) {
+		let idx = ShardIndexForKey(sessionKey)
+		let found: ?UdpNatEntry = self.shards[idx].With { sh =>
+			match (*sh).entries.Get(sessionKey) {
+				.Some(e) => {
+					_ = (*sh).entries.Delete(sessionKey)
+					.Some(e)
+				}
+				.None => .None
+			}
+		}
+		if let .Some(e) = found {
+			(*e.closed).Store(true)
+			var s = e.sock
+			s.Close()
+			_ = (*self.activeCount).FetchSub(1)
+		}
+	}
+
+	/// Stops the reaper and closes all active NAT sockets.
+	pub fun Close(self) {
+		(*self.stopped).Store(true)
+		var i: I64 = 0
+		for i < UDP_NAT_SHARDS {
+			let toClose: List[UdpNatEntry] = []
+			self.shards[i].With { sh =>
+				for _, e in (*sh).entries {
+					toClose.Push(e)
+				}
+				(*sh).entries = [:]
+			}
+			for e in toClose {
+				(*e.closed).Store(true)
+				var s = e.sock
+				s.Close()
+				_ = (*self.activeCount).FetchSub(1)
+			}
+			i += 1
+		}
+	}
+
+	fun GetOrCreateEntry(self, sessionKey: String, isV6: Bool, onReply: UdpReplyHandler) -> UdpNatEntry ! io.IoError {
+		let idx = ShardIndexForKey(sessionKey)
+		let existing: ?UdpNatEntry = self.shards[idx].With(sh => (*sh).entries.Get(sessionKey))
+		if let .Some(e) = existing {
+			if !(*e.closed).Load() {
+				return .Ok(e)
+			}
+		}
+
+		let cur = (*self.activeCount).FetchAdd(1)
+		if cur >= self.maxSessions {
+			_ = (*self.activeCount).FetchSub(1)
+			return .Err(io.IoError.New(.Other, "udp_nat: max_udp_sessions capacity exceeded"))
+		}
+
+		let bindIp = if isV6 {
+			net.IpAddr.UnspecifiedV6()
+		} else {
+			net.IpAddr.UnspecifiedV4()
+		}
+		var sock = match net.UdpSocket.Bind(net.SocketAddr.New(bindIp, 0u16)) {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = (*self.activeCount).FetchSub(1)
+				return .Err(e)
+			}
+		}
+		let pollSlice = if self.idleTimeoutMs < 500 {
+			self.idleTimeoutMs
+		} else {
+			500
+		}
+		sock.SetReadTimeout(time.Duration.FromMillis(pollSlice))
+
+		let entry = UdpNatEntry{
+			key: sessionKey
+			sock: sock
+			lastActiveMs: box atomic.I64.New(NowMonotonicMs())
+			closed: box atomic.Bool.New(false)
+		}
+
+		let inserted: ?UdpNatEntry = self.shards[idx].With { sh =>
+			if let .Some(prev) = (*sh).entries.Get(sessionKey) {
+				if !(*prev.closed).Load() {
+					return .Some(prev)
+				}
+			}
+			(*sh).entries.Set(sessionKey, entry)
+			.None
+		}
+
+		if let .Some(prev) = inserted {
+			// Concurrent race created the entry first: clean up our socket.
+			(*entry.closed).Store(true)
+			var s = entry.sock
+			s.Close()
+			_ = (*self.activeCount).FetchSub(1)
+			return .Ok(prev)
+		}
+
+		// Spawn reply reader for this bounded NAT socket (bounded by maxSessions, exits on close/idle).
+		let tbl = self
+		let eCopy = entry
+		_ = spawn { RunUdpReplyLoop(tbl, eCopy, onReply) }
+		.Ok(entry)
+	}
+}
+
+/// Allocates `count` reusable UDP receive buffers for `RecvFromBatch`.
+pub fun NewUdpBatchBuffers(count: I64) -> List[List[U8]] {
+	let bufs: List[List[U8]] = List[List[U8]].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		bufs.Push(List[U8].WithCapacity(2048))
+		i += 1
+	}
+	bufs
+}
+
+/// Clears reusable UDP batch buffers and shrinks any buffer that grew past `UDP_BATCH_BUF_MAX_RETAIN`.
+pub fun ResetUdpBatchBuffers(bufs: List[List[U8]], usedCount: I64) {
+	var i: I64 = 0
+	let limit = if usedCount < bufs.Len() {
+		usedCount
+	} else {
+		bufs.Len()
+	}
+	for i < limit {
+		let b = bufs[i]
+		if b.Cap() > UDP_BATCH_BUF_MAX_RETAIN {
+			bufs.Set(i, List[U8].WithCapacity(2048))
+		} else {
+			b.Clear()
+		}
+		i += 1
+	}
+}
+
+fun RunUdpReplyLoop(tbl: UdpNatTable, entry: UdpNatEntry, onReply: UdpReplyHandler) {
+	var sock = entry.sock
+	let bufs = NewUdpBatchBuffers(UDP_RELAY_BATCH_SIZE)
+	let metas: List[net.UdpRecvMeta] = List[net.UdpRecvMeta].WithCapacity(UDP_RELAY_BATCH_SIZE)
+	for !(*entry.closed).Load() && !(*tbl.stopped).Load() {
+		metas.Clear()
+		match sock.RecvFromBatch(bufs.AsSlice(), UDP_MAX_PACKET_SIZE, metas) {
+			.Ok(cnt) => {
+				if cnt > 0 {
+					(*entry.lastActiveMs).Store(NowMonotonicMs())
+					var i: I64 = 0
+					for i < cnt {
+						let meta = metas[i]
+						if meta.n > 0 {
+							let fromTarget = SocketAddrToWireTarget(meta.from)
+							onReply(fromTarget, bufs[i].AsSlice()[0..meta.n])
+						}
+						i += 1
+					}
+					ResetUdpBatchBuffers(bufs, cnt)
+				}
+			}
+			.Err(e) => {
+				if e.kind == .TimedOut || e.kind == .WouldBlock || e.kind == .Interrupted {
+					let idle = NowMonotonicMs() - (*entry.lastActiveMs).Load()
+					if idle >= tbl.idleTimeoutMs {
+						tbl.Remove(entry.key)
+						return
+					}
+					continue
+				}
+				tbl.Remove(entry.key)
+				return
+			}
+		}
+	}
+}
+
+/// Resolves a `wire.TargetAddr` to a `net.SocketAddr` while strictly enforcing `SsrfGuard`.
+pub fun ResolveAndCheckTargetUdp(target: wire.TargetAddr, guard: router.SsrfGuard) -> net.SocketAddr ! io.IoError {
+	match target.host {
+		.Ipv4(_) => {
+			let ipStr = target.HostString()
+			match guard.ValidateIpStr(ipStr) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(io.IoError.New(.PermissionDenied, e.ToString()))
+			}
+			let ip = match net.IpAddr.Parse(ipStr) {
+				.Some(a) => a
+				.None => return .Err(io.IoError.New(.InvalidInput, "udp_nat: invalid IPv4: " + ipStr))
+			}
+			.Ok(net.SocketAddr.New(ip, target.port))
+		}
+		.Ipv6(_) => {
+			let ipStr = target.HostString()
+			match guard.ValidateIpStr(ipStr) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(io.IoError.New(.PermissionDenied, e.ToString()))
+			}
+			let ip = match net.IpAddr.Parse(ipStr) {
+				.Some(a) => a
+				.None => return .Err(io.IoError.New(.InvalidInput, "udp_nat: invalid IPv6: " + ipStr))
+			}
+			.Ok(net.SocketAddr.New(ip, target.port))
+		}
+		.Domain(dom) => {
+			let resolved = match net.Resolve(dom) {
+				.Ok(xs) => xs
+				.Err(e) => {
+					if AsciiLowerString(dom) == "localhost" {
+						let lb: List[net.IpAddr] = [net.IpAddr.LocalhostV4()]
+						lb
+					} else {
+						return .Err(e)
+					}
+				}
+			}
+			if resolved.Len() == 0 {
+				return .Err(io.IoError.New(.Other, "udp_nat: no address resolved for " + dom))
+			}
+			for ip in resolved {
+				match guard.ValidateIpStr(ip.ToString()) {
+					.Ok(_) => return .Ok(net.SocketAddr.New(ip, target.port))
+					.Err(_) => {}
+				}
+			}
+			.Err(io.IoError.New(.PermissionDenied, "udp_nat: all resolved IPs blocked by SSRF guard for " + dom))
+		}
+	}
+}
+
+/// Converts a `std.net.SocketAddr` into a `wire.TargetAddr`.
+pub fun SocketAddrToWireTarget(addr: net.SocketAddr) -> wire.TargetAddr {
+	let hostStr = addr.ip.ToString()
+	match wire.TryParseIpv4(hostStr.Bytes()) {
+		.Some(ip4) => return wire.TargetAddr.Ipv4(ip4, addr.port)
+		.None => {}
+	}
+	match wire.TryParseIpv6(hostStr.Bytes()) {
+		.Some(ip6) => return wire.TargetAddr.Ipv6(ip6, addr.port)
+		.None => {}
+	}
+	wire.TargetAddr.Domain(hostStr, addr.port)
+}
+
+fun ShardIndexForKey(key: String) -> I64 {
+	var h: U64 = 14695981039346656037u64
+	var i: I64 = 0
+	for i < key.Len() {
+		h ^= key.ByteAt(i) as U64
+		h *= 1099511628211u64
+		i += 1
+	}
+	(h % UDP_NAT_SHARDS as U64) as I64
+}

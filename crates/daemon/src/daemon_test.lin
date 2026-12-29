@@ -1,0 +1,2042 @@
+//! Live loopback E2E and unit tests for `daemon` (SOCKS5, HTTP CONNECT, Mixed, SS2022, Trojan,
+//! TLS 1.3 + ClientHelloProfile + Fallback, WS Custom + Early-Data, grpc H2RawStream, smux v2,
+//! smart-socket Hijack, SSRF guard vs allow_lan, UDP NAT table, and JSON/TOML/YAML configs).
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import grpc
+import router
+import smart_socket
+import std.crypto
+import std.io
+import std.net
+import std.rand
+import std.testing
+import std.time
+import std.tls as stdtls
+import tls
+import wire
+
+// ============================================================================
+// Shared Loopback Echo Servers & Deterministic Helpers
+// ============================================================================
+
+struct EchoServerHandle {
+	listener: net.TcpListener
+	port: U16
+	stopped: ^atomic.Bool
+}
+
+def EchoServerHandle {
+	fun Stop(var self) {
+		(*self.stopped).Store(true)
+		self.listener.Close()
+	}
+}
+
+fun StartTcpEchoServer() -> EchoServerHandle ! io.IoError {
+	let listener = try net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16))
+	let port = listener.Port()
+	let stopped = box atomic.Bool.New(false)
+	let lCopy = listener
+	let sCopy = stopped
+	_ = spawn {
+		for !(*sCopy).Load() {
+			let tcp = match lCopy.Accept() {
+				.Ok(s) => s
+				.Err(_) => {
+					if (*sCopy).Load() {
+						return
+					}
+					continue
+				}
+			}
+			_ = spawn {
+				var conn = tcp
+				let buf = List[U8].WithCapacity(32768)
+				for {
+					buf.Clear()
+					match conn.Read(buf, 32768) {
+						.Ok(n) => {
+							if n == 0 {
+								break
+							}
+							if let .Err(_) = WriteAllTcpSlice(var conn, buf.AsSlice()) {
+								break
+							}
+						}
+						.Err(_) => break
+					}
+				}
+				_ = conn.Shutdown(.Write)
+				conn.Close()
+			}
+		}
+	}
+	.Ok(EchoServerHandle{ listener: listener; port: port; stopped: stopped })
+}
+
+struct BannerServerHandle {
+	listener: net.TcpListener
+	port: U16
+	stopped: ^atomic.Bool
+}
+
+def BannerServerHandle {
+	fun Stop(var self) {
+		(*self.stopped).Store(true)
+		self.listener.Close()
+	}
+}
+
+fun StartBannerServer(banner: String) -> BannerServerHandle ! io.IoError {
+	let listener = try net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16))
+	let port = listener.Port()
+	let stopped = box atomic.Bool.New(false)
+	let lCopy = listener
+	let sCopy = stopped
+	_ = spawn {
+		for !(*sCopy).Load() {
+			let tcp = match lCopy.Accept() {
+				.Ok(s) => s
+				.Err(_) => {
+					if (*sCopy).Load() {
+						return
+					}
+					continue
+				}
+			}
+			_ = spawn {
+				var conn = tcp
+				let sink = List[U8].WithCapacity(512)
+				conn.SetReadTimeout(time.Duration.FromMillis(500))
+				_ = conn.Read(sink, 512)
+				_ = WriteAllTcpSlice(var conn, banner.Bytes())
+				_ = conn.Shutdown(.Write)
+				conn.Close()
+			}
+		}
+	}
+	.Ok(BannerServerHandle{ listener: listener; port: port; stopped: stopped })
+}
+
+struct UdpEchoHandle {
+	sock: net.UdpSocket
+	port: U16
+	stopped: ^atomic.Bool
+}
+
+def UdpEchoHandle {
+	fun Stop(var self) {
+		(*self.stopped).Store(true)
+		self.sock.Close()
+	}
+}
+
+fun StartUdpEchoServer() -> UdpEchoHandle ! io.IoError {
+	let sock = try net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16))
+	let port = sock.Port()
+	let stopped = box atomic.Bool.New(false)
+	let sCopy = stopped
+	let uCopy = sock
+	_ = spawn {
+		var u = uCopy
+		u.SetReadTimeout(time.Duration.FromMillis(200))
+		let buf = List[U8].WithCapacity(4096)
+		for !(*sCopy).Load() {
+			buf.Clear()
+			match u.RecvFrom(buf, 65507) {
+				.Ok(meta) => {
+					if meta.n > 0 {
+						_ = u.SendTo(buf.AsSlice()[0..meta.n], meta.from)
+					}
+				}
+				.Err(e) => {
+					if e.kind == .TimedOut || e.kind == .WouldBlock || e.kind == .Interrupted {
+						continue
+					}
+					return
+				}
+			}
+		}
+	}
+	.Ok(UdpEchoHandle{ sock: sock; port: port; stopped: stopped })
+}
+
+fun MakeTestPattern(len: I64, seed: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(len)
+	var i: I64 = 0
+	for i < len {
+		out.Push((i * 37 + seed * 13 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun AssertBytesEq(t: ^testing.Test, got: Slice[U8], want: Slice[U8], label: String) {
+	t.Equal(got.Len(), want.Len(), label + ": length mismatch")
+	if got.Len() != want.Len() {
+		return
+	}
+	var i: I64 = 0
+	for i < want.Len() {
+		if got[i] != want[i] {
+			t.Fail(label + ": byte mismatch at offset " + i.ToString())
+			return
+		}
+		i += 1
+	}
+}
+
+fun LoopbackTarget(port: U16) -> wire.TargetAddr {
+	let ip: Array[U8, 4] = [127u8, 0u8, 0u8, 1u8]
+	wire.TargetAddr.Ipv4(ip, port)
+}
+
+fun Socks5ConnectViaPort(
+	proxyPort: U16,
+	target: wire.TargetAddr,
+	username: String,
+	password: String,
+) -> struct(U8, RelayStream) ! io.IoError {
+	let tcp = try DialTcpHostPort("127.0.0.1", proxyPort, 5_000)
+	let rs = RelayStream.FromTcp(tcp)
+	rs.SetReadTimeoutMs(5_000)
+	rs.SetWriteTimeoutMs(5_000)
+	let methods: List[U8] = if username.Len() > 0 {
+		[wire.SOCKS5_METHOD_USER_PASS, wire.SOCKS5_METHOD_NO_AUTH]
+	} else {
+		[wire.SOCKS5_METHOD_NO_AUTH]
+	}
+	let greet: List[U8] = []
+	if let .Err(e) = wire.EncodeSocks5Greeting(greet, methods.AsSlice()) {
+		rs.Close()
+		return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+	}
+	try rs.WriteAll(greet.AsSlice())
+	let sel = List[U8].WithCapacity(2)
+	try rs.ReadExact(sel, 2)
+	let chosen = match wire.DecodeSocks5MethodSelection(sel.AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => {
+			rs.Close()
+			return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+	}
+	if chosen == wire.SOCKS5_METHOD_USER_PASS {
+		let authReq: List[U8] = []
+		if let .Err(e) = wire.EncodeSocks5UserPassRequest(authReq, username.Bytes(), password.Bytes()) {
+			rs.Close()
+			return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		try rs.WriteAll(authReq.AsSlice())
+		let authRep = List[U8].WithCapacity(2)
+		try rs.ReadExact(authRep, 2)
+		let st = match wire.DecodeSocks5UserPassReply(authRep.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				rs.Close()
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+		}
+		if st != wire.SOCKS5_AUTH_SUCCESS {
+			rs.Close()
+			return .Err(io.IoError.New(.PermissionDenied, "socks5 auth failed"))
+		}
+	} else if chosen != wire.SOCKS5_METHOD_NO_AUTH {
+		rs.Close()
+		return .Err(io.IoError.New(.PermissionDenied, "socks5 method rejected"))
+	}
+	let req: List[U8] = []
+	if let .Err(e) = wire.EncodeSocks5Request(req, wire.SOCKS5_CMD_CONNECT, target) {
+		rs.Close()
+		return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+	}
+	try rs.WriteAll(req.AsSlice())
+	let repBuf = List[U8].WithCapacity(32)
+	try rs.ReadExact(repBuf, 4)
+	let atyp = repBuf[3]
+	var extra: I64 = 6
+	if atyp == wire.ATYP_IPV6 {
+		extra = 18
+	} else if atyp == wire.ATYP_DOMAIN {
+		try rs.ReadExact(repBuf, 1)
+		extra = repBuf[4] as I64 + 2
+	}
+	try rs.ReadExact(repBuf, extra)
+	let rep = match wire.DecodeSocks5Reply(repBuf.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => {
+			rs.Close()
+			return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+	}
+	.Ok(.(rep.replyCode, rs))
+}
+
+fun EchoRoundTrip(stream: RelayStream, payload: Slice[U8]) -> List[U8] ! io.IoError {
+	try stream.WriteAll(payload)
+	stream.CloseWrite()
+	let got = List[U8].WithCapacity(payload.Len())
+	for got.Len() < payload.Len() {
+		let n = try stream.Read(got, payload.Len() - got.Len())
+		if n == 0 {
+			break
+		}
+	}
+	.Ok(got)
+}
+
+// ============================================================================
+// 1. JSON / TOML / YAML Config Parsing & Validation Tests
+// ============================================================================
+
+@Test
+fun TestConfigParsingJsonTomlYamlAndValidation(t: ^testing.Test) {
+	let psk16 = wire.Base64StdEncode(MakeTestPattern(16, 1).AsSlice())
+	let jsonCfg = "{\n" + #"  "log_level": "debug",\#n"# + #"  "inbounds": [\#n"# +
+		#"    {"tag": "socks-in", "type": "socks5", "listen": "127.0.0.1:0", "udp": true},\#n"# +
+		#"    {"tag": "mixed-in", "type": "mixed", "listen": "127.0.0.1", "port": 1081},\#n"# +
+		#"    {"tag": "ss-in", "type": "ss2022", "listen": "127.0.0.1:8388", "method": "2022-blake3-aes-128-gcm", "psk": ""# +
+		psk16 + "\"}\n" + "  ],\n" + #"  "outbounds": [\#n"# +
+		#"    {"tag": "direct", "type": "direct"},\#n"# +
+		#"    {"tag": "trojan-out", "type": "trojan", "server": "127.0.0.1", "server_port": 443, "password": "secret123",\#n"# +
+		#"      "tls": {"enabled": true, "server_name": "edge.example", "alpn": ["h2"], "client_hello_profile": {"enabled": true, "grease": true, "extension_order": [0, 16, 43]}},\#n"# +
+		#"      "transport": {"type": "ws", "path": "/ws", "early_data_header": "X-Early-Data", "max_early_data": 256, "headers": {"X-Tag": "v1"}}}\#n"# +
+		"  ],\n" + #"  "routing": {\#n"# + #"    "default_outbound": "direct",\#n"# +
+		#"    "allow_lan": true,\#n"# + #"    "rules": [\#n"# +
+		#"      {"domain_suffix": ["example.com"], "outbound": "trojan-out"},\#n"# +
+		#"      {"ip_cidr": ["203.0.113.0/24"], "outbound": "block"}\#n"# + "    ]\n" + "  },\n" +
+		#"  "limits": {"handshake_timeout_ms": 5000, "max_conns": 512}\#n"# + "}"
+	let parsedJson = t.AssertOk(ParseConfigJson(jsonCfg))
+	t.Equal(parsedJson.logLevel, "debug")
+	t.Equal(parsedJson.inbounds.Len(), 3)
+	t.Equal(parsedJson.outbounds.Len(), 2)
+	t.Assert(parsedJson.routing.allowLan)
+	t.Equal(parsedJson.limits.maxConns, 512)
+	t.Assert(parsedJson.outbounds[1].tls.clientHelloProfile.grease)
+	t.Equal(parsedJson.outbounds[1].transport.kind, "ws")
+	t.Equal(parsedJson.outbounds[1].transport.maxEarlyData, 256)
+
+	let tomlCfg = #"log_level = "warn"\#n"# + "[[inbounds]]\n" + #"tag = "http-in"\#n"# +
+		#"type = "http"\#n"# + #"listen = "127.0.0.1:8080"\#n"# + "[[outbounds]]\n" +
+		#"tag = "direct"\#n"# + #"type = "direct"\#n"# + "[routing]\n" +
+		#"default_outbound = "direct"\#n"# + "allow_lan = false\n" + "[limits]\n" +
+		"handshake_timeout_ms = 4000\n" + "max_conns = 256\n"
+	let parsedToml = t.AssertOk(ParseConfigToml(tomlCfg))
+	t.Equal(parsedToml.logLevel, "warn")
+	t.Equal(parsedToml.inbounds[0].kind, "http")
+	t.Equal(parsedToml.inbounds[0].port, 8080u16)
+	t.Assert(!parsedToml.routing.allowLan)
+	t.Equal(parsedToml.limits.maxConns, 256)
+
+	let yamlCfg = "log_level: info\n" + "inbounds:\n" + "  - tag: trojan-in\n" + "    type: trojan\n" +
+		"    listen: 127.0.0.1\n" + "    port: 8443\n" + "    password: yaml-password\n" +
+		"    tls:\n" + "      enabled: true\n" + "      self_signed_cn: localhost\n" +
+		"outbounds:\n" + "  - tag: direct\n" + "    type: direct\n" + "routing:\n" +
+		"  default_outbound: direct\n" + "  allow_lan: true\n" + "limits:\n" + "  max_conns: 1024\n"
+	let parsedYaml = t.AssertOk(ParseConfigYaml(yamlCfg))
+	t.Equal(parsedYaml.inbounds[0].kind, "trojan")
+	t.Equal(parsedYaml.inbounds[0].port, 8443u16)
+	t.Assert(parsedYaml.inbounds[0].tls.enabled)
+	t.Equal(parsedYaml.limits.maxConns, 1024)
+
+	// Invalid configs must be rejected.
+	let badOut = ParseConfigJson(#"{"outbounds": [{"tag": "direct", "type": "direct"}], "routing": {"default_outbound": "missing"}}"#)
+	_ = t.AssertErr(badOut)
+	let badPsk = ParseConfigJson(#"{"inbounds": [{"tag": "s", "type": "ss2022", "listen": "127.0.0.1:0", "method": "2022-blake3-aes-256-gcm", "psk": ""# +
+		psk16 + "\"}]}")
+	_ = t.AssertErr(badPsk)
+}
+
+// ============================================================================
+// 2. SOCKS5 -> Direct (TCP + UserPass Auth + UDP Associate)
+// ============================================================================
+
+@Test
+fun TestSocks5ToDirectTcpAuthAndUdp(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+	var udpEcho = t.AssertOk(StartUdpEchoServer())
+	defer {
+		udpEcho.Stop()
+	}
+
+	let cfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "socks5-in"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+				username: "alice"
+				password: "pw-secret"
+				udp: true
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let rt = t.AssertOk(DaemonRuntime.New(cfg))
+	t.AssertOk(rt.Start())
+	defer {
+		rt.Stop()
+	}
+	let proxyPort = t.AssertSome(rt.BoundPort("socks5-in"))
+
+	// Bad credentials must be rejected.
+	let badAuth = Socks5ConnectViaPort(proxyPort, LoopbackTarget(tcpEcho.port), "alice", "wrong")
+	_ = t.AssertErr(badAuth)
+
+	// Good credentials + 48 KiB TCP echo.
+	let connRes = t.AssertOk(Socks5ConnectViaPort(proxyPort, LoopbackTarget(tcpEcho.port), "alice", "pw-secret"))
+	t.Equal(connRes.0, wire.SOCKS5_REP_SUCCEEDED)
+	let payload = MakeTestPattern(49152, 11)
+	let echoed = t.AssertOk(EchoRoundTrip(connRes.1, payload.AsSlice()))
+	connRes.1.Close()
+	AssertBytesEq(t, echoed.AsSlice(), payload.AsSlice(), "socks5 tcp 48KiB echo")
+
+	// SOCKS5 UDP ASSOCIATE E2E.
+	let ctrlTcp = t.AssertOk(DialTcpHostPort("127.0.0.1", proxyPort, 5_000))
+	let ctrl = RelayStream.FromTcp(ctrlTcp)
+	defer {
+		ctrl.Close()
+	}
+	let g: List[U8] = []
+	t.AssertOk(wire.EncodeSocks5Greeting(g, [wire.SOCKS5_METHOD_USER_PASS].AsSlice()))
+	t.AssertOk(ctrl.WriteAll(g.AsSlice()))
+	let sel = List[U8].WithCapacity(2)
+	t.AssertOk(ctrl.ReadExact(sel, 2))
+	t.Equal(sel[1], wire.SOCKS5_METHOD_USER_PASS)
+
+	let up: List[U8] = []
+	t.AssertOk(wire.EncodeSocks5UserPassRequest(up, "alice".Bytes(), "pw-secret".Bytes()))
+	t.AssertOk(ctrl.WriteAll(up.AsSlice()))
+	let upRep = List[U8].WithCapacity(2)
+	t.AssertOk(ctrl.ReadExact(upRep, 2))
+	t.Equal(upRep[1], wire.SOCKS5_AUTH_SUCCESS)
+
+	let udpReq: List[U8] = []
+	t.AssertOk(wire.EncodeSocks5Request(udpReq, wire.SOCKS5_CMD_UDP_ASSOCIATE, ZeroIpv4Target()))
+	t.AssertOk(ctrl.WriteAll(udpReq.AsSlice()))
+	let repBuf = List[U8].WithCapacity(16)
+	t.AssertOk(ctrl.ReadExact(repBuf, 10))
+	let udpRep = t.AssertOk(wire.DecodeSocks5Reply(repBuf.AsSlice()))
+	t.Equal(udpRep.replyCode, wire.SOCKS5_REP_SUCCEEDED)
+	t.Assert(udpRep.bindAddr.port != 0u16)
+
+	var cliUdp = t.AssertOk(net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	defer {
+		cliUdp.Close()
+	}
+	cliUdp.SetReadTimeout(time.Duration.FromMillis(3_000))
+	let udpPayload = b"socks5-udp-ping-2026"
+	let udpPkt: List[U8] = []
+	t.AssertOk(wire.EncodeSocks5UdpPacket(udpPkt, LoopbackTarget(udpEcho.port), udpPayload))
+	let relayAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), udpRep.bindAddr.port)
+	_ = t.AssertOk(cliUdp.SendTo(udpPkt.AsSlice(), relayAddr))
+
+	let recvBuf = List[U8].WithCapacity(512)
+	let recvMeta = t.AssertOk(cliUdp.RecvFrom(recvBuf, 512))
+	let decUdp = t.AssertOk(wire.DecodeSocks5UdpPacket(recvBuf.AsSlice()[0..recvMeta.n]))
+	AssertBytesEq(t, decUdp.PayloadSlice(recvBuf.AsSlice()[0..recvMeta.n]), udpPayload, "socks5 udp echo")
+}
+
+// ============================================================================
+// 3. HTTP CONNECT -> Direct (including 407 Basic Auth)
+// ============================================================================
+
+@Test
+fun TestHttpConnectToDirectAndBasicAuth(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+
+	let cfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "http-in"
+				kind: "http"
+				listen: "127.0.0.1"
+				port: 0u16
+				username: "bob"
+				password: "http-pass"
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let rt = t.AssertOk(DaemonRuntime.New(cfg))
+	t.AssertOk(rt.Start())
+	defer {
+		rt.Stop()
+	}
+	let httpPort = t.AssertSome(rt.BoundPort("http-in"))
+
+	// Unauthenticated request -> 407.
+	let tcpNoAuth = t.AssertOk(DialTcpHostPort("127.0.0.1", httpPort, 5_000))
+	let sNoAuth = RelayStream.FromTcp(tcpNoAuth)
+	let emptyHdrs: List[wire.HttpHeader] = []
+	let reqNoAuth = t.AssertOk(wire.BuildHttpConnectRequest(LoopbackTarget(tcpEcho.port), .None, emptyHdrs.AsSlice()))
+	t.AssertOk(sNoAuth.WriteAll(reqNoAuth.AsSlice()))
+	let resp407Buf = List[U8].WithCapacity(256)
+	_ = t.AssertOk(sNoAuth.Read(resp407Buf, 256))
+	let resp407 = t.AssertOk(wire.ParseHttpConnectResponse(resp407Buf.AsSlice(), 4096))
+	t.Equal(resp407.statusCode, 407u16)
+	sNoAuth.Close()
+
+	// Authenticated request -> 200 + 32 KiB echo.
+	let tcpOk = t.AssertOk(DialTcpHostPort("127.0.0.1", httpPort, 5_000))
+	let sOk = RelayStream.FromTcp(tcpOk)
+	let creds = wire.BasicCredentials{ username: "bob"; password: "http-pass" }
+	let reqOk = t.AssertOk(wire.BuildHttpConnectRequest(LoopbackTarget(tcpEcho.port), .Some(creds), emptyHdrs.AsSlice()))
+	t.AssertOk(sOk.WriteAll(reqOk.AsSlice()))
+	let resp200Buf = List[U8].WithCapacity(256)
+	_ = t.AssertOk(sOk.Read(resp200Buf, 256))
+	let resp200 = t.AssertOk(wire.ParseHttpConnectResponse(resp200Buf.AsSlice(), 4096))
+	t.Equal(resp200.statusCode, 200u16)
+
+	let payload = MakeTestPattern(32768, 22)
+	let echoed = t.AssertOk(EchoRoundTrip(sOk, payload.AsSlice()))
+	sOk.Close()
+	AssertBytesEq(t, echoed.AsSlice(), payload.AsSlice(), "http connect 32KiB echo")
+}
+
+// ============================================================================
+// 4. Mixed Inbound (SOCKS5 + HTTP CONNECT on same port) -> Direct
+// ============================================================================
+
+@Test
+fun TestMixedInboundSocks5AndHttpOnSamePort(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+
+	let cfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "mixed-in"
+				kind: "mixed"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let rt = t.AssertOk(DaemonRuntime.New(cfg))
+	t.AssertOk(rt.Start())
+	defer {
+		rt.Stop()
+	}
+	let mixedPort = t.AssertSome(rt.BoundPort("mixed-in"))
+
+	// 1) SOCKS5 client on mixed port.
+	let s5 = t.AssertOk(Socks5ConnectViaPort(mixedPort, LoopbackTarget(tcpEcho.port), "", ""))
+	t.Equal(s5.0, wire.SOCKS5_REP_SUCCEEDED)
+	let p1 = MakeTestPattern(4096, 31)
+	let e1 = t.AssertOk(EchoRoundTrip(s5.1, p1.AsSlice()))
+	s5.1.Close()
+	AssertBytesEq(t, e1.AsSlice(), p1.AsSlice(), "mixed socks5 echo")
+
+	// 2) HTTP CONNECT client on the SAME mixed port.
+	let hTcp = t.AssertOk(DialTcpHostPort("127.0.0.1", mixedPort, 5_000))
+	let hs = RelayStream.FromTcp(hTcp)
+	let emptyHdrs: List[wire.HttpHeader] = []
+	let req = t.AssertOk(wire.BuildHttpConnectRequest(LoopbackTarget(tcpEcho.port), .None, emptyHdrs.AsSlice()))
+	t.AssertOk(hs.WriteAll(req.AsSlice()))
+	let rBuf = List[U8].WithCapacity(256)
+	_ = t.AssertOk(hs.Read(rBuf, 256))
+	let resp = t.AssertOk(wire.ParseHttpConnectResponse(rBuf.AsSlice(), 4096))
+	t.Equal(resp.statusCode, 200u16)
+	let p2 = MakeTestPattern(4096, 32)
+	let e2 = t.AssertOk(EchoRoundTrip(hs, p2.AsSlice()))
+	hs.Close()
+	AssertBytesEq(t, e2.AsSlice(), p2.AsSlice(), "mixed http echo")
+}
+
+// ============================================================================
+// 5. SOCKS5 -> SS2022 (AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305 + UDP) -> Direct
+// ============================================================================
+
+@Test
+fun TestSocks5ToSs2022ToDirectAllCiphersAndUdp(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+	var udpEcho = t.AssertOk(StartUdpEchoServer())
+	defer {
+		udpEcho.Stop()
+	}
+
+	let ciphers: List[struct(String, I64)] = [
+		.("2022-blake3-aes-128-gcm", 16),
+		.("2022-blake3-aes-256-gcm", 32),
+		.("2022-blake3-chacha20-poly1305", 32),
+	]
+
+	var idx: I64 = 0
+	for pair in ciphers {
+		let methodName = pair.0
+		let keyLen = pair.1
+		let rawKey = MakeTestPattern(keyLen, 50 + idx)
+		let pskB64 = wire.Base64StdEncode(rawKey.AsSlice())
+
+		let srvCfg = RelayConfig{
+			inbounds: [
+				InboundConfig{
+					tag: "ss-srv"
+					kind: "ss2022"
+					listen: "127.0.0.1"
+					port: 0u16
+					method: methodName
+					psk: pskB64
+					udp: true
+				},
+			]
+			outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+			routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+		}
+		let srvRt = t.AssertOk(DaemonRuntime.New(srvCfg))
+		t.AssertOk(srvRt.Start())
+		let ssPort = t.AssertSome(srvRt.BoundPort("ss-srv"))
+		let ssUdpPort = t.AssertSome(srvRt.BoundUdpPort("ss-srv"))
+
+		let cliCfg = RelayConfig{
+			inbounds: [
+				InboundConfig{
+					tag: "socks-cli"
+					kind: "socks5"
+					listen: "127.0.0.1"
+					port: 0u16
+				},
+			]
+			outbounds: [
+				OutboundConfig{
+					tag: "ss-out"
+					kind: "ss2022"
+					server: "127.0.0.1"
+					port: ssPort
+					method: methodName
+					psk: pskB64
+				},
+			]
+			routing: RoutingConfig{ defaultOutbound: "ss-out"; allowLan: true }
+		}
+		let cliRt = t.AssertOk(DaemonRuntime.New(cliCfg))
+		t.AssertOk(cliRt.Start())
+		let socksPort = t.AssertSome(cliRt.BoundPort("socks-cli"))
+
+		// TCP E2E through SOCKS5 -> SS2022 -> Direct -> Echo (40 KiB crosses chunk boundary).
+		let s5 = t.AssertOk(Socks5ConnectViaPort(socksPort, LoopbackTarget(tcpEcho.port), "", ""))
+		t.Equal(s5.0, wire.SOCKS5_REP_SUCCEEDED)
+		let payload = MakeTestPattern(40960, 60 + idx)
+		let echoed = t.AssertOk(EchoRoundTrip(s5.1, payload.AsSlice()))
+		s5.1.Close()
+		AssertBytesEq(t, echoed.AsSlice(), payload.AsSlice(), "ss2022 tcp " + methodName)
+
+		// UDP E2E directly against SS2022 server UDP inbound -> UdpNatTable -> UDP echo.
+		let method = t.AssertOk(wire.Ss2022Method.FromName(methodName))
+		let clientSid = NextRandU64()
+		let udpMsgStr = "ss2022-udp-roundtrip-" + methodName.Slice(0, 4)
+		let udpMsg = udpMsgStr.Bytes()
+		let pad = t.AssertOk(wire.GenerateSs2022Padding(8, 16))
+		var xNonce: List[U8] = []
+		if let .ChaCha20Poly1305 = method {
+			xNonce = t.AssertOk(rand.Bytes(wire.SS2022_XCHACHA_NONCE_LEN))
+		}
+		let wirePkt = t.AssertOk(wire.EncodeSs2022UdpPacket(
+			method,
+			rawKey.AsSlice(),
+			false,
+			clientSid,
+			1u64,
+			0u64,
+			NowUnixSeconds() as U64,
+			pad.AsSlice(),
+			LoopbackTarget(udpEcho.port),
+			udpMsg,
+			xNonce.AsSlice(),
+		))
+		var uCli = t.AssertOk(net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+		uCli.SetReadTimeout(time.Duration.FromMillis(3_000))
+		_ = t.AssertOk(uCli.SendTo(wirePkt.AsSlice(), net.SocketAddr.New(net.IpAddr.LocalhostV4(), ssUdpPort)))
+		let uResp = List[U8].WithCapacity(1024)
+		let uMeta = t.AssertOk(uCli.RecvFrom(uResp, 1024))
+		let decResp = t.AssertOk(wire.DecodeSs2022UdpPacket(method, rawKey.AsSlice(), true, uResp.AsSlice()[0..uMeta.n], NowUnixSeconds()))
+		t.Equal(decResp.clientSessionId, clientSid)
+		AssertBytesEq(t, decResp.payload.AsSlice(), udpMsg, "ss2022 udp " + methodName)
+		uCli.Close()
+
+		cliRt.Stop()
+		srvRt.Stop()
+		idx += 1
+	}
+}
+
+// ============================================================================
+// 6. SOCKS5 -> Trojan(TLS 1.3 + ClientHelloProfile + Fallback + UDP) -> Direct
+// ============================================================================
+
+@Test
+fun TestSocks5ToTrojanTls13ClientHelloProfileFallbackAndUdp(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+	var udpEcho = t.AssertOk(StartUdpEchoServer())
+	defer {
+		udpEcho.Stop()
+	}
+	var fbBanner = t.AssertOk(StartBannerServer("FALLBACK-HTTP-200"))
+	defer {
+		fbBanner.Stop()
+	}
+
+	let srvCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "trojan-srv"
+				kind: "trojan"
+				listen: "127.0.0.1"
+				port: 0u16
+				password: "trojan-top-secret"
+				udp: true
+				tls: TlsInboundConfig{
+					enabled: true
+					selfSignedCn: "trojan.local"
+					alpn: ["h2", "http/1.1"]
+					enablePq: true
+					fallbackAddr: "127.0.0.1:" + fbBanner.port.ToString()
+					fallbackSniAllow: ["trojan.local", "localhost"]
+				}
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let srvRt = t.AssertOk(DaemonRuntime.New(srvCfg))
+	t.AssertOk(srvRt.Start())
+	defer {
+		srvRt.Stop()
+	}
+	let trojanPort = t.AssertSome(srvRt.BoundPort("trojan-srv"))
+
+	let customSidHex = "a1b2c3d4e5f60708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+	let cliCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "socks-cli"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [
+			OutboundConfig{
+				tag: "trojan-out"
+				kind: "trojan"
+				server: "127.0.0.1"
+				port: trojanPort
+				password: "trojan-top-secret"
+				tls: TlsOutboundConfig{
+					enabled: true
+					serverName: "trojan.local"
+					alpn: ["h2", "http/1.1"]
+					insecureSkipVerify: true
+					enablePq: true
+					clientHelloProfile: ClientHelloProfileConfig{
+						enabled: true
+						grease: true
+						extensionOrder: [
+							tls.EXT_KEY_SHARE, tls.EXT_ALPN, tls.EXT_SERVER_NAME,
+							tls.EXT_SUPPORTED_VERSIONS,
+						]
+						sessionIdHex: customSidHex
+						alpn: ["h2", "http/1.1"]
+					}
+				}
+			},
+		]
+		routing: RoutingConfig{ defaultOutbound: "trojan-out"; allowLan: true }
+	}
+	let cliRt = t.AssertOk(DaemonRuntime.New(cliCfg))
+	t.AssertOk(cliRt.Start())
+	defer {
+		cliRt.Stop()
+	}
+	let socksPort = t.AssertSome(cliRt.BoundPort("socks-cli"))
+
+	// (a) Full SOCKS5 -> Trojan(TLS 1.3 + ClientHelloProfile) -> Direct -> 48 KiB echo.
+	let s5 = t.AssertOk(Socks5ConnectViaPort(socksPort, LoopbackTarget(tcpEcho.port), "", ""))
+	t.Equal(s5.0, wire.SOCKS5_REP_SUCCEEDED)
+	let payload = MakeTestPattern(49152, 77)
+	let echoed = t.AssertOk(EchoRoundTrip(s5.1, payload.AsSlice()))
+	s5.1.Close()
+	AssertBytesEq(t, echoed.AsSlice(), payload.AsSlice(), "trojan tls13 48KiB echo")
+
+	// (b) TLS ClientHelloInspector `.Fallback` on non-allowed SNI ("decoy.invalid").
+	let fbTcp = t.AssertOk(DialTcpHostPort("127.0.0.1", trojanPort, 5_000))
+	var fbCfg = tls.TlsClientConfig.Default()
+	fbCfg.insecureSkipVerify = true
+	fbCfg.enablePostQuantum = false
+	let dummyRand = MakeTestPattern(32, 1)
+	let dummySid = MakeTestPattern(32, 2)
+	let xKp = t.AssertOk(tls.X25519GenerateKey())
+	let chMsg = tls.BuildClientHello(
+		dummyRand,
+		dummySid,
+		[.TlsAes128GcmSha256],
+		"decoy.invalid",
+		["http/1.1"],
+		[.X25519],
+		[tls.KeyShareEntry{ group: tls.NamedGroup.X25519.Code(); keyExchange: xKp.publicKey }],
+		[],
+	)
+	let chRec = tls.EncodePlaintextRecord(tls.CONTENT_HANDSHAKE, 0x0301, chMsg)
+	var fbMut = fbTcp
+	t.AssertOk(WriteAllTcpSlice(var fbMut, chRec.AsSlice()))
+	fbMut.SetReadTimeout(time.Duration.FromMillis(3_000))
+	let fbGot = List[U8].WithCapacity(64)
+	for fbGot.Len() < 17 {
+		let n = t.AssertOk(fbMut.Read(fbGot, 64))
+		if n == 0 {
+			break
+		}
+	}
+	fbMut.Close()
+	t.Equal(String.FromBytes(fbGot.AsSlice()), "FALLBACK-HTTP-200")
+
+	// (c) Trojan UDP-over-TLS 1.3 live roundtrip.
+	let uTcp = t.AssertOk(DialTcpHostPort("127.0.0.1", trojanPort, 5_000))
+	var uTlsCfg = tls.TlsClientConfig.Default()
+	uTlsCfg.serverName = "trojan.local"
+	uTlsCfg.insecureSkipVerify = true
+	var uTlsStream = t.AssertOk(tls.TlsClient.Handshake(uTcp, "trojan.local", uTlsCfg))
+	let uRelay = t.AssertOk(RelayStream.FromCommunityTls(var uTlsStream))
+	defer {
+		uRelay.Close()
+	}
+	let hash = wire.TrojanHashPassword("trojan-top-secret")
+	let tUdpInit: List[U8] = []
+	t.AssertOk(wire.EncodeTrojanRequestHeader(tUdpInit, hash, wire.TROJAN_CMD_UDP_ASSOCIATE, LoopbackTarget(udpEcho.port)))
+	let udpMsg = b"trojan-udp-over-tls13"
+	t.AssertOk(wire.EncodeTrojanUdpPacket(tUdpInit, LoopbackTarget(udpEcho.port), udpMsg))
+	t.AssertOk(uRelay.WriteAll(tUdpInit.AsSlice()))
+	uRelay.SetReadTimeoutMs(3_000)
+	let uInBuf = List[U8].WithCapacity(256)
+	var decTrojanUdp: ?wire.TrojanUdpPacket = .None
+	for uInBuf.Len() < 256 {
+		let n = t.AssertOk(uRelay.Read(uInBuf, 256 - uInBuf.Len()))
+		if n == 0 {
+			break
+		}
+		match wire.DecodeTrojanUdpPacket(uInBuf.AsSlice()) {
+			.Ok(pkt) => {
+				decTrojanUdp = .Some(pkt)
+				break
+			}
+			.Err(e) => {
+				if e.Is(.Truncated) {
+					continue
+				}
+				t.Fail("unexpected trojan udp decode error: " + e.ToString())
+				break
+			}
+		}
+	}
+	let gotPkt = t.AssertSome(decTrojanUdp)
+	AssertBytesEq(t, gotPkt.PayloadSlice(uInBuf.AsSlice()), udpMsg, "trojan udp echo")
+}
+
+// ============================================================================
+// 7. WS Custom + 0-RTT Early-Data Tunnel E2E
+// ============================================================================
+
+@Test
+fun TestWsCustomAndEarlyDataTunnelE2E(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+
+	let srvHdrs: Map[String, String] = ["X-Relay-Edge": "ws-custom-m1"]
+	let srvCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "trojan-ws-srv"
+				kind: "trojan"
+				listen: "127.0.0.1"
+				port: 0u16
+				password: "ws-early-password"
+				tls: TlsInboundConfig{ enabled: true; selfSignedCn: "localhost" }
+				transport: TransportOverlayConfig{
+					kind: "ws"
+					path: "/relay-ws"
+					headers: srvHdrs
+					earlyDataHeader: "X-Early-Data"
+				}
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let srvRt = t.AssertOk(DaemonRuntime.New(srvCfg))
+	t.AssertOk(srvRt.Start())
+	defer {
+		srvRt.Stop()
+	}
+	let wsPort = t.AssertSome(srvRt.BoundPort("trojan-ws-srv"))
+
+	let cliHdrs: Map[String, String] = ["X-Client-Token": "relay-ws-051"]
+	let cliCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "socks-ws"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [
+			OutboundConfig{
+				tag: "trojan-ws-out"
+				kind: "trojan"
+				server: "127.0.0.1"
+				port: wsPort
+				password: "ws-early-password"
+				tls: TlsOutboundConfig{ enabled: true; serverName: "localhost"; insecureSkipVerify: true }
+				transport: TransportOverlayConfig{
+					kind: "ws"
+					path: "/relay-ws"
+					headers: cliHdrs
+					earlyDataHeader: "X-Early-Data"
+					maxEarlyData: 256
+				}
+			},
+		]
+		routing: RoutingConfig{ defaultOutbound: "trojan-ws-out"; allowLan: true }
+	}
+	let cliRt = t.AssertOk(DaemonRuntime.New(cliCfg))
+	t.AssertOk(cliRt.Start())
+	defer {
+		cliRt.Stop()
+	}
+	let socksPort = t.AssertSome(cliRt.BoundPort("socks-ws"))
+
+	let s5 = t.AssertOk(Socks5ConnectViaPort(socksPort, LoopbackTarget(tcpEcho.port), "", ""))
+	t.Equal(s5.0, wire.SOCKS5_REP_SUCCEEDED)
+	let payload = MakeTestPattern(32768, 88)
+	let echoed = t.AssertOk(EchoRoundTrip(s5.1, payload.AsSlice()))
+	s5.1.Close()
+	AssertBytesEq(t, echoed.AsSlice(), payload.AsSlice(), "ws custom + early-data 32KiB echo")
+}
+
+// ============================================================================
+// 8. grpc H2RawStream Tunnel (.Custom & .StdTls) E2E
+// ============================================================================
+
+fun DerWrapTest(tag: U8, body: Slice[U8]) -> List[U8] {
+	let n = body.Len()
+	let out = List[U8].WithCapacity(n + 5)
+	out.Push(tag)
+	if n < 128 {
+		out.Push(n as U8)
+	} else if n < 256 {
+		out.Push(0x81u8)
+		out.Push(n as U8)
+	} else {
+		out.Push(0x82u8)
+		out.Push(((n >> 8) & 0xFF) as U8)
+		out.Push((n & 0xFF) as U8)
+	}
+	out.AppendSlice(body)
+	out
+}
+
+fun MakeStdTlsLoopbackConfigs() -> struct(stdtls.ServerConfig, stdtls.Config) ! String {
+	var seed: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		seed[i] = (i * 11 + 5) as U8
+		i += 1
+	}
+	let pubKey = crypto.Ed25519PublicKey(seed)
+	let ver = DerWrapTest(0xA0u8, DerWrapTest(0x02u8, b"\x02").AsSlice())
+	let serial = DerWrapTest(0x02u8, b"\x01")
+	let edAlg = DerWrapTest(0x30u8, DerWrapTest(0x06u8, b"\x2b\x65\x70").AsSlice())
+	let cnAtv = List[U8].WithCapacity(24)
+	cnAtv.AppendSlice(DerWrapTest(0x06u8, b"\x55\x04\x03").AsSlice())
+	cnAtv.AppendSlice(DerWrapTest(0x0Cu8, b"localhost").AsSlice())
+	let name = DerWrapTest(0x30u8, DerWrapTest(0x31u8, DerWrapTest(0x30u8, cnAtv.AsSlice()).AsSlice()).AsSlice())
+	let valBody = List[U8].WithCapacity(32)
+	valBody.AppendSlice(DerWrapTest(0x17u8, b"200101000000Z").AsSlice())
+	valBody.AppendSlice(DerWrapTest(0x17u8, b"350101000000Z").AsSlice())
+	let validity = DerWrapTest(0x30u8, valBody.AsSlice())
+	let pkBits = List[U8].WithCapacity(33)
+	pkBits.Push(0u8)
+	pkBits.AppendSlice(pubKey.AsSlice())
+	let spkiBody = List[U8].WithCapacity(48)
+	spkiBody.AppendSlice(edAlg.AsSlice())
+	spkiBody.AppendSlice(DerWrapTest(0x03u8, pkBits.AsSlice()).AsSlice())
+	let spki = DerWrapTest(0x30u8, spkiBody.AsSlice())
+	let sanExtBody = List[U8].WithCapacity(32)
+	sanExtBody.AppendSlice(DerWrapTest(0x06u8, b"\x55\x1d\x11").AsSlice())
+	sanExtBody.AppendSlice(DerWrapTest(0x04u8, DerWrapTest(0x30u8, DerWrapTest(0x82u8, b"localhost").AsSlice()).AsSlice()).AsSlice())
+	let exts = DerWrapTest(0xA3u8, DerWrapTest(0x30u8, DerWrapTest(0x30u8, sanExtBody.AsSlice()).AsSlice()).AsSlice())
+	let tbsBody = List[U8].WithCapacity(256)
+	tbsBody.AppendSlice(ver.AsSlice())
+	tbsBody.AppendSlice(serial.AsSlice())
+	tbsBody.AppendSlice(edAlg.AsSlice())
+	tbsBody.AppendSlice(name.AsSlice())
+	tbsBody.AppendSlice(validity.AsSlice())
+	tbsBody.AppendSlice(name.AsSlice())
+	tbsBody.AppendSlice(spki.AsSlice())
+	tbsBody.AppendSlice(exts.AsSlice())
+	let tbs = DerWrapTest(0x30u8, tbsBody.AsSlice())
+	let sig = crypto.Ed25519Sign(seed, tbs.AsSlice())
+	let sigBits = List[U8].WithCapacity(65)
+	sigBits.Push(0u8)
+	sigBits.AppendSlice(sig.AsSlice())
+	let certBody = List[U8].WithCapacity(tbs.Len() + 96)
+	certBody.AppendSlice(tbs.AsSlice())
+	certBody.AppendSlice(edAlg.AsSlice())
+	certBody.AppendSlice(DerWrapTest(0x03u8, sigBits.AsSlice()).AsSlice())
+	let certDer = DerWrapTest(0x30u8, certBody.AsSlice())
+	let parsed = match crypto.X509Cert.ParseDer(certDer.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => return .Err(e.message)
+	}
+	let srvCfg = stdtls.ServerConfig{
+		certChainDer: [certDer]
+		privateKey: .Some(crypto.PrivateKey.Ed25519(seed))
+		alpn: ["h2"]
+	}
+	let cliCfg = stdtls.Config{
+		serverName: "localhost"
+		alpn: ["h2"]
+		customRoots: [parsed]
+		insecureSkipVerify: false
+	}
+	.Ok(.(srvCfg, cliCfg))
+}
+
+@Test
+fun TestH2RawStreamTunnelCustomAndStdTlsE2E(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+
+	// Part A: SOCKS5 -> Trojan over H2RawStream (.Custom over tls@0.4.0) -> Direct -> 40 KiB Echo.
+	let srvCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "trojan-h2-srv"
+				kind: "trojan"
+				listen: "127.0.0.1"
+				port: 0u16
+				password: "h2-tunnel-password"
+				tls: TlsInboundConfig{ enabled: true; selfSignedCn: "localhost"; alpn: ["h2"] }
+				transport: TransportOverlayConfig{ kind: "h2"; path: "/h2tunnel" }
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let srvRt = t.AssertOk(DaemonRuntime.New(srvCfg))
+	t.AssertOk(srvRt.Start())
+	defer {
+		srvRt.Stop()
+	}
+	let h2Port = t.AssertSome(srvRt.BoundPort("trojan-h2-srv"))
+
+	let cliCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "socks-h2"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [
+			OutboundConfig{
+				tag: "trojan-h2-out"
+				kind: "trojan"
+				server: "127.0.0.1"
+				port: h2Port
+				password: "h2-tunnel-password"
+				tls: TlsOutboundConfig{
+					enabled: true
+					serverName: "localhost"
+					alpn: ["h2"]
+					insecureSkipVerify: true
+				}
+				transport: TransportOverlayConfig{ kind: "h2"; path: "/h2tunnel"; h2Authority: "localhost" }
+			},
+		]
+		routing: RoutingConfig{ defaultOutbound: "trojan-h2-out"; allowLan: true }
+	}
+	let cliRt = t.AssertOk(DaemonRuntime.New(cliCfg))
+	t.AssertOk(cliRt.Start())
+	defer {
+		cliRt.Stop()
+	}
+	let socksPort = t.AssertSome(cliRt.BoundPort("socks-h2"))
+
+	let s5 = t.AssertOk(Socks5ConnectViaPort(socksPort, LoopbackTarget(tcpEcho.port), "", ""))
+	t.Equal(s5.0, wire.SOCKS5_REP_SUCCEEDED)
+	let payload = MakeTestPattern(40960, 91)
+	let echoed = t.AssertOk(EchoRoundTrip(s5.1, payload.AsSlice()))
+	s5.1.Close()
+	AssertBytesEq(t, echoed.AsSlice(), payload.AsSlice(), "h2 custom tunnel 40KiB echo")
+
+	// Part B: Direct H2RawStream over grpc.Transport.StdTls adapter.
+	let cfgs = t.AssertOk(MakeStdTlsLoopbackConfigs())
+	var lStd = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let pStd = lStd.Port()
+	let srvDone = spawn {
+		let tcp = match lStd.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let st = match AcceptH2StdTlsRawStream(tcp, cfgs.0, [grpc.HpackHeader.New("x-h2-mode", "stdtls")]) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let recv = List[U8].WithCapacity(8192)
+		for {
+			match st.Read(recv, 4096) {
+				.Ok(n) => if n == 0 {
+					break
+				}
+				.Err(_) => {
+					st.Close()
+					return false
+				}
+			}
+		}
+		let ok = match st.WriteAll(recv.AsSlice()) {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+		st.CloseWrite()
+		st.Close()
+		ok
+	}
+	let cliH2 = t.AssertOk(DialH2StdTlsRawStream("127.0.0.1", pStd, cfgs.1, "/stdtls", "localhost", []))
+	let stdPayload = MakeTestPattern(8192, 92)
+	let stdEcho = t.AssertOk(EchoRoundTrip(cliH2, stdPayload.AsSlice()))
+	cliH2.Close()
+	lStd.Close()
+	t.Assert(srvDone.Join(), "h2 stdtls server failed")
+	AssertBytesEq(t, stdEcho.AsSlice(), stdPayload.AsSlice(), "h2 stdtls echo")
+}
+
+@Test
+fun TestH2RawStreamFullDuplexTrojanE2E(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+
+	let srvCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "trojan-h2-fd-srv"
+				kind: "trojan"
+				listen: "127.0.0.1"
+				port: 0u16
+				password: "h2-fullduplex-password"
+				tls: TlsInboundConfig{ enabled: true; selfSignedCn: "localhost"; alpn: ["h2"] }
+				transport: TransportOverlayConfig{ kind: "h2"; path: "/h2duplex" }
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let srvRt = t.AssertOk(DaemonRuntime.New(srvCfg))
+	t.AssertOk(srvRt.Start())
+	defer {
+		srvRt.Stop()
+	}
+	let h2Port = t.AssertSome(srvRt.BoundPort("trojan-h2-fd-srv"))
+
+	let cliCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "socks-h2-fd"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [
+			OutboundConfig{
+				tag: "trojan-h2-fd-out"
+				kind: "trojan"
+				server: "127.0.0.1"
+				port: h2Port
+				password: "h2-fullduplex-password"
+				tls: TlsOutboundConfig{
+					enabled: true
+					serverName: "localhost"
+					alpn: ["h2"]
+					insecureSkipVerify: true
+				}
+				transport: TransportOverlayConfig{ kind: "h2"; path: "/h2duplex"; h2Authority: "localhost" }
+			},
+		]
+		routing: RoutingConfig{ defaultOutbound: "trojan-h2-fd-out"; allowLan: true }
+	}
+	let cliRt = t.AssertOk(DaemonRuntime.New(cliCfg))
+	t.AssertOk(cliRt.Start())
+	defer {
+		cliRt.Stop()
+	}
+	let socksPort = t.AssertSome(cliRt.BoundPort("socks-h2-fd"))
+
+	let s5 = t.AssertOk(Socks5ConnectViaPort(socksPort, LoopbackTarget(tcpEcho.port), "", ""))
+	t.Equal(s5.0, wire.SOCKS5_REP_SUCCEEDED)
+	let stream = s5.1
+	defer {
+		stream.Close()
+	}
+
+	// Phase 1: Interactive multi-round request/response WITHOUT half-closing the stream.
+	var round: I64 = 0
+	for round < 4 {
+		let msg = MakeTestPattern(2048, 120 + round)
+		t.AssertOk(stream.WriteAll(msg.AsSlice()))
+		let got = List[U8].WithCapacity(msg.Len())
+		t.AssertOk(stream.ReadExact(got, msg.Len()))
+		AssertBytesEq(t, got.AsSlice(), msg.AsSlice(), "h2 full-duplex ping-pong round")
+		round += 1
+	}
+
+	// Phase 2: Simultaneous concurrent write + read exceeding the 64 KiB H2 initial window
+	// (256 KiB total) without calling CloseWrite() until after all reads complete.
+	let bulk = MakeTestPattern(262144, 131)
+	let writeStream = stream
+	let writeBulk = CloneListU8(bulk)
+	let writer = spawn {
+		var off: I64 = 0
+		for off < writeBulk.Len() {
+			var end = off + 16384
+			if end > writeBulk.Len() {
+				end = writeBulk.Len()
+			}
+			if let .Err(_) = writeStream.WriteAll(writeBulk.AsSlice()[off..end]) {
+				return false
+			}
+			off = end
+		}
+		true
+	}
+
+	let bulkGot = List[U8].WithCapacity(bulk.Len())
+	t.AssertOk(stream.ReadExact(bulkGot, bulk.Len()))
+	t.Assert(writer.Join(), "h2 full-duplex concurrent writer failed")
+	AssertBytesEq(t, bulkGot.AsSlice(), bulk.AsSlice(), "h2 full-duplex concurrent 256KiB echo")
+	stream.CloseWrite()
+}
+
+// ============================================================================
+// 9. smux v2 Multiplexed Tunnel + smart-socket@0.2.2 Hijack Adapter E2E
+// ============================================================================
+
+@Test
+fun TestSmuxV2MultiplexedTunnelAndSmartSocketHijack(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+
+	// Part A: 4 concurrent SOCKS5 streams multiplexed over ONE smux v2 session.
+	let srvCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "trojan-smux-srv"
+				kind: "trojan"
+				listen: "127.0.0.1"
+				port: 0u16
+				password: "smux-v2-password"
+				tls: TlsInboundConfig{ enabled: true; selfSignedCn: "localhost" }
+				transport: TransportOverlayConfig{ kind: "smux"; smuxVersion: 2 }
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let srvRt = t.AssertOk(DaemonRuntime.New(srvCfg))
+	t.AssertOk(srvRt.Start())
+	defer {
+		srvRt.Stop()
+	}
+	let smuxPort = t.AssertSome(srvRt.BoundPort("trojan-smux-srv"))
+
+	let cliCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "socks-smux"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [
+			OutboundConfig{
+				tag: "trojan-smux-out"
+				kind: "trojan"
+				server: "127.0.0.1"
+				port: smuxPort
+				password: "smux-v2-password"
+				tls: TlsOutboundConfig{ enabled: true; serverName: "localhost"; insecureSkipVerify: true }
+				transport: TransportOverlayConfig{ kind: "smux"; smuxVersion: 2 }
+			},
+		]
+		routing: RoutingConfig{ defaultOutbound: "trojan-smux-out"; allowLan: true }
+	}
+	let cliRt = t.AssertOk(DaemonRuntime.New(cliCfg))
+	t.AssertOk(cliRt.Start())
+	defer {
+		cliRt.Stop()
+	}
+	let socksPort = t.AssertSome(cliRt.BoundPort("socks-smux"))
+
+	let doneCh = Channel[Bool].New(4)
+	var worker: I64 = 0
+	for worker < 4 {
+		let wId = worker
+		let echoPort = tcpEcho.port
+		_ = spawn {
+			let res = Socks5ConnectViaPort(socksPort, LoopbackTarget(echoPort), "", "")
+			let ok = match res {
+				.Ok(pair) => {
+					if pair.0 != wire.SOCKS5_REP_SUCCEEDED {
+						pair.1.Close()
+						false
+					} else {
+						let pat = MakeTestPattern(16384, 100 + wId)
+						let gotRes = EchoRoundTrip(pair.1, pat.AsSlice())
+						pair.1.Close()
+						match gotRes {
+							.Ok(got) => {
+								if got.Len() != pat.Len() {
+									false
+								} else {
+									var eq = true
+									var i: I64 = 0
+									for i < pat.Len() {
+										if got[i] != pat[i] {
+											eq = false
+											break
+										}
+										i += 1
+									}
+									eq
+								}
+							}
+							.Err(_) => false
+						}
+					}
+				}
+				.Err(_) => false
+			}
+			_ = doneCh.TrySend(ok)
+		}
+		worker += 1
+	}
+	var finished: I64 = 0
+	for finished < 4 {
+		let ok = match doneCh.RecvTimeoutMs(10_000) {
+			.Ok(v) => v
+			_ => false
+		}
+		t.Assert(ok, "smux v2 concurrent stream failed")
+		finished += 1
+	}
+
+	// Part B: smart-socket@0.2.2 Session.Hijack() -> RelayStream.FromSmartSocketHijack sticky tail.
+	let proto = smart_socket.LineProtocol(256)
+	let hijackedCh = Channel[RelayStream].New(1)
+	let proc = smart_socket.MessageProcessor[String]{
+		process: (s, line) => {
+			if line == "UPGRADE-RELAY" {
+				var sess = s
+				if let .Ok(hConn) = sess.Hijack() {
+					if let .Ok(rs) = RelayStream.FromSmartSocketHijack(hConn) {
+						_ = hijackedCh.TrySend(rs)
+					}
+				}
+			}
+		}
+		onStateEvent: (_s, _ev) => {}
+	}
+	var ssSrv = smart_socket.QuickServer[String].New(proto, proc)
+	_ = t.AssertOk(ssSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(ssSrv.Start())
+	let ssCliTcp = t.AssertOk(DialTcpHostPort("127.0.0.1", ssSrv.Port(), 3_000))
+	let ssCli = RelayStream.FromTcp(ssCliTcp)
+	t.AssertOk(ssCli.WriteAll(b"UPGRADE-RELAY\nSTICKY-TAIL-99"))
+	let srvRelay = match hijackedCh.RecvTimeoutMs(3_000) {
+		.Ok(r) => r
+		_ => {
+			ssCli.Close()
+			ssSrv.Shutdown()
+			t.Fail("did not receive smart-socket hijacked RelayStream")
+			return
+		}
+	}
+	ssSrv.Shutdown()
+	let tailGot = List[U8].WithCapacity(16)
+	t.AssertOk(srvRelay.ReadExact(tailGot, 14))
+	t.Equal(String.FromBytes(tailGot.AsSlice()), "STICKY-TAIL-99")
+	t.AssertOk(srvRelay.WriteAll(b"HIJACK-PONG"))
+	let pongGot = List[U8].WithCapacity(16)
+	t.AssertOk(ssCli.ReadExact(pongGot, 11))
+	t.Equal(String.FromBytes(pongGot.AsSlice()), "HIJACK-PONG")
+	srvRelay.Close()
+	ssCli.Close()
+}
+
+// ============================================================================
+// 10. SSRF Guard Block vs allow_lan + UDP NAT Reaper + CLI Inspect
+// ============================================================================
+
+@Test
+fun TestSsrfBlockVsAllowLanUdpReaperAndInspect(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+
+	// (a) Default allow_lan = false MUST block 127.0.0.1 loopback on Direct outbound.
+	let strictCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "strict-socks"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: false }
+	}
+	let strictRt = t.AssertOk(DaemonRuntime.New(strictCfg))
+	t.AssertOk(strictRt.Start())
+	defer {
+		strictRt.Stop()
+	}
+	let strictPort = t.AssertSome(strictRt.BoundPort("strict-socks"))
+	let blockedRes = t.AssertOk(Socks5ConnectViaPort(strictPort, LoopbackTarget(tcpEcho.port), "", ""))
+	t.Equal(blockedRes.0, wire.SOCKS5_REP_NOT_ALLOWED)
+	blockedRes.1.Close()
+
+	// (b) allow_lan = true allows 127.0.0.1 loopback, while STILL blocking 169.254.169.254 link-local!
+	let lanCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "lan-socks"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let lanRt = t.AssertOk(DaemonRuntime.New(lanCfg))
+	t.AssertOk(lanRt.Start())
+	defer {
+		lanRt.Stop()
+	}
+	let lanPort = t.AssertSome(lanRt.BoundPort("lan-socks"))
+
+	let okRes = t.AssertOk(Socks5ConnectViaPort(lanPort, LoopbackTarget(tcpEcho.port), "", ""))
+	t.Equal(okRes.0, wire.SOCKS5_REP_SUCCEEDED)
+	let echoed = t.AssertOk(EchoRoundTrip(okRes.1, b"allow-lan-ok"))
+	okRes.1.Close()
+	t.Equal(String.FromBytes(echoed.AsSlice()), "allow-lan-ok")
+
+	let metaIp: Array[U8, 4] = [169u8, 254u8, 169u8, 254u8]
+	let metaTarget = wire.TargetAddr.Ipv4(metaIp, 80u16)
+	let metaRes = t.AssertOk(Socks5ConnectViaPort(lanPort, metaTarget, "", ""))
+	t.Equal(metaRes.0, wire.SOCKS5_REP_NOT_ALLOWED)
+	metaRes.1.Close()
+
+	// (c) UdpNatTable bounded capacity & idle reaper check.
+	var udpEcho = t.AssertOk(StartUdpEchoServer())
+	defer {
+		udpEcho.Stop()
+	}
+	let nat = UdpNatTable.New(2, 50, router.SsrfGuard.New(true))
+	defer {
+		nat.Close()
+	}
+	let noop: UdpReplyHandler = (_a, _b) => {}
+	t.AssertOk(nat.SendPacket("s1", LoopbackTarget(udpEcho.port), b"a", noop))
+	t.AssertOk(nat.SendPacket("s2", LoopbackTarget(udpEcho.port), b"b", noop))
+	t.Equal(nat.Len(), 2)
+	// Exceeding maxSessions (2) must error cleanly.
+	_ = t.AssertErr(nat.SendPacket("s3", LoopbackTarget(udpEcho.port), b"c", noop))
+	// ReapIdle with future timestamp evicts both idle entries.
+	let evicted = nat.ReapIdle(NowMonotonicMs() + 500)
+	t.Equal(evicted, 2)
+	t.Equal(nat.Len(), 0)
+
+	// (d) CLI InspectWireHex smoke check across protocols.
+	let s5Hex = EncodeHexBytes(b"\x05\x01\x00\x01\x7f\x00\x00\x01\x01\xbb")
+	let s5Out = t.AssertOk(InspectWireHex("socks5", s5Hex))
+	t.Assert(s5Out.Contains("127.0.0.1:443"))
+
+	let httpHex = EncodeHexBytes(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	let httpOut = t.AssertOk(InspectWireHex("http", httpHex))
+	t.Assert(httpOut.Contains("example.com:443"))
+
+	let addrHex = EncodeHexBytes(b"\x01\x7f\x00\x00\x01\x00\x50")
+	let addrOut = t.AssertOk(InspectWireHex("addr", addrHex))
+	t.Assert(addrOut.Contains("127.0.0.1:80"))
+}
+
+// ============================================================================
+// 11. Outbound UDP Relay Chaining E2E (SOCKS5 -> SOCKS5 / SS2022 / Trojan)
+// ============================================================================
+
+fun Socks5UdpAssociateViaPort(
+	proxyPort: U16,
+	username: String,
+	password: String,
+) -> struct(RelayStream, net.SocketAddr) ! io.IoError {
+	let tcp = try DialTcpHostPort("127.0.0.1", proxyPort, 5_000)
+	let rs = RelayStream.FromTcp(tcp)
+	rs.SetReadTimeoutMs(5_000)
+	rs.SetWriteTimeoutMs(5_000)
+	let methods: List[U8] = if username.Len() > 0 {
+		[wire.SOCKS5_METHOD_USER_PASS, wire.SOCKS5_METHOD_NO_AUTH]
+	} else {
+		[wire.SOCKS5_METHOD_NO_AUTH]
+	}
+	let greet: List[U8] = []
+	if let .Err(e) = wire.EncodeSocks5Greeting(greet, methods.AsSlice()) {
+		rs.Close()
+		return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+	}
+	try rs.WriteAll(greet.AsSlice())
+	let sel = List[U8].WithCapacity(2)
+	try rs.ReadExact(sel, 2)
+	let chosen = match wire.DecodeSocks5MethodSelection(sel.AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => {
+			rs.Close()
+			return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+	}
+	if chosen == wire.SOCKS5_METHOD_USER_PASS {
+		let authReq: List[U8] = []
+		if let .Err(e) = wire.EncodeSocks5UserPassRequest(authReq, username.Bytes(), password.Bytes()) {
+			rs.Close()
+			return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		try rs.WriteAll(authReq.AsSlice())
+		let authRep = List[U8].WithCapacity(2)
+		try rs.ReadExact(authRep, 2)
+		let st = match wire.DecodeSocks5UserPassReply(authRep.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				rs.Close()
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+		}
+		if st != wire.SOCKS5_AUTH_SUCCESS {
+			rs.Close()
+			return .Err(io.IoError.New(.PermissionDenied, "socks5 udp auth failed"))
+		}
+	} else if chosen != wire.SOCKS5_METHOD_NO_AUTH {
+		rs.Close()
+		return .Err(io.IoError.New(.PermissionDenied, "socks5 udp method rejected"))
+	}
+	let req: List[U8] = []
+	if let .Err(e) = wire.EncodeSocks5Request(req, wire.SOCKS5_CMD_UDP_ASSOCIATE, ZeroIpv4Target()) {
+		rs.Close()
+		return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+	}
+	try rs.WriteAll(req.AsSlice())
+	let repBuf = List[U8].WithCapacity(32)
+	try rs.ReadExact(repBuf, 4)
+	let atyp = repBuf[3]
+	var extra: I64 = 6
+	if atyp == wire.ATYP_IPV6 {
+		extra = 18
+	} else if atyp == wire.ATYP_DOMAIN {
+		try rs.ReadExact(repBuf, 1)
+		extra = repBuf[4] as I64 + 2
+	}
+	try rs.ReadExact(repBuf, extra)
+	let rep = match wire.DecodeSocks5Reply(repBuf.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => {
+			rs.Close()
+			return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+	}
+	if rep.replyCode != wire.SOCKS5_REP_SUCCEEDED {
+		rs.Close()
+		return .Err(io.IoError.New(.ConnectionRefused, "socks5 udp associate rejected"))
+	}
+	let relayAddr = try ResolveSocks5UdpRelayAddr(rep.bindAddr, "127.0.0.1")
+	.Ok(.(rs, relayAddr))
+}
+
+fun RunSocks5UdpEchoDatagrams(
+	t: ^testing.Test,
+	socksPort: U16,
+	echoPort: U16,
+	username: String,
+	password: String,
+	seedBase: I64,
+	label: String,
+) {
+	let assoc = t.AssertOk(Socks5UdpAssociateViaPort(socksPort, username, password))
+	let ctrl = assoc.0
+	let relayAddr = assoc.1
+	var cliSock = t.AssertOk(net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	cliSock.SetReadTimeout(time.Duration.FromMillis(3_000))
+	defer {
+		cliSock.Close()
+		ctrl.Close()
+	}
+
+	let sizes: List[I64] = [64, 128, 257, 512, 777, 1200]
+	var idx: I64 = 0
+	for sz in sizes {
+		let pat = MakeTestPattern(sz, seedBase + idx)
+		let pkt = List[U8].WithCapacity(32 + sz)
+		t.AssertOk(wire.EncodeSocks5UdpPacket(pkt, LoopbackTarget(echoPort), pat.AsSlice()))
+		_ = t.AssertOk(cliSock.SendTo(pkt.AsSlice(), relayAddr))
+
+		let rbuf = List[U8].WithCapacity(2048)
+		let meta = t.AssertOk(cliSock.RecvFrom(rbuf, 2048))
+		let dec = t.AssertOk(wire.DecodeSocks5UdpPacket(rbuf.AsSlice()[0..meta.n]))
+		t.Equal(dec.addr.port, echoPort, label + " reply port")
+		AssertBytesEq(t, dec.PayloadSlice(rbuf.AsSlice()[0..meta.n]), pat.AsSlice(), label + " pkt " + idx.ToString())
+		idx += 1
+	}
+}
+
+@Test
+fun TestSocks5UdpChainingToSocks5Ss2022AndTrojanE2E(t: ^testing.Test) {
+	var udpEcho = t.AssertOk(StartUdpEchoServer())
+	defer {
+		udpEcho.Stop()
+	}
+
+	// (a) SOCKS5 UDP -> upstream SOCKS5 (RFC 1929 auth) -> Direct UDP echo.
+	let upSocksCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "up-socks"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+				username: "udp-u1"
+				password: "udp-p1-secret"
+				udp: true
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let upSocksRt = t.AssertOk(DaemonRuntime.New(upSocksCfg))
+	t.AssertOk(upSocksRt.Start())
+	defer {
+		upSocksRt.Stop()
+	}
+	let upSocksPort = t.AssertSome(upSocksRt.BoundPort("up-socks"))
+
+	let midSocksCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "local-socks"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+				udp: true
+			},
+		]
+		outbounds: [
+			OutboundConfig{
+				tag: "to-socks"
+				kind: "socks5"
+				server: "127.0.0.1"
+				port: upSocksPort
+				username: "udp-u1"
+				password: "udp-p1-secret"
+			},
+		]
+		routing: RoutingConfig{ defaultOutbound: "to-socks"; allowLan: true }
+	}
+	let midSocksRt = t.AssertOk(DaemonRuntime.New(midSocksCfg))
+	t.AssertOk(midSocksRt.Start())
+	defer {
+		midSocksRt.Stop()
+	}
+	RunSocks5UdpEchoDatagrams(
+		t,
+		t.AssertSome(midSocksRt.BoundPort("local-socks")),
+		udpEcho.port,
+		"",
+		"",
+		110,
+		"socks5->socks5 udp",
+	)
+
+	// (b) SOCKS5 UDP -> upstream SS2022 UDP across all 3 ciphers (AES-128, AES-256, ChaCha20) + EIH.
+	let methods: List[String] = [
+		"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+	]
+	let keyLens: List[I64] = [16, 32, 32]
+	var mi: I64 = 0
+	for mi < methods.Len() {
+		let mName = methods[mi]
+		let pskB64 = wire.Base64StdEncode(MakeTestPattern(keyLens[mi], 120 + mi).AsSlice())
+		let ssSrvCfg = RelayConfig{
+			inbounds: [
+				InboundConfig{
+					tag: "ss-srv"
+					kind: "ss2022"
+					listen: "127.0.0.1"
+					port: 0u16
+					method: mName
+					psk: pskB64
+					udp: true
+				},
+			]
+			outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+			routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+		}
+		let ssSrvRt = t.AssertOk(DaemonRuntime.New(ssSrvCfg))
+		t.AssertOk(ssSrvRt.Start())
+		let ssUdpPort = t.AssertSome(ssSrvRt.BoundUdpPort("ss-srv"))
+
+		let ssCliCfg = RelayConfig{
+			inbounds: [
+				InboundConfig{
+					tag: "local-ss"
+					kind: "socks5"
+					listen: "127.0.0.1"
+					port: 0u16
+					udp: true
+				},
+			]
+			outbounds: [
+				OutboundConfig{
+					tag: "to-ss"
+					kind: "ss2022"
+					server: "127.0.0.1"
+					port: ssUdpPort
+					method: mName
+					psk: pskB64
+				},
+			]
+			routing: RoutingConfig{ defaultOutbound: "to-ss"; allowLan: true }
+		}
+		let ssCliRt = t.AssertOk(DaemonRuntime.New(ssCliCfg))
+		t.AssertOk(ssCliRt.Start())
+		RunSocks5UdpEchoDatagrams(
+			t,
+			t.AssertSome(ssCliRt.BoundPort("local-ss")),
+			udpEcho.port,
+			"",
+			"",
+			130 + mi * 10,
+			"socks5->ss2022(" + mName + ") udp",
+		)
+		ssCliRt.Stop()
+		ssSrvRt.Stop()
+		mi += 1
+	}
+
+	// (b2) SOCKS5 UDP -> SS2022 EIH multi-user AES-128-GCM.
+	let srvIPsk = wire.Base64StdEncode(MakeTestPattern(16, 171).AsSlice())
+	let usrPsk = wire.Base64StdEncode(MakeTestPattern(16, 172).AsSlice())
+	let eihSrvCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "ss-eih-srv"
+				kind: "ss2022"
+				listen: "127.0.0.1"
+				port: 0u16
+				method: "2022-blake3-aes-128-gcm"
+				serverIpsk: srvIPsk
+				users: [UserConfig{ id: "alice"; psk: usrPsk }]
+				udp: true
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let eihSrvRt = t.AssertOk(DaemonRuntime.New(eihSrvCfg))
+	t.AssertOk(eihSrvRt.Start())
+	defer {
+		eihSrvRt.Stop()
+	}
+	let eihUdpPort = t.AssertSome(eihSrvRt.BoundUdpPort("ss-eih-srv"))
+
+	let eihCliCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "local-eih"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+				udp: true
+			},
+		]
+		outbounds: [
+			OutboundConfig{
+				tag: "to-eih"
+				kind: "ss2022"
+				server: "127.0.0.1"
+				port: eihUdpPort
+				method: "2022-blake3-aes-128-gcm"
+				psk: srvIPsk + ":" + usrPsk
+			},
+		]
+		routing: RoutingConfig{ defaultOutbound: "to-eih"; allowLan: true }
+	}
+	let eihCliRt = t.AssertOk(DaemonRuntime.New(eihCliCfg))
+	t.AssertOk(eihCliRt.Start())
+	defer {
+		eihCliRt.Stop()
+	}
+	RunSocks5UdpEchoDatagrams(
+		t,
+		t.AssertSome(eihCliRt.BoundPort("local-eih")),
+		udpEcho.port,
+		"",
+		"",
+		175,
+		"socks5->ss2022-eih udp",
+	)
+
+	// (c) SOCKS5 UDP -> upstream Trojan UDP over TLS 1.3 -> Direct UDP echo.
+	let trSrvCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "tr-udp-srv"
+				kind: "trojan"
+				listen: "127.0.0.1"
+				port: 0u16
+				password: "trojan-udp-chain-pw"
+				udp: true
+				tls: TlsInboundConfig{ enabled: true; selfSignedCn: "localhost" }
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let trSrvRt = t.AssertOk(DaemonRuntime.New(trSrvCfg))
+	t.AssertOk(trSrvRt.Start())
+	defer {
+		trSrvRt.Stop()
+	}
+	let trPort = t.AssertSome(trSrvRt.BoundPort("tr-udp-srv"))
+
+	let trCliCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "local-tr"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+				udp: true
+			},
+		]
+		outbounds: [
+			OutboundConfig{
+				tag: "to-trojan"
+				kind: "trojan"
+				server: "127.0.0.1"
+				port: trPort
+				password: "trojan-udp-chain-pw"
+				tls: TlsOutboundConfig{ enabled: true; serverName: "localhost"; insecureSkipVerify: true }
+			},
+		]
+		routing: RoutingConfig{ defaultOutbound: "to-trojan"; allowLan: true }
+	}
+	let trCliRt = t.AssertOk(DaemonRuntime.New(trCliCfg))
+	t.AssertOk(trCliRt.Start())
+	defer {
+		trCliRt.Stop()
+	}
+	RunSocks5UdpEchoDatagrams(
+		t,
+		t.AssertSome(trCliRt.BoundPort("local-tr")),
+		udpEcho.port,
+		"",
+		"",
+		190,
+		"socks5->trojan-tls13 udp",
+	)
+}
+
+@Test
+fun TestRc1PerfHardeningMemLimitGracefulStopSpliceAndUdpBatch(t: ^testing.Test) {
+	// 1) Opt-in PQC defaults to false; explicit enable_pq & limits.memory_limit_mb / drain_timeout_ms parse cleanly.
+	let cfgJson = #"{"limits":{"memory_limit_mb":48,"drain_timeout_ms":1500},"inbounds":[{"tag":"tr-default","type":"trojan","listen":"127.0.0.1:0","password":"pw","tls":{"enabled":true,"self_signed_cn":"localhost"}}],"outbounds":[{"tag":"tr-pq","type":"trojan","server":"127.0.0.1","server_port":443,"password":"pw","tls":{"enabled":true,"server_name":"localhost","enable_pq":true}},{"tag":"direct","type":"direct"}],"routing":{"default_outbound":"direct","allow_lan":true}}"#
+	let parsed = t.AssertOk(ParseConfigJson(cfgJson))
+	t.Equal(parsed.limits.memoryLimitMb, 48)
+	t.Equal(parsed.limits.drainTimeoutMs, 1500)
+	t.Equal(parsed.inbounds[0].tls.enablePq, false)
+	t.Equal(parsed.outbounds[0].tls.enablePq, true)
+	let activeLimit = ApplyDaemonMemoryLimit(parsed)
+	t.Assert(activeLimit > 0, "memory limit must be positive")
+
+	// 2) RelayStream.TryRawTcp returns .Some on raw TCP, .None while prefix bytes remain, then .Some after draining.
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+	let rawTcp = t.AssertOk(DialTcpHostPort("127.0.0.1", tcpEcho.port, 5_000))
+	let rawStream = RelayStream.FromTcp(rawTcp)
+	t.Assert(rawStream.TryRawTcp().IsSome(), "raw TCP stream must expose TryRawTcp for SpliceTo")
+	let pfx: List[U8] = [0x41u8, 0x42u8, 0x43u8]
+	let prefixed = rawStream.WithPrefix(pfx)
+	t.Assert(prefixed.TryRawTcp().IsNone(), "prefixed stream must not expose raw TCP before prefix drain")
+	let drainBuf = List[U8].WithCapacity(8)
+	let gotPfx = t.AssertOk(prefixed.Read(drainBuf, 8))
+	t.Equal(gotPfx, 3)
+	t.Assert(prefixed.TryRawTcp().IsSome(), "prefixed stream should expose TryRawTcp once prefix is drained")
+	prefixed.Close()
+
+	// 3) GracefulStop drains an active daemon cleanly without hanging.
+	let rtCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "s5-graceful"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+	}
+	let rt = t.AssertOk(DaemonRuntime.New(rtCfg))
+	t.AssertOk(rt.Start())
+	let s5Port = t.AssertSome(rt.BoundPort("s5-graceful"))
+	let s5 = t.AssertOk(Socks5ConnectViaPort(s5Port, LoopbackTarget(tcpEcho.port), "", ""))
+	t.Equal(s5.0, wire.SOCKS5_REP_SUCCEEDED)
+	let payload = MakeTestPattern(16384, 73)
+	let echoed = t.AssertOk(EchoRoundTrip(s5.1, payload.AsSlice()))
+	s5.1.Close()
+	AssertBytesEq(t, echoed.AsSlice(), payload.AsSlice(), "direct splice echo")
+	rt.GracefulStop(500)
+
+	// 4) UdpNatTable.SendPacketBatch via SendToBatch + RecvFromBatch reply loop.
+	var udpEcho = t.AssertOk(StartUdpEchoServer())
+	defer {
+		udpEcho.Stop()
+	}
+	let tbl = UdpNatTable.New(16, 10_000, router.SsrfGuard.New(true))
+	defer {
+		tbl.Close()
+	}
+	let rxCount = box atomic.I64.New(0)
+	let rxCh: Channel[Bool] = Channel.New(8)
+	let target = LoopbackTarget(udpEcho.port)
+	let targets: List[wire.TargetAddr] = [target, target, target]
+	let p1: List[U8] = [0x61u8, 0x62u8, 0x63u8]
+	let p2: List[U8] = [0x64u8, 0x65u8, 0x66u8]
+	let p3: List[U8] = [0x67u8, 0x68u8, 0x69u8]
+	let payloads: List[List[U8]] = [p1, p2, p3]
+	let sent = t.AssertOk(tbl.SendPacketBatch("batch-sess", targets.AsSlice(), payloads.AsSlice()) { _from, _data =>
+		let c = (*rxCount).FetchAdd(1) + 1
+		if c == 3 {
+			_ = rxCh.TrySend(true)
+		}
+	})
+	t.Equal(sent, 3)
+	let done = match rxCh.RecvTimeoutMs(2_000) {
+		.Ok(v) => v
+		_ => false
+	}
+	t.Assert(done, "expected all 3 batched UDP echo replies")
+}
+
+@Test
+fun TestBreezeMuxInboundOutboundAnd0RttE2E(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+
+	let nodePskHex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+	let userId = "11111111-1111-4111-8111-111111111111"
+	let proxyUuid = "22222222-2222-4222-8222-222222222222"
+
+	let srvJson = #"{"inbounds":[{"tag":"bm-in","type":"breeze-mux","listen":"127.0.0.1:0","node_psk_hex":"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20","cipher":"aes-256-gcm","enable_0rtt":true,"users":[{"id":"11111111-1111-4111-8111-111111111111","uuid":"22222222-2222-4222-8222-222222222222","priority":1}],"tls":{"enabled":true,"self_signed_cn":"localhost"}}],"outbounds":[{"tag":"direct","type":"direct"}],"routing":{"default_outbound":"direct","allow_lan":true}}"#
+	let srvCfg = t.AssertOk(ParseConfigJson(srvJson))
+	let srvRt = t.AssertOk(DaemonRuntime.New(srvCfg))
+	t.AssertOk(srvRt.Start())
+	defer {
+		srvRt.Stop()
+	}
+	let bmPort = t.AssertSome(srvRt.BoundPort("bm-in"))
+
+	let cliCfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "s5-bm"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [
+			OutboundConfig{
+				tag: "bm-out"
+				kind: "breeze-mux"
+				server: "127.0.0.1"
+				port: bmPort
+				nodePskHex: nodePskHex
+				userId: userId
+				proxyUuid: proxyUuid
+				cipher: "aes-256-gcm"
+				enable0Rtt: true
+				tls: TlsOutboundConfig{ enabled: true; serverName: "localhost"; insecureSkipVerify: true }
+			},
+		]
+		routing: RoutingConfig{ defaultOutbound: "bm-out"; allowLan: true }
+	}
+	let cliRt = t.AssertOk(DaemonRuntime.New(cliCfg))
+	t.AssertOk(cliRt.Start())
+	defer {
+		cliRt.Stop()
+	}
+	let s5Port = t.AssertSome(cliRt.BoundPort("s5-bm"))
+
+	// Two consecutive multiplexed streams through unified breeze daemon (crossing >64 KiB batch boundary).
+	let s1 = t.AssertOk(Socks5ConnectViaPort(s5Port, LoopbackTarget(tcpEcho.port), "", ""))
+	t.Equal(s1.0, wire.SOCKS5_REP_SUCCEEDED)
+	let p1 = MakeTestPattern(98304, 41)
+	let e1 = t.AssertOk(EchoRoundTrip(s1.1, p1.AsSlice()))
+	s1.1.Close()
+	AssertBytesEq(t, e1.AsSlice(), p1.AsSlice(), "breeze-mux stream 1 96KiB echo")
+
+	let s2 = t.AssertOk(Socks5ConnectViaPort(s5Port, LoopbackTarget(tcpEcho.port), "", ""))
+	t.Equal(s2.0, wire.SOCKS5_REP_SUCCEEDED)
+	let p2 = MakeTestPattern(49152, 83)
+	let e2 = t.AssertOk(EchoRoundTrip(s2.1, p2.AsSlice()))
+	s2.1.Close()
+	AssertBytesEq(t, e2.AsSlice(), p2.AsSlice(), "breeze-mux stream 2 48KiB echo")
+}

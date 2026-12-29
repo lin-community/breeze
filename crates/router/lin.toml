@@ -1,0 +1,12 @@
+[package]
+name = "router"
+version = "0.1.0"
+lin = ">=0.22.0-rc.1"
+entry = "src"
+description = "Pure-Lin routing, domain matching, GeoIP (MMDB), CIDR LPM (ip-trie), and SSRF LAN guard."
+description_zh = "纯 Lin 路由分流引擎：域名匹配、GeoIP（MMDB）、CIDR 最长前缀（ip-trie）与 SSRF 私网防护。"
+license = "Apache-2.0"
+
+[dependencies]
+ip_trie = { package = "lin-community/ip-trie", version = ">=0.1.2" }
+"lin-community/mmdb" = ">=0.1.3"

@@ -1,0 +1,258 @@
+//! Pooled 64 KiB bidirectional TCP/stream copy with kernel zero-copy `SpliceTo` fast path,
+//! graceful half-close, idle timeout, and bounded connection limiter.
+
+import core.atomic
+import std.io
+import std.net
+import std.time
+
+/// Standard 64 KiB relay copy chunk size (`4 × 16 KiB` TLS 1.3 records, L1/L2 & loopback-pipeline sweet spot).
+pub const RELAY_BUF_SIZE: I64 = 65_536
+
+/// Maximum number of reusable 64 KiB buffers retained in `BufferPool` (`64 × 64 KiB = 4 MiB` max RSS).
+const DEFAULT_POOL_MAX_BUFFERS: I64 = 64
+
+/// Bounded reusable 64 KiB byte buffer pool for zero-churn TCP relaying.
+pub struct BufferPool {
+	mu: Mutex[List[List[U8]]]
+	maxBuffers: I64
+	bufSize: I64
+}
+
+def BufferPool {
+	/// Creates a `BufferPool` storing up to `maxBuffers` buffers of `RELAY_BUF_SIZE` capacity.
+	pub fun New(maxBuffers: I64) -> BufferPool {
+		let cap = if maxBuffers > 0 {
+			maxBuffers
+		} else {
+			DEFAULT_POOL_MAX_BUFFERS
+		}
+		BufferPool{
+			mu: Mutex[List[List[U8]]].New(List[List[U8]].WithCapacity(cap))
+			maxBuffers: cap
+			bufSize: RELAY_BUF_SIZE
+		}
+	}
+
+	/// Acquires a cleared buffer with at least `RELAY_BUF_SIZE` capacity.
+	pub fun Get(self) -> List[U8] {
+		let pooled: ?List[U8] = self.mu.With { items =>
+			let n = (*items).Len()
+			if n == 0 {
+				return .None
+			}
+			let buf = (*items)[n - 1]
+			_ = (*items).Pop()
+			.Some(buf)
+		}
+		match pooled {
+			.Some(b) => {
+				b.Clear()
+				b
+			}
+			.None => List[U8].WithCapacity(self.bufSize)
+		}
+	}
+
+	/// Returns a buffer to the pool if within `[RELAY_BUF_SIZE, 2 * RELAY_BUF_SIZE]` and under capacity.
+	pub fun Put(self, buf: List[U8]) {
+		let cap = buf.Cap()
+		if cap < self.bufSize || cap > self.bufSize * 2 {
+			return
+		}
+		buf.Clear()
+		self.mu.With { items =>
+			if (*items).Len() < self.maxBuffers {
+				(*items).Push(buf)
+			}
+		}
+	}
+}
+
+/// Atomic connection counter and concurrency gate enforcing `limits.maxConns`.
+pub struct ConnCounter {
+	active: ^atomic.I64
+	totalAccepted: ^atomic.I64
+	totalRejected: ^atomic.I64
+	maxConns: I64
+}
+
+def ConnCounter {
+	/// Creates a bounded connection counter (`maxConns <= 0` means unlimited).
+	pub fun New(maxConns: I64) -> ConnCounter {
+		ConnCounter{
+			active: box atomic.I64.New(0)
+			totalAccepted: box atomic.I64.New(0)
+			totalRejected: box atomic.I64.New(0)
+			maxConns: maxConns
+		}
+	}
+
+	/// Attempts to acquire a connection slot; returns `false` if `maxConns` would be exceeded.
+	pub fun TryAcquire(self) -> Bool {
+		let prev = (*self.active).FetchAdd(1)
+		if self.maxConns > 0 && prev >= self.maxConns {
+			_ = (*self.active).FetchSub(1)
+			_ = (*self.totalRejected).FetchAdd(1)
+			return false
+		}
+		_ = (*self.totalAccepted).FetchAdd(1)
+		true
+	}
+
+	/// Releases a previously acquired connection slot.
+	pub fun Release(self) {
+		_ = (*self.active).FetchSub(1)
+	}
+
+	/// Returns the number of currently active connections.
+	pub fun Active(self) -> I64 {
+		(*self.active).Load()
+	}
+
+	/// Returns the total accepted connection count.
+	pub fun TotalAccepted(self) -> I64 {
+		(*self.totalAccepted).Load()
+	}
+
+	/// Returns the total rejected connection count due to `maxConns`.
+	pub fun TotalRejected(self) -> I64 {
+		(*self.totalRejected).Load()
+	}
+}
+
+/// Byte counts transferred during a bidirectional relay session.
+pub struct RelayStats {
+	pub upBytes: I64
+	pub downBytes: I64
+}
+
+fun TrySpliceRawTcp(src: RelayStream, dst: RelayStream) -> ?(I64 ! io.IoError) {
+	if let .Some(srcTcp) = src.TryRawTcp() {
+		if let .Some(dstTcp) = dst.TryRawTcp() {
+			var s = srcTcp
+			var d = dstTcp
+			let res = s.SpliceTo(var d, -1)
+			if let .Ok(_) = res {
+				dst.CloseWrite()
+			}
+			return .Some(res)
+		}
+	}
+	.None
+}
+
+/// Copies all bytes from `src` to `dst` until EOF or error, honoring `idleTimeoutMs` and triggering
+/// graceful half-close (`dst.CloseWrite()`) on EOF.
+///
+/// Uses `std.net.TcpStream.SpliceTo` (kernel zero-copy `pipe2` + `splice(2)` on Linux, native 64 KiB
+/// direct loop on macOS/Windows) whenever both endpoints are direct unprefixed TCP streams; otherwise
+/// copies via a pooled 64 KiB (or protocol-aligned `PreferredChunkSize`) zero-churn buffer.
+pub fun CopyHalfDuplex(src: RelayStream, dst: RelayStream, pool: BufferPool, idleTimeoutMs: I64) -> I64 ! io.IoError {
+	if idleTimeoutMs > 0 {
+		src.SetReadTimeoutMs(idleTimeoutMs)
+		dst.SetWriteTimeoutMs(idleTimeoutMs)
+	}
+	if let .Some(res) = TrySpliceRawTcp(src, dst) {
+		return res
+	}
+	let srcChunk = src.PreferredChunkSize()
+	let dstChunk = dst.PreferredChunkSize()
+	var chunkSize = if srcChunk > 0 && srcChunk < RELAY_BUF_SIZE {
+		srcChunk
+	} else {
+		RELAY_BUF_SIZE
+	}
+	if dstChunk > 0 && dstChunk < chunkSize {
+		chunkSize = dstChunk
+	}
+	let buf = pool.Get()
+	defer {
+		pool.Put(buf)
+	}
+	var total: I64 = 0
+	for {
+		buf.Clear()
+		let n = match src.Read(buf, chunkSize) {
+			.Ok(k) => k
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(e)
+			}
+		}
+		if n == 0 {
+			dst.CloseWrite()
+			return .Ok(total)
+		}
+		try dst.WriteAllList(buf)
+		total += n
+	}
+	.Ok(total)
+}
+
+/// Relays data bidirectionally between `client` and `remote` with kernel `SpliceTo` on direct TCP
+/// relays, pooled 64 KiB buffers on encrypted/overlay streams, graceful half-close (`CloseWrite`),
+/// and idle timeout protection.
+///
+/// Both directions run concurrently across all supported transports (TCP, TLS, WS, H2, Smux, SS2022).
+pub fun RelayBidirectional(
+	client: RelayStream,
+	remote: RelayStream,
+	pool: BufferPool,
+	idleTimeoutMs: I64,
+) -> RelayStats {
+	let upCh = Channel[I64].New(1)
+	let downCh = Channel[I64].New(1)
+
+	let cUp = client
+	let rUp = remote
+	let pUp = pool
+	_ = spawn {
+		let n = match CopyHalfDuplex(cUp, rUp, pUp, idleTimeoutMs) {
+			.Ok(k) => k
+			.Err(_) => {
+				rUp.CloseWrite()
+				0
+			}
+		}
+		_ = upCh.TrySend(n)
+	}
+
+	let cDown = client
+	let rDown = remote
+	let pDown = pool
+	_ = spawn {
+		let n = match CopyHalfDuplex(rDown, cDown, pDown, idleTimeoutMs) {
+			.Ok(k) => k
+			.Err(_) => {
+				cDown.CloseWrite()
+				0
+			}
+		}
+		_ = downCh.TrySend(n)
+	}
+
+	let upBytes = match <-upCh {
+		.Some(v) => v
+		.None => 0
+	}
+	let downBytes = match <-downCh {
+		.Some(v) => v
+		.None => 0
+	}
+	client.Close()
+	remote.Close()
+	RelayStats{ upBytes: upBytes; downBytes: downBytes }
+}
+
+/// Returns current monotonic time in milliseconds.
+pub fun NowMonotonicMs() -> I64 {
+	time.NowNanos() / 1_000_000
+}
+
+/// Returns current wall-clock Unix timestamp in seconds.
+pub fun NowUnixSeconds() -> I64 {
+	time.SystemTime.Now().UnixSeconds()
+}

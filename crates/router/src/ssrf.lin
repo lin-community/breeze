@@ -1,0 +1,207 @@
+//! Dual-stack SSRF guard backed by `ip_trie.IpTrie`.
+//!
+//! Blocks unspecified, loopback, RFC 1918 private, CGNAT (`100.64.0.0/10`),
+//! link-local (`169.254.0.0/16`, `fe80::/10`), ULA (`fc00::/7`), multicast,
+//! and special-use/reserved ranges including NAT64 (`64:ff9b::/96`) and
+//! deprecated IPv4-compatible IPv6 (`::/96`).
+//!
+//! IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are automatically normalized
+//! to their canonical IPv4 form by `ip-trie`.
+
+import ip_trie
+
+/// Category of special-use or private IP range matched by `SsrfGuard`.
+pub enum SsrfBlockKind {
+	Unspecified
+	Loopback
+	Private
+	Cgnat
+	LinkLocal
+	Ula
+	Multicast
+	Reserved
+}
+
+def SsrfBlockKind: Eq, ToString {
+	pub fun Eq(self, other: SsrfBlockKind) -> Bool {
+		match self {
+			.Unspecified => match other {
+				.Unspecified => true
+				_ => false
+			}
+			.Loopback => match other {
+				.Loopback => true
+				_ => false
+			}
+			.Private => match other {
+				.Private => true
+				_ => false
+			}
+			.Cgnat => match other {
+				.Cgnat => true
+				_ => false
+			}
+			.LinkLocal => match other {
+				.LinkLocal => true
+				_ => false
+			}
+			.Ula => match other {
+				.Ula => true
+				_ => false
+			}
+			.Multicast => match other {
+				.Multicast => true
+				_ => false
+			}
+			.Reserved => match other {
+				.Reserved => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Unspecified => "unspecified"
+			.Loopback => "loopback"
+			.Private => "private"
+			.Cgnat => "cgnat"
+			.LinkLocal => "link_local"
+			.Ula => "ula"
+			.Multicast => "multicast"
+			.Reserved => "reserved"
+		}
+	}
+}
+
+/// Dual-stack SSRF IP guard with optional `allowLan` bypass for loopback/LAN testing.
+///
+/// When `allowLan` is `true`, `Loopback`, `Private`, and `Ula` ranges are permitted
+/// while `Unspecified`, `Cgnat`, `LinkLocal` (e.g. cloud metadata `169.254.169.254`),
+/// `Multicast`, and `Reserved` remain blocked.
+pub struct SsrfGuard {
+	trie: ip_trie.IpTrie[SsrfBlockKind]
+	pub allowLan: Bool
+}
+
+fun InsertGuardCidr(var trie: ip_trie.IpTrie[SsrfBlockKind], cidr: String, kind: SsrfBlockKind) {
+	match ip_trie.IpPrefix.Parse(cidr) {
+		.Ok(prefix) => trie.Insert(prefix, kind)
+		.Err(_) => {}
+	}
+}
+
+fun BuildSsrfTrie() -> ip_trie.IpTrie[SsrfBlockKind] {
+	var trie = ip_trie.IpTrie[SsrfBlockKind].New()
+
+	// IPv4 special-use & private ranges (RFC 1122, 1918, 2544, 3927, 5737, 5771, 6598, 6890).
+	InsertGuardCidr(var trie, "0.0.0.0/8", .Unspecified)
+	InsertGuardCidr(var trie, "10.0.0.0/8", .Private)
+	InsertGuardCidr(var trie, "100.64.0.0/10", .Cgnat)
+	InsertGuardCidr(var trie, "127.0.0.0/8", .Loopback)
+	InsertGuardCidr(var trie, "169.254.0.0/16", .LinkLocal)
+	InsertGuardCidr(var trie, "172.16.0.0/12", .Private)
+	InsertGuardCidr(var trie, "192.0.0.0/24", .Reserved)
+	InsertGuardCidr(var trie, "192.0.2.0/24", .Reserved)
+	InsertGuardCidr(var trie, "192.168.0.0/16", .Private)
+	InsertGuardCidr(var trie, "198.18.0.0/15", .Reserved)
+	InsertGuardCidr(var trie, "198.51.100.0/24", .Reserved)
+	InsertGuardCidr(var trie, "203.0.113.0/24", .Reserved)
+	InsertGuardCidr(var trie, "224.0.0.0/4", .Multicast)
+	InsertGuardCidr(var trie, "240.0.0.0/4", .Reserved)
+
+	// IPv6 special-use & private ranges (RFC 3849, 4193, 4291, 6052, 6666, 8215).
+	InsertGuardCidr(var trie, "::/96", .Reserved) // Deprecated IPv4-compatible IPv6
+	InsertGuardCidr(var trie, "::/128", .Unspecified)
+	InsertGuardCidr(var trie, "::1/128", .Loopback)
+	InsertGuardCidr(var trie, "64:ff9b::/96", .Reserved) // NAT64 well-known prefix
+	InsertGuardCidr(var trie, "64:ff9b:1::/48", .Private) // NAT64 local-use prefix
+	InsertGuardCidr(var trie, "100::/64", .Reserved) // Discard-only prefix
+	InsertGuardCidr(var trie, "2001:db8::/32", .Reserved) // Documentation prefix
+	InsertGuardCidr(var trie, "2002::/16", .Reserved) // 6to4 prefix (can embed private IPv4)
+	InsertGuardCidr(var trie, "fc00::/7", .Ula)
+	InsertGuardCidr(var trie, "fe80::/10", .LinkLocal)
+	InsertGuardCidr(var trie, "fec0::/10", .Private) // Deprecated site-local prefix
+	InsertGuardCidr(var trie, "ff00::/8", .Multicast)
+
+	trie
+}
+
+fun IsBypassedByAllowLan(kind: SsrfBlockKind) -> Bool {
+	match kind {
+		.Loopback => true
+		.Private => true
+		.Ula => true
+		_ => false
+	}
+}
+
+def SsrfGuard {
+	/// Creates a strict `SsrfGuard` that blocks all private, loopback, and special-use IPs.
+	pub fun Default() -> SsrfGuard {
+		SsrfGuard.New(false)
+	}
+
+	/// Creates an `SsrfGuard` with explicit `allowLan` opt-in for loopback/LAN testing.
+	pub fun New(allowLan: Bool) -> SsrfGuard {
+		SsrfGuard{ trie: BuildSsrfTrie(); allowLan: allowLan }
+	}
+
+	/// Returns a copy of this guard with `allowLan` updated.
+	pub fun WithAllowLan(self, allowLan: Bool) -> SsrfGuard {
+		SsrfGuard{ trie: self.trie; allowLan: allowLan }
+	}
+
+	/// Classifies `ip` into its raw `SsrfBlockKind`, ignoring `allowLan`.
+	pub fun Classify(self, ip: ip_trie.IpAddr) -> ?SsrfBlockKind {
+		self.trie.Lookup(ip)
+	}
+
+	/// Returns the blocking reason if `ip` is blocked under current `allowLan` policy.
+	pub fun BlockedReason(self, ip: ip_trie.IpAddr) -> ?SsrfBlockKind {
+		match self.trie.Lookup(ip) {
+			.Some(kind) => {
+				if self.allowLan && IsBypassedByAllowLan(kind) {
+					return .None
+				}
+				.Some(kind)
+			}
+			.None => .None
+		}
+	}
+
+	/// Returns `true` if `ip` is blocked under current `allowLan` policy.
+	pub fun IsBlocked(self, ip: ip_trie.IpAddr) -> Bool {
+		match self.BlockedReason(ip) {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Parses `ipStr` and returns whether it is blocked under current `allowLan` policy.
+	pub fun IsBlockedStr(self, ipStr: String) -> Bool ! RouterError {
+		let ip = match ip_trie.IpAddr.Parse(ipStr) {
+			.Ok(parsed) => parsed
+			.Err(e) => return .Err(RouterError.New(.InvalidIp, e.ToString()))
+		}
+		.Ok(self.IsBlocked(ip))
+	}
+
+	/// Validates `ip`, returning its normalized form or `Err(.SsrfBlocked)`.
+	pub fun ValidateIp(self, ip: ip_trie.IpAddr) -> ip_trie.IpAddr ! RouterError {
+		let norm = ip.Normalize()
+		if let .Some(kind) = self.BlockedReason(norm) {
+			return .Err(RouterError.New(.SsrfBlocked, "blocked " + kind.ToString() + " IP: " + norm.ToString()))
+		}
+		.Ok(norm)
+	}
+
+	/// Parses and validates `ipStr`, returning its normalized `IpAddr` or an error.
+	pub fun ValidateIpStr(self, ipStr: String) -> ip_trie.IpAddr ! RouterError {
+		let ip = match ip_trie.IpAddr.Parse(ipStr) {
+			.Ok(parsed) => parsed
+			.Err(e) => return .Err(RouterError.New(.InvalidIp, e.ToString()))
+		}
+		self.ValidateIp(ip)
+	}
+}
