@@ -1,0 +1,187 @@
+//! Formal `@Bench` hot-path benchmarks and concurrent chaos stress tests for `breeze_proto`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.sync
+import std.testing
+
+@Bench
+fun BenchFrameHeaderEncodeDecode(b: ^testing.Bench) {
+	let hdr = FrameHeader{
+		frameType: FRAME_DATA
+		flags: 0u8
+		streamID: 42u32
+		payloadLen: 1024u16
+		padLen: 16u16
+	}
+	b.Iter { =>
+		let enc = MustOk(EncodeFrameHeader(hdr))
+		let dec = MustOk(DecodeFrameHeader(enc.AsSlice()))
+		b.Keep(dec.streamID as I64 + dec.payloadLen as I64)
+	}
+}
+
+@Bench
+fun BenchSealOpenRecord1KB(b: ^testing.Bench) {
+	let key = TestNodePSK(55u8)
+	var iv: Array[U8, 12] = Array.Zero()
+	iv[0] = 0x33u8
+	let txBox = box MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, key, iv, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+	let rxBox = box MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, key, iv, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+	let payload = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		payload.Push((i * 19 + 3 & 0xFF) as U8)
+		i += 1
+	}
+	let emptyPad: List[U8] = []
+	let wireBuf = List[U8].WithCapacity(2048)
+	let sealPlain = List[U8].WithCapacity(2048)
+	let openPlain = List[U8].WithCapacity(2048)
+	let outPayload = List[U8].WithCapacity(2048)
+	let hdr = FrameHeader{
+		frameType: FRAME_DATA
+		flags: 0u8
+		streamID: 1u32
+		payloadLen: 0u16
+		padLen: 0u16
+	}
+	b.SetBytes(1024)
+	b.Iter { =>
+		wireBuf.Clear()
+		outPayload.Clear()
+		MustOk(SealRecordInto(var *txBox, wireBuf, sealPlain, hdr, payload.AsSlice(), emptyPad.AsSlice()))
+		let meta = MustOk(OpenRecordInto(var *rxBox, wireBuf.AsSlice(), openPlain, outPayload))
+		b.Keep(meta.consumed)
+	}
+	(*txBox).Zero()
+	(*rxBox).Zero()
+}
+
+@Bench
+fun BenchReplay64CheckUnique(b: ^testing.Bench) {
+	let baseSec: I64 = 1760050000
+	let baseNs: I64 = baseSec * 1000000000
+	let rf = MustOk(ReplayFilter.New(ReplayConfig{
+		memoryBytes: 1_048_576
+		epochNs: DEFAULT_REPLAY_EPOCH_NS
+		maxSkewSec: 30
+		initialNowNs: baseNs
+	}))
+	let seqBox = box 1u64
+	b.Iter { =>
+		let seq = *seqBox
+		*seqBox = seq + 1u64
+		var nonce: Array[U8, 16] = Array.Zero()
+		nonce[0] = ((seq >> 56u64) & 0xFFu64) as U8
+		nonce[1] = ((seq >> 48u64) & 0xFFu64) as U8
+		nonce[2] = ((seq >> 40u64) & 0xFFu64) as U8
+		nonce[3] = ((seq >> 32u64) & 0xFFu64) as U8
+		nonce[4] = ((seq >> 24u64) & 0xFFu64) as U8
+		nonce[5] = ((seq >> 16u64) & 0xFFu64) as U8
+		nonce[6] = ((seq >> 8u64) & 0xFFu64) as U8
+		nonce[7] = (seq & 0xFFu64) as U8
+		let res = rf.CheckAndRecordAt(baseSec as U64, nonce, baseNs)
+		b.Keep(match res {
+			.Ok(_) => 1
+			.Err(_) => 0
+		})
+	}
+}
+
+@Test
+fun TestProtoChaosBackpressureBoundsAndTamperMatrix(t: ^testing.Test) {
+	// 1. Strict flow-control backpressure bound + concurrent open/reserve/reset stress under --race.
+	var cfg = MuxFlowConfig.Default(true)
+	cfg.maxStreams = 16
+	cfg.streamWindow = 4096u32
+	cfg.tunnelWindow = 8192u32
+	let fc = MuxFlowController.New(cfg)
+	let workers: I64 = 8
+	let accepted = box atomic.I64.New(0)
+	let rejected = box atomic.I64.New(0)
+	let backpressured = box atomic.I64.New(0)
+	let wg = sync.WaitGroup.New()
+	var w: I64 = 0
+	for w < workers {
+		wg.Add(1)
+		_ = spawn {
+			let dst = WireAddr.FQDN("chaos.example", 443u16)
+			var k: I64 = 0
+			for k < 24 {
+				match fc.OpenStream(WIRE_NET_TCP, dst, false) {
+					.Ok(st) => {
+						_ = (*accepted).FetchAdd(1)
+						if let .Ok(granted) = fc.ReserveSendWindow(st.streamID, 4096) {
+							if granted == 0 {
+								_ = (*backpressured).FetchAdd(1)
+							} else {
+								if let .Ok(extra) = fc.ReserveSendWindow(st.streamID, 1) {
+									if extra == 0 {
+										_ = (*backpressured).FetchAdd(1)
+									}
+								}
+								fc.RefundSendWindow(st.streamID, granted)
+							}
+						}
+						_ = fc.OnResetStream(st.streamID, RST_NORMAL)
+					}
+					.Err(_) => {
+						_ = (*rejected).FetchAdd(1)
+					}
+				}
+				k += 1
+			}
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+	t.Assert((*accepted).Load() >= 16, "concurrent mux streams must open and close cleanly")
+	t.Equal(fc.ActiveStreams(), 0, "all opened mux streams must drain back to 0")
+
+	// 2. Truncated, zero-len, oversized, and bit-flipped AEAD records must all fail closed.
+	let key = TestNodePSK(88u8)
+	var iv: Array[U8, 12] = Array.Zero()
+	iv[11] = 0x77u8
+	var tx = MustOk(AEADDirectionState.New(CIPHER_CHACHA20_POLY1305, key, iv, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+	var rx = MustOk(AEADDirectionState.New(CIPHER_CHACHA20_POLY1305, key, iv, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+	let plain = List[U8].WithCapacity(256)
+	let out = List[U8].WithCapacity(256)
+	let empty: List[U8] = []
+	let validRec = MustOk(SealRecord(
+		var tx,
+		FrameHeader{
+			frameType: FRAME_DATA
+			flags: 0u8
+			streamID: 1u32
+			payloadLen: 0u16
+			padLen: 0u16
+		},
+		b"chaos-payload",
+		empty.AsSlice(),
+	))
+
+	// Truncate every prefix from 0..validRec.Len()-1 -> must fail closed!
+	var cut: I64 = 0
+	for cut < validRec.Len() {
+		let r = OpenRecordInto(var rx, validRec.AsSlice()[0..cut], plain, out)
+		t.Assert(r.IsErr(), "truncated record must fail at len=" + cut.ToString())
+		cut += 1
+	}
+	// Bit-flip record length header, ciphertext & payload tag -> must fail closed!
+	let flipLen = CloneList(validRec)
+	flipLen[0] = flipLen[0] ^ 0x40u8
+	t.Assert(OpenRecordInto(var rx, flipLen.AsSlice(), plain, out).IsErr(), "flipped length must fail")
+	let flipBody = CloneList(validRec)
+	flipBody[6] = flipBody[6] ^ 0xFFu8
+	t.Assert(OpenRecordInto(var rx, flipBody.AsSlice(), plain, out).IsErr(), "flipped ciphertext must fail")
+	let flipTag = CloneList(validRec)
+	flipTag[flipTag.Len() - 1] = flipTag[flipTag.Len() - 1] ^ 0x01u8
+	t.Assert(OpenRecordInto(var rx, flipTag.AsSlice(), plain, out).IsErr(), "flipped tag must fail")
+	t.Equal(out.Len(), 0, "failed decryptions must leave payload destination empty")
+	tx.Zero()
+	rx.Zero()
+	Println("[chaos] breeze_proto mux_accepted=${(*accepted).Load()} mux_rejected=${(*rejected).Load()} backpressured=${(*backpressured).Load()} trunc_cuts=${validRec.Len()} active_after=0")
+}

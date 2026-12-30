@@ -1,0 +1,171 @@
+//! Live loopback high-concurrency burst benchmark & chaos fault-injection stress suite for `daemon`.
+//! Tests 16 concurrent workers over SOCKS5 -> Direct TCP echo, measures throughput and P50/P99 latency,
+//! injects malformed/abrupt/smuggling client frames, and verifies full daemon recovery.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.sync
+import std.testing
+import std.time
+import wire
+
+fun DaemonSortI64(var xs: List[I64]) {
+	var i: I64 = 1
+	for i < xs.Len() {
+		let key = xs[i]
+		var j = i - 1
+		for j >= 0 && xs[j] > key {
+			xs.Set(j + 1, xs[j])
+			j -= 1
+		}
+		xs.Set(j + 1, key)
+		i += 1
+	}
+}
+
+fun DaemonPctI64(sorted: List[I64], pct: I64) -> I64 {
+	if sorted.Len() == 0 {
+		return 0
+	}
+	var idx = (sorted.Len() - 1) * pct / 100
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= sorted.Len() {
+		idx = sorted.Len() - 1
+	}
+	sorted[idx]
+}
+
+@Test
+fun TestDaemonConcurrentBurstThroughputAndChaosRecovery(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+	let echoPort = tcpEcho.port
+
+	let cfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "mixed-stress"
+				kind: "mixed"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+		limits: LimitsConfig{ handshakeTimeoutMs: 1500; maxConns: 128 }
+	}
+	let rt = t.AssertOk(DaemonRuntime.New(cfg))
+	t.AssertOk(rt.Start())
+	defer {
+		rt.Stop()
+	}
+	let proxyPort = t.AssertSome(rt.BoundPort("mixed-stress"))
+
+	// 1. High-concurrency loopback burst: 16 workers x 12 SOCKS5 tunnels = 192 full 4 KiB round-trips.
+	let workers: I64 = 16
+	let rounds: I64 = 12
+	let totalTunnels = workers * rounds
+	let payload = MakeTestPattern(4096, 99)
+	let payloadSlice = payload.AsSlice()
+	let okCount = box atomic.I64.New(0)
+	let latMu = Mutex[List[I64]].New(List[I64].WithCapacity(totalTunnels))
+	let wg = sync.WaitGroup.New()
+	let t0 = time.Instant.Now()
+
+	var w: I64 = 0
+	for w < workers {
+		wg.Add(1)
+		_ = spawn {
+			let local = List[I64].WithCapacity(rounds)
+			var r: I64 = 0
+			for r < rounds {
+				let rt0 = time.Instant.Now()
+				if let .Ok(res) = Socks5ConnectViaPort(proxyPort, LoopbackTarget(echoPort), "", "") {
+					if res.0 == wire.SOCKS5_REP_SUCCEEDED {
+						if let .Ok(echoed) = EchoRoundTrip(res.1, payloadSlice) {
+							if echoed.Len() == payloadSlice.Len() {
+								local.Push(rt0.Elapsed().AsMicros())
+								_ = (*okCount).FetchAdd(1)
+							}
+						}
+					}
+					res.1.Close()
+				}
+				r += 1
+			}
+			latMu.With { dst => (*dst).AppendSlice(local.AsSlice()) }
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+	let wallUs = t0.Elapsed().AsMicros()
+	let wallSafe = if wallUs <= 0 { 1 } else { wallUs }
+	let tps = totalTunnels * 1_000_000 / wallSafe
+	let latsCopy = List[I64].WithCapacity(totalTunnels)
+	latMu.With { src => latsCopy.AppendSlice((*src).AsSlice()) }
+	var lats = latsCopy
+	DaemonSortI64(var lats)
+	let p50 = DaemonPctI64(lats, 50)
+	let p99 = DaemonPctI64(lats, 99)
+	t.Equal((*okCount).Load(), totalTunnels, "all 192 concurrent SOCKS5 4KiB echo tunnels must succeed")
+	Println("[bench] breeze/daemon mixed->socks5 burst: 16w x 12t = ${totalTunnels} tunnels (4KiB), wall=${wallUs}us, TPS=${tps}, P50=${p50}us, P99=${p99}us")
+
+	// 2. Chaos fault-injection burst: abrupt disconnects, bad SOCKS5 versions, malformed HTTP CONNECT smuggling.
+	let chaosList: List[List[U8]] = [
+		[0x05u8],
+		[0x04u8, 0x01u8, 0x00u8, 0x50u8],
+		[0xFFu8, 0xFFu8, 0x00u8, 0x00u8],
+		[0x05u8, 0xFFu8],
+		b"CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n".ToList(),
+		b"CONNECT bad-host HTTP/1.1\nBare-LF: 1\r\n\r\n".ToList(),
+	]
+	let chaosWorkers: I64 = 18
+	let wgChaos = sync.WaitGroup.New()
+	var cw: I64 = 0
+	for cw < chaosWorkers {
+		let pkt = chaosList[cw % chaosList.Len()]
+		wgChaos.Add(1)
+		_ = spawn {
+			if let .Ok(tcp) = DialTcpHostPort("127.0.0.1", proxyPort, 2_000) {
+				let rs = RelayStream.FromTcp(tcp)
+				_ = rs.WriteAll(pkt.AsSlice())
+				rs.Close()
+			}
+			wgChaos.Done()
+		}
+		cw += 1
+	}
+	wgChaos.Wait()
+	time.SleepMillis(30)
+
+	// 3. Recovery verification: 16 fresh concurrent SOCKS5 tunnels must succeed 100%.
+	let recOk = box atomic.I64.New(0)
+	let wgRec = sync.WaitGroup.New()
+	var rw: I64 = 0
+	for rw < workers {
+		wgRec.Add(1)
+		_ = spawn {
+			if let .Ok(res) = Socks5ConnectViaPort(proxyPort, LoopbackTarget(echoPort), "", "") {
+				if res.0 == wire.SOCKS5_REP_SUCCEEDED {
+					if let .Ok(echoed) = EchoRoundTrip(res.1, b"daemon-recover-ok") {
+						if echoed.Len() == 17 {
+							_ = (*recOk).FetchAdd(1)
+						}
+					}
+				}
+				res.1.Close()
+			}
+			wgRec.Done()
+		}
+		rw += 1
+	}
+	wgRec.Wait()
+	t.Equal((*recOk).Load(), workers, "all 16 post-chaos recovery SOCKS5 tunnels must succeed")
+	Println("[chaos] breeze/daemon chaos=${chaosWorkers} malformed/abrupt, recovery=${(*recOk).Load()}/${workers}")
+}
