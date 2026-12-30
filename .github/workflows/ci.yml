@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.22.0-rc.1"
+  LIN_VERSION: "0.22.0-rc.2"
 
 jobs:
   check:
@@ -85,6 +85,11 @@ jobs:
               Pop-Location
             }
           }
+
+      - name: Static --no-libc daemon build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          (cd crates/daemon && lin build --target x86_64-linux --no-libc --opt speed -o "${RUNNER_TEMP}/breeze-daemon" . && rm -f "${RUNNER_TEMP}/breeze-daemon")
 
       - name: OSS release policy gate (Unix)
         if: runner.os != 'Windows'
