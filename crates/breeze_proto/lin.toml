@@ -1,7 +1,7 @@
 [package]
 name = "breeze_proto"
 version = "0.1.0"
-lin = ">=0.22.0-rc.1"
+lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin breeze-mux v1 TCP protocol kernel: hybrid X25519 + ML-KEM-768 handshake, 0-RTT STEKS tickets, 64-shard replay filter, 10-byte Framed-Mux, and 1:1 Direct-Splice TLS 1.3 scanner."
 description_zh = "纯 Lin 实现的 breeze-mux v1 TCP 协议内核：混合 X25519 + ML-KEM-768 握手、0-RTT STEKS 票据、64 分片防重放、10 字节 Framed-Mux 与 1:1 Direct-Splice TLS 1.3 扫描器。"

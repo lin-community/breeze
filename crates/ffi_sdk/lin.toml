@@ -1,7 +1,7 @@
 [package]
 name = "ffi_sdk"
 version = "0.1.0"
-lin = ">=0.22.0-rc.1"
+lin = ">=0.22.0"
 entry = "src"
 description = "C ABI FFI SDK (@Export + @ReprC + @NoGC) for breeze wire codecs, routing, replay protection, and SS2022 UDP."
 description_zh = "breeze C ABI FFI SDK（@Export + @ReprC + @NoGC）：线格式编解码、路由引擎、防重放缓存与 SS2022 UDP。"

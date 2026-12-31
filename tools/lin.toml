@@ -1,7 +1,7 @@
 [package]
 name = "oss_gate"
 version = "0.1.0"
-lin = ">=0.22.0-rc.1"
+lin = ">=0.22.0"
 entry = "src"
 description = "Zero-dependency OSS hygiene and policy gate CLI for breeze."
 description_zh = "面向 breeze（清风）的零依赖开源卫生与规范门禁 CLI 工具。"
