@@ -79,7 +79,7 @@ docker run --rm breeze:local version
 ### 运行测试、Sanitizer 与开源门禁
 
 ```sh
-for crate in tools crates/wire crates/router crates/breeze_proto crates/daemon crates/ffi_sdk; do
+for crate in tools crates/wire crates/router crates/breeze_proto crates/daemon crates/ffi_sdk crates/vpn; do
   (cd "$crate" && lin fetch . && lin fmt --check . && lin check --deny-warnings --include-tests . && lin test --no-cache --opt speed . && lin test --no-cache --race .)
 done
 for crate in crates/breeze_proto crates/daemon crates/ffi_sdk; do

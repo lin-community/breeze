@@ -118,11 +118,15 @@ fun IsPureCrateFile(relPath: String) -> Bool {
 	if relPath.StartsWith("crates/breeze_proto/") {
 		return true
 	}
+	if relPath.StartsWith("crates/vpn/") {
+		return true
+	}
 	relPath.StartsWith("crates/daemon/")
 }
 
 fun IsAllowedOssCrateName(name: String) -> Bool {
-	name == "wire" || name == "router" || name == "breeze_proto" || name == "daemon" || name == "ffi_sdk"
+	name == "wire" || name == "router" || name == "breeze_proto" || name == "daemon" ||
+		name == "ffi_sdk" || name == "vpn"
 }
 
 fun IsTestSource(relPath: String, data: Slice[U8], testDirective: Slice[U8]) -> Bool {

@@ -34,12 +34,15 @@ fun TestCleanTreePassesDevAndRelease(t: ^testing.Test) {
 
 	t.AssertOk(fs.EnsureDir(root + "/crates/wire/src"))
 	t.AssertOk(fs.EnsureDir(root + "/crates/router/src"))
+	t.AssertOk(fs.EnsureDir(root + "/crates/vpn/src"))
 	t.AssertOk(fs.EnsureDir(root + "/.git"))
 	t.AssertOk(fs.EnsureDir(root + "/.lin"))
 
 	WriteFileText(t, root + "/README.md", "# clean repo\n")
 	WriteFileText(t, root + "/crates/wire/lin.toml", #"[package]\#nname = "wire"\#n"#)
 	WriteFileText(t, root + "/crates/wire/src/wire.lin", "pub fun Ok() -> Bool { true }\n")
+	WriteFileText(t, root + "/crates/vpn/lin.toml", #"[package]\#nname = "breeze_vpn"\#n"#)
+	WriteFileText(t, root + "/crates/vpn/src/vpn.lin", "pub fun VpnOk() -> Bool { true }\n")
 	// Test file in pure crate may reference FFI/extern helpers.
 	WriteFileText(t, root + "/crates/wire/src/wire_test.lin", "import " + "std." + "ffi\n")
 	// Comment in non-test pure crate mentioning FFI is ignored.
@@ -108,12 +111,14 @@ fun TestDetectsFfiInPureCratesOnlyForNonTest(t: ^testing.Test) {
 	t.AssertOk(fs.EnsureDir(root + "/crates/wire/src"))
 	t.AssertOk(fs.EnsureDir(root + "/crates/router/src"))
 	t.AssertOk(fs.EnsureDir(root + "/crates/daemon/src"))
+	t.AssertOk(fs.EnsureDir(root + "/crates/vpn/src"))
 	t.AssertOk(fs.EnsureDir(root + "/tools/src"))
 
 	WriteFileText(t, root + "/crates/wire/src/a.lin", "import " + "std." + "ffi\n")
 	WriteFileText(t, root + "/crates/router/src/b.lin", "import " + "core." + "ffi\n")
 	WriteFileText(t, root + "/crates/daemon/src/c.lin", "@" + #"Extern("foo")\#nfun F()\#n"#)
 	WriteFileText(t, root + "/crates/daemon/src/d.lin", "@" + #"Link("c")\#n"#)
+	WriteFileText(t, root + "/crates/vpn/src/e.lin", "import " + "std." + "ffi\n")
 	// Guarded by BuildTarget.IS_TEST should be skipped.
 	WriteFileText(
 		t,
@@ -124,11 +129,12 @@ fun TestDetectsFfiInPureCratesOnlyForNonTest(t: ^testing.Test) {
 	WriteFileText(t, root + "/tools/src/tool.lin", "import " + "std." + "ffi\n")
 
 	let report = t.AssertOk(ScanRoot(root, false))
-	t.Equal(report.violations.Len(), 4)
+	t.Equal(report.violations.Len(), 5)
 	t.Assert(HasViolation(report.violations, "ffi-std"))
 	t.Assert(HasViolation(report.violations, "ffi-core"))
 	t.Assert(HasViolation(report.violations, "attr-extern"))
 	t.Assert(HasViolation(report.violations, "attr-link"))
+	t.Assert(HasViolation(report.violations, "crates/vpn/src/e.lin"))
 }
 
 @Test

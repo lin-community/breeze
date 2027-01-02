@@ -48,12 +48,12 @@ jobs:
       - name: Verify toolchain
         run: lin --version
 
-      - name: Fetch, format, check, and test all 6 crates (Unix)
+      - name: Fetch, format, check, and test all 7 crates (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          for crate in tools crates/wire crates/router crates/breeze_proto crates/daemon crates/ffi_sdk; do
+          for crate in tools crates/wire crates/router crates/breeze_proto crates/daemon crates/ffi_sdk crates/vpn; do
             echo "=== ${crate} ==="
             (
               cd "${crate}"
@@ -71,12 +71,12 @@ jobs:
             )
           done
 
-      - name: Fetch, format, check, and test all 6 crates (Windows)
+      - name: Fetch, format, check, and test all 7 crates (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $crates = @("tools", "crates/wire", "crates/router", "crates/breeze_proto", "crates/daemon", "crates/ffi_sdk")
+          $crates = @("tools", "crates/wire", "crates/router", "crates/breeze_proto", "crates/daemon", "crates/ffi_sdk", "crates/vpn")
           foreach ($crate in $crates) {
             Write-Host "=== $crate ==="
             Push-Location $crate
