@@ -2,15 +2,15 @@
 
 [English README](README.md)
 
-源自森林宇宙（`Lin` → `grove` → `arbor` → `acorn` → **`breeze`**）的纯 Lin（`>= 0.22.0-rc.1`）模块化多协议代理与中继套件——具备极致紧凑的原生二进制体积（Linux ARM64 strip 后 `5.42–6.12 MiB`，macOS ARM64 strip 后 `6.03–6.82 MiB`）、硬件加速 `std.crypto` AEAD（`17–21 Gbps`）、内核零拷贝 `SpliceTo` 与批量收发 I/O、原生内置后量子 **`breeze-mux`** Framed-Mux 传输协议、可选后量子 TLS 1.3、`LIN_MEMLIMIT` 内存封顶、原生 `SIGINT`/`SIGTERM` 优雅停机，以及面向 C/C++、Go、Android、iOS 和 HarmonyOS 的 C99 FFI SDK（`@Export` + `@ReprC` + `@NoGC`）。
+源自森林宇宙（`Lin` → `grove` → `arbor` → `acorn` → **`breeze`**）的纯 Lin（`>= 0.22.0`）模块化多协议代理与中继套件——具备极致紧凑的原生二进制体积（Linux ARM64 strip 后 `5.42–6.12 MiB`，Linux x86_64 `--no-libc` 静态 ELF64 `5.7 MiB`，macOS ARM64 strip 后 `6.03–7.32 MiB`）、硬件加速 `std.crypto` AEAD（`17–21 Gbps`）、内核零拷贝 `SpliceTo` 与批量收发 I/O、原生内置后量子 **`breeze-mux`** Framed-Mux 传输协议、可选后量子 TLS 1.3、`LIN_MEMLIMIT` 内存封顶、原生 `SIGINT`/`SIGTERM` 优雅停机，以及面向 C/C++、Go、Android、iOS 和 HarmonyOS 的 C99 FFI SDK（`@Export` + `@ReprC` + `@NoGC`）。
 
 ## 仓库结构
 
 | Crate | 说明 | 纯 Lin |
 | :--- | :--- | :---: |
-| [`crates/wire/`](crates/wire/) | 零 OS 依赖线格式编解码内核：SOCKS5（TCP/UDP，RFC 1928/1929）、HTTP CONNECT、Shadowsocks 2022（`2022-blake3-*` TCP/UDP + SIP023 EIH，`blake3@0.1.3` NEON 加速）、Trojan（TCP/UDP）、防重放缓存 | 是 |
-| [`crates/router/`](crates/router/) | 规则路由引擎：零分配压缩反转字节基数树 `DomainByteTree`（`exact`/`suffix`）+ `keyword`/`regex`、CIDR 最长前缀匹配（`ip-trie@0.1.2`）、GeoIP MMDB（`mmdb@0.1.3`）、双栈 SSRF 私网防护 | 是 |
-| [`crates/breeze_proto/`](crates/breeze_proto/) | Breeze 原生后量子 Framed-Mux 协议内核（`breeze-mux` v1）：混合 `X25519 + ML-KEM-768` PQ-PFS 握手（`pqc@0.2.2`）、0-RTT STEKS 票据恢复、64 分片防重放、零分配 `SealRecordInto`/`OpenRecordInto`、10 字节 Framed-Mux 流控与 Direct-Splice TLS 1.3 记录扫描器 | 是 |
+| [`crates/wire/`](crates/wire/) | 零 OS 依赖线格式编解码内核：SOCKS5（TCP/UDP，RFC 1928/1929）、HTTP CONNECT、Shadowsocks 2022（`2022-blake3-*` TCP/UDP + SIP023 EIH，`blake3@0.1.8` NEON 加速 + `std.crypto`）、Trojan（TCP/UDP）、防重放缓存 | 是 |
+| [`crates/router/`](crates/router/) | 规则路由引擎：零分配压缩反转字节基数树 `DomainByteTree`（`exact`/`suffix`）+ `keyword`/`regex`、CIDR 最长前缀匹配（`ip-trie@0.1.4`）、GeoIP MMDB（`mmdb@0.1.5`）、双栈 SSRF 私网防护 | 是 |
+| [`crates/breeze_proto/`](crates/breeze_proto/) | Breeze 原生后量子 Framed-Mux 协议内核（`breeze-mux` v1）：混合 `X25519 + ML-KEM-768` PQ-PFS 握手（`pqc@0.2.6`）、0-RTT STEKS 票据恢复、64 分片防重放、零分配 `SealRecordInto`/`OpenRecordInto`、10 字节 Framed-Mux 流控与 Direct-Splice TLS 1.3 记录扫描器 | 是 |
 | [`crates/daemon/`](crates/daemon/) | 统一多协议代理守护进程（`breeze`：`serve` / `client` / `inspect` / `version`），支持 `LIN_MEMLIMIT` 软上限、原生 `SIGINT`/`SIGTERM` 优雅停机与 JSON / TOML / YAML 配置 | 是 |
 | [`crates/ffi_sdk/`](crates/ffi_sdk/) | C99 ABI SDK（`include/breeze.h`），通过线程安全的代际句柄导出编解码、SSRF 防护、路由引擎、防重放缓存与 SS2022 UDP | C ABI (`@Export`) |
 | [`tools/`](tools/) | 零依赖开源卫生与发布规范门禁 CLI（`oss_gate`） | 是 |
@@ -20,17 +20,17 @@
 - **入站（Inbounds）**：
   - **SOCKS5**：TCP `CONNECT` + UDP `ASSOCIATE`（无认证与 RFC 1929 用户名密码认证）
   - **HTTP CONNECT**：无认证与 HTTP Basic 认证
-  - **Mixed**：基于 `smart-socket@0.2.5` 的单端口自动识别（`SOCKS5` + `HTTP CONNECT`）
+  - **Mixed**：基于 `smart-socket@0.2.9` 的单端口自动识别（`SOCKS5` + `HTTP CONNECT`）
   - **Shadowsocks 2022**：`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`（TCP 采用硬件加速 `std.crypto` `AesGcm.SealInto`/`OpenInto` + 65,520 B 对齐分块，UDP 采用 `RecvFromBatch`/`SendToBatch`，支持 SIP023 EIH）
   - **Trojan**：基于 TLS 1.3 的 TCP + UDP 隧道，预计算 SHA-224 鉴权表与缓存 TLS 配置，支持可选 SNI 分流回落（Fallback）
   - **`breeze-mux`**：Breeze 原生后量子 Framed-Mux 协议——混合 `X25519 + ML-KEM-768` PQ-PFS 密钥协商、0-RTT STEKS 票据恢复、64 分片防重放、单连接多路复用池化流（亚毫秒级 TTFB）、64 KiB 合并 AEAD 帧批写与 O(1) 接收队列
 - **出站（Outbounds）**：`direct`、`block`、`socks5`、`http`、`ss2022`、`trojan`、`breeze-mux`
 - **传输叠加层（Transports）**：
   - **Raw TCP**：内核零拷贝 `TcpStream.SpliceTo`、分散聚集写 `WriteAllVectored`、64 KiB 池化零抖动缓冲与优雅半关闭（`CloseWrite`）
-  - **TLS 1.3**（`tls@0.5.2`）：`TakeRawHandoff()` 读写分离硬件加速 `std.crypto` AEAD（零单帧堆分配、4×16 KiB 记录合并写出）、ECDSA P-256 与 Ed25519 证书、可选后量子 `X25519MLKEM768`（默认 `enable_pq: false` 优先低延迟 `X25519`）、`ClientHelloProfile` 指纹定制与 SNI `.Fallback`
-  - **WebSocket**（`ws@0.5.3`）：自定义 Upgrade Header + 0-RTT Early-Data
-  - **全双工 HTTP/2**（`grpc@0.2.5` `H2RawStream`）：基于 RFC 9113 的真正并发双向流式传输（`DATA` 帧 + 连接/流级 `WINDOW_UPDATE` 流控 + `END_STREAM` 半关闭）
-  - **Smux v1/v2**（`smux@0.1.2`）：单连接多路复用双向流
+  - **TLS 1.3**（`tls@0.5.4`）：`TakeRawHandoff()` 读写分离硬件加速 `std.crypto` AEAD（零单帧堆分配、4×16 KiB 记录合并写出）、ECDSA P-256 与 Ed25519 证书、可选后量子 `X25519MLKEM768`（默认 `enable_pq: false` 优先低延迟 `X25519`）、`ClientHelloProfile` 指纹定制与 SNI `.Fallback`
+  - **WebSocket**（`ws@0.5.6`）：自定义 Upgrade Header + 0-RTT Early-Data
+  - **全双工 HTTP/2**（`grpc@0.2.10` `H2RawStream`）：基于 RFC 9113 的真正并发双向流式传输（`DATA` 帧 + 连接/流级 `WINDOW_UPDATE` 流控 + `END_STREAM` 半关闭）
+  - **Smux v1/v2**（`smux@0.1.4`）：单连接多路复用双向流
 - **运行时工程加固**：
   - **内存封顶**：通过 `std.runtime.SetMemoryLimit` 支持 `LIN_MEMLIMIT` 环境变量、`limits.memory_limit_mb` 配置及 `64 MiB` 默认软上限，配合连接级缓冲高水位回缩与关闭释放
   - **优雅停机**：通过 `std.os.ShutdownSignal()` 原生监听 `SIGINT`/`SIGTERM`，按 `limits.drain_timeout_ms` 优雅排空活跃连接
@@ -39,7 +39,7 @@
 
 ### 环境要求
 
-安装 **Lin `0.22.0-rc.1`** 或更新版本：
+安装 **Lin `0.22.0`** 或更新版本：
 
 ```sh
 curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
@@ -65,22 +65,35 @@ lin build . --opt speed --strip -o breeze
 cd crates/daemon
 lin build . --target aarch64-linux --opt speed --strip --cpu armv8.2-a-crypto -o breeze
 
+# 零 libc 静态 Linux x86_64 ELF64 二进制（Lin 0.22.0 GA 实测 5.7 MiB）
+lin build . --target x86_64-linux --no-libc --opt speed -o breeze-linux-x64
+
 # 或直接通过多阶段 Dockerfile 构建容器镜像：
 docker build --platform linux/arm64 -t breeze:local .
 docker run --rm breeze:local version
 ```
 
-> **关于 `--no-libc` 的说明**：在 `Lin 0.22.0-rc.1` 中，Linux 运行时（`native_linux_sys.lin`）已实现并 `@Export` 了 `pipe2`/`splice`/`sendfile`/`sendmmsg`/`recvmmsg`，待上游编译器 `BE003` 白名单补全（[`linlang-dev/lin#165`](https://github.com/linlang-dev/lin/issues/165)）后即可直接恢复 `--no-libc` + `FROM scratch` 零 `libc` 静态 ELF64 构建。
+> **关于 `--no-libc` 的说明**：已在 `Lin 0.22.0` GA 实测验证（`lin build --target x86_64-linux --no-libc --opt speed` 直接产出 `5.7 MiB` 零 `libc` 静态 ELF64 二进制）。
 
-### 运行测试与开源门禁
+### 运行测试、Sanitizer 与开源门禁
 
 ```sh
 for crate in tools crates/wire crates/router crates/breeze_proto crates/daemon crates/ffi_sdk; do
-  (cd "$crate" && lin fetch . && lin fmt --check . && lin check --deny-warnings --include-tests . && lin test --no-cache --race .)
+  (cd "$crate" && lin fetch . && lin fmt --check . && lin check --deny-warnings --include-tests . && lin test --no-cache --opt speed . && lin test --no-cache --race .)
+done
+for crate in crates/breeze_proto crates/daemon crates/ffi_sdk; do
+  (cd "$crate" && lin test --no-cache --ubsan .)
 done
 
 (cd tools && lin run . -- --release-oss ..)
 ```
+
+### Lin 0.22.0 GA 定时回环压测与混沌验证
+
+在 `aarch64-macos` 回环下针对编译后的 `breeze` 守护进程（`--opt speed --strip`，`7.32 MiB`，`limits.memory_limit_mb = 64`）连续运行 `65.38s` 多协议并发负载（4 线程 SOCKS5 `128 × 4 KiB` 双向帧/隧道 + 2 线程 HTTP CONNECT `64 × 2 KiB` 双向帧/隧道 + 并发畸形报文混沌探测）：
+
+- **隧道与校验帧**：`6,867` 条隧道（SOCKS5 `4,320` + HTTP CONNECT `2,547`），**`715,968` 帧全量双向回显校验通过（`4,956.75 MiB`，`75.81 MiB/s`）**，**`0` 错误**，吸收 `785` 次混沌探针。
+- **内存封顶与停机**：RSS `起始 4.38 MiB` / **`峰值 28.95 MiB`** / `结束 28.95 MiB`（低于 `64 MiB` 软上限），压测后恢复验证 `16/16`，`SIGTERM` 优雅退出耗时 **`4.19 ms`**（`exit 0`）。*（未在本机执行 24h `x86_64-linux` 生产长稳压测。）*
 
 ## C99 FFI SDK（`crates/ffi_sdk`）快速上手
 

@@ -1,0 +1,374 @@
+// HTTP CONNECT, SS2022, Trojan outbound dialers and SSRF-checked TCP/UDP helpers.
+
+import router
+import std.crypto as scrypto
+import std.io
+import std.net
+import std.time
+import wire
+
+def OutboundRegistry {
+	fun DialHttpConnect(
+		self,
+		ob: OutboundConfig,
+		target: wire.TargetAddr,
+		initialPayload: Slice[U8],
+	) -> RelayStream ! io.IoError {
+		let stream = try self.DialProxyTransport(ob, b"")
+		stream.SetReadTimeoutMs(self.limits.handshakeTimeoutMs)
+		stream.SetWriteTimeoutMs(self.limits.handshakeTimeoutMs)
+
+		let authOpt: ?wire.BasicCredentials = if ob.username.Len() > 0 {
+			.Some(wire.BasicCredentials{ username: ob.username; password: ob.password })
+		} else {
+			.None
+		}
+		let emptyHdrs: List[wire.HttpHeader] = []
+		let reqBytes = match wire.BuildHttpConnectRequest(target, authOpt, emptyHdrs.AsSlice()) {
+			.Ok(b) => b
+			.Err(e) => {
+				stream.Close()
+				return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+			}
+		}
+		if let .Err(e) = stream.WriteAll(reqBytes.AsSlice()) {
+			stream.Close()
+			return .Err(e)
+		}
+
+		// Read until \r\n\r\n (bounded by HTTP_DEFAULT_MAX_HEADER_BYTES).
+		let respBuf = List[U8].WithCapacity(512)
+		var parsedResp: ?wire.HttpConnectResponse = .None
+		for respBuf.Len() < wire.HTTP_DEFAULT_MAX_HEADER_BYTES {
+			let n = match stream.Read(respBuf, 1024) {
+				.Ok(k) => k
+				.Err(e) => {
+					stream.Close()
+					return .Err(e)
+				}
+			}
+			if n == 0 {
+				stream.Close()
+				return .Err(io.IoError.New(.UnexpectedEof, "http outbound: EOF during CONNECT response"))
+			}
+			match wire.ParseHttpConnectResponse(respBuf.AsSlice(), wire.HTTP_DEFAULT_MAX_HEADER_BYTES) {
+				.Ok(r) => {
+					parsedResp = .Some(r)
+					break
+				}
+				.Err(e) => {
+					if e.Is(.Truncated) {
+						continue
+					}
+					stream.Close()
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+			}
+		}
+		let resp = match parsedResp {
+			.Some(r) => r
+			.None => {
+				stream.Close()
+				return .Err(io.IoError.New(.Other, "http outbound: oversized CONNECT response header"))
+			}
+		}
+		if resp.statusCode < 200u16 || resp.statusCode >= 300u16 {
+			stream.Close()
+			return .Err(io.IoError.New(
+				.ConnectionRefused,
+				"http outbound: CONNECT rejected with status " + resp.statusCode.ToString(),
+			))
+		}
+		let tail = if resp.headerLen < respBuf.Len() {
+			CloneSliceU8(respBuf.AsSlice()[resp.headerLen..respBuf.Len()])
+		} else {
+			let empty: List[U8] = []
+			empty
+		}
+		let outStream = stream.WithPrefix(tail)
+		if initialPayload.Len() > 0 {
+			if let .Err(e) = outStream.WriteAll(initialPayload) {
+				outStream.Close()
+				return .Err(e)
+			}
+		}
+		.Ok(outStream)
+	}
+
+	fun DialSs2022(
+		self,
+		ob: OutboundConfig,
+		target: wire.TargetAddr,
+		initialPayload: Slice[U8],
+	) -> RelayStream ! io.IoError {
+		let pre = match self.ss2022Keys.Get(ob.tag) {
+			.Some(k) => k
+			.None => {
+				let method = match wire.Ss2022Method.FromName(ob.method) {
+					.Ok(m) => m
+					.Err(e) => return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+				}
+				let pskChain = match ParseSs2022PskChain(ob.psk, method.KeyLen()) {
+					.Ok(p) => p
+					.Err(e) => return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+				}
+				PrecomputedSs2022Outbound{ method: method; eihKeys: pskChain.0; leafPsk: pskChain.1 }
+			}
+		}
+		let method = pre.method
+		let eihKeys = pre.eihKeys
+		let leafPsk = pre.leafPsk
+
+		let reqSalt = match wire.GenerateSs2022Salt(method) {
+			.Ok(s) => s
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		let padding = match wire.GenerateSs2022Padding(16, 64) {
+			.Ok(p) => p
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		let nowSec = NowUnixSeconds()
+		let reqPrefix = match wire.EncodeSs2022TcpRequest(
+			method,
+			leafPsk.AsSlice(),
+			eihKeys.AsSlice(),
+			reqSalt.AsSlice(),
+			nowSec as U64,
+			target,
+			padding.AsSlice(),
+			initialPayload,
+		) {
+			.Ok(b) => b
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+
+		// Initialize write-side AEAD cipher & nonce (advanced past fixed header [0] and var header [1] -> starts at 2).
+		let subkey = match wire.DeriveSs2022SessionSubkey(leafPsk.AsSlice(), reqSalt.AsSlice()) {
+			.Ok(k) => k
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		let writeAead = match wire.Ss2022Aead.New(method, subkey.AsSlice()) {
+			.Ok(a) => a
+			.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		scrypto.Zeroize(subkey.AsSlice())
+		var writeNonce = wire.NonceCounter.New()
+		_ = writeNonce.Increment()
+		_ = writeNonce.Increment()
+
+		let transport = try self.DialProxyTransport(ob, reqPrefix.AsSlice())
+		.Ok(NewSs2022ClientStream(transport, method, leafPsk, reqSalt, writeAead, writeNonce))
+	}
+
+	fun DialTrojan(
+		self,
+		ob: OutboundConfig,
+		target: wire.TargetAddr,
+		initialPayload: Slice[U8],
+	) -> RelayStream ! io.IoError {
+		let hash = match self.trojanHashes.Get(ob.tag) {
+			.Some(h) => h
+			.None => wire.TrojanHashPassword(ob.password)
+		}
+		let hdr = List[U8].WithCapacity(128 + initialPayload.Len())
+		if let .Err(e) = wire.EncodeTrojanRequestHeader(hdr, hash, wire.TROJAN_CMD_CONNECT, target) {
+			return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		if initialPayload.Len() > 0 {
+			hdr.AppendSlice(initialPayload)
+		}
+		// Pass Trojan header + initialPayload as earlyData so WS transport with maxEarlyData > 0
+		// embeds it in the 0-RTT Upgrade header while raw/H2/smux writes it immediately.
+		self.DialProxyTransport(ob, hdr.AsSlice())
+	}
+}
+
+/// Resolves a proxy server `host:port` to a `net.SocketAddr` for outbound UDP relay.
+fun ResolveHostPortUdp(host: String, port: U16) -> net.SocketAddr ! io.IoError {
+	match net.IpAddr.Parse(host) {
+		.Some(ip) => return .Ok(net.SocketAddr.New(ip, port))
+		.None => {}
+	}
+	let addrs = match net.Resolve(host) {
+		.Ok(xs) => xs
+		.Err(e) => {
+			if AsciiLowerString(host) == "localhost" {
+				let lb: List[net.IpAddr] = [net.IpAddr.LocalhostV4()]
+				lb
+			} else {
+				return .Err(e)
+			}
+		}
+	}
+	if addrs.Len() == 0 {
+		return .Err(io.IoError.New(.Other, "udp dial: no IP resolved for " + host))
+	}
+	.Ok(net.SocketAddr.New(addrs[0], port))
+}
+
+/// Resolves the upstream SOCKS5 `UDP ASSOCIATE` reply `BND.ADDR:BND.PORT`, substituting `serverHost`
+/// when the server advertises an unspecified address (`0.0.0.0` or `::`).
+fun ResolveSocks5UdpRelayAddr(bindAddr: wire.TargetAddr, serverHost: String) -> net.SocketAddr ! io.IoError {
+	if bindAddr.port == 0u16 {
+		return .Err(io.IoError.New(.InvalidInput, "socks5 outbound: server returned zero UDP relay port"))
+	}
+	match bindAddr.host {
+		.Ipv4(octs) => {
+			let isZero = octs[0] == 0u8 && octs[1] == 0u8 && octs[2] == 0u8 && octs[3] == 0u8
+			if !isZero {
+				if let .Some(ip) = net.IpAddr.Parse(bindAddr.HostString()) {
+					return .Ok(net.SocketAddr.New(ip, bindAddr.port))
+				}
+			}
+		}
+		.Ipv6(octs) => {
+			var allZero = true
+			var i: I64 = 0
+			for i < 16 {
+				if octs[i] != 0u8 {
+					allZero = false
+					break
+				}
+				i += 1
+			}
+			if !allZero {
+				if let .Some(ip) = net.IpAddr.Parse(bindAddr.HostString()) {
+					return .Ok(net.SocketAddr.New(ip, bindAddr.port))
+				}
+			}
+		}
+		.Domain(dom) => {
+			if dom.Len() > 0 {
+				if let .Ok(sa) = ResolveHostPortUdp(dom, bindAddr.port) {
+					return .Ok(sa)
+				}
+			}
+		}
+	}
+	ResolveHostPortUdp(serverHost, bindAddr.port)
+}
+
+/// Dials `host:port` over TCP (used for connecting to configured proxy servers / fallback backends).
+pub fun DialTcpHostPort(host: String, port: U16, timeoutMs: I64) -> net.TcpStream ! io.IoError {
+	let opts = net.ConnectConfig{
+		timeout: if timeoutMs > 0 {
+			time.Duration.FromMillis(timeoutMs)
+		} else {
+			time.Duration.FromSeconds(10)
+		}
+		noDelay: true
+		keepAlive: false
+	}
+	match net.IpAddr.Parse(host) {
+		.Some(ip) => {
+			return net.TcpStream.ConnectWith(net.SocketAddr.New(ip, port), opts)
+		}
+		.None => {}
+	}
+	let addrs = match net.Resolve(host) {
+		.Ok(xs) => xs
+		.Err(e) => {
+			if AsciiLowerString(host) == "localhost" {
+				let lb: List[net.IpAddr] = [net.IpAddr.LocalhostV4()]
+				lb
+			} else {
+				return .Err(e)
+			}
+		}
+	}
+	if addrs.Len() == 0 {
+		return .Err(io.IoError.New(.Other, "dial: no IP resolved for " + host))
+	}
+	var lastErr = io.IoError.New(.ConnectionRefused, "dial failed")
+	for ip in addrs {
+		match net.TcpStream.ConnectWith(net.SocketAddr.New(ip, port), opts) {
+			.Ok(s) => return .Ok(s)
+			.Err(e) => {
+				lastErr = e
+			}
+		}
+	}
+	.Err(lastErr)
+}
+
+/// Dials `target` directly over TCP while strictly enforcing `router.SsrfGuard` on every IP.
+pub fun DialTargetDirectWithSsrf(
+	target: wire.TargetAddr,
+	guard: router.SsrfGuard,
+	timeoutMs: I64,
+) -> net.TcpStream ! io.IoError {
+	let opts = net.ConnectConfig{
+		timeout: if timeoutMs > 0 {
+			time.Duration.FromMillis(timeoutMs)
+		} else {
+			time.Duration.FromSeconds(10)
+		}
+		noDelay: true
+		keepAlive: false
+	}
+	match target.host {
+		.Ipv4(_) => {
+			let hostStr = target.HostString()
+			match guard.ValidateIpStr(hostStr) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(io.IoError.New(.PermissionDenied, e.ToString()))
+			}
+			let ip = match net.IpAddr.Parse(hostStr) {
+				.Some(a) => a
+				.None => return .Err(io.IoError.New(.InvalidInput, "direct: invalid IPv4: " + hostStr))
+			}
+			net.TcpStream.ConnectWith(net.SocketAddr.New(ip, target.port), opts)
+		}
+		.Ipv6(_) => {
+			let hostStr = target.HostString()
+			match guard.ValidateIpStr(hostStr) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(io.IoError.New(.PermissionDenied, e.ToString()))
+			}
+			let ip = match net.IpAddr.Parse(hostStr) {
+				.Some(a) => a
+				.None => return .Err(io.IoError.New(.InvalidInput, "direct: invalid IPv6: " + hostStr))
+			}
+			net.TcpStream.ConnectWith(net.SocketAddr.New(ip, target.port), opts)
+		}
+		.Domain(dom) => {
+			let addrs = match net.Resolve(dom) {
+				.Ok(xs) => xs
+				.Err(e) => {
+					if AsciiLowerString(dom) == "localhost" {
+						let lb: List[net.IpAddr] = [net.IpAddr.LocalhostV4()]
+						lb
+					} else {
+						return .Err(e)
+					}
+				}
+			}
+			if addrs.Len() == 0 {
+				return .Err(io.IoError.New(.Other, "direct: no IP resolved for " + dom))
+			}
+			var allowedCount: I64 = 0
+			var lastErr = io.IoError.New(.PermissionDenied, "direct: all resolved IPs blocked by SSRF guard")
+			for ip in addrs {
+				match guard.ValidateIpStr(ip.ToString()) {
+					.Ok(_) => {
+						allowedCount += 1
+						match net.TcpStream.ConnectWith(net.SocketAddr.New(ip, target.port), opts) {
+							.Ok(s) => return .Ok(s)
+							.Err(e) => {
+								lastErr = e
+							}
+						}
+					}
+					.Err(e) => {
+						if allowedCount == 0 {
+							lastErr = io.IoError.New(.PermissionDenied, e.ToString())
+						}
+					}
+				}
+			}
+			.Err(lastErr)
+		}
+	}
+}
+
+// ============================================================================

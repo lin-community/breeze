@@ -1,0 +1,222 @@
+// Core relay/inbound JSON config parsing and validation.
+
+import std.json
+import wire
+
+fun ParseConfigFromJsonValue(root: json.Value) -> RelayConfig ! ConfigError {
+	match root {
+		.Obj(_) => {}
+		_ => return .Err(ConfigError.New("config: top-level document must be an object/table"))
+	}
+
+	var cfg = RelayConfig{}
+	if let .Some(lvl) = root.GetStr("log_level") {
+		let lower = AsciiLowerString(lvl)
+		if lower != "error" && lower != "warn" && lower != "info" && lower != "debug" {
+			return .Err(ConfigError.New("config: invalid log_level: " + lvl))
+		}
+		cfg.logLevel = lower
+	}
+
+	if let .Some(inArr) = root.GetArr("inbounds") {
+		let seenTags: Map[String, Bool] = [:]
+		var idx: I64 = 0
+		for item in inArr {
+			let ib = try ParseInboundConfig(item, idx)
+			if seenTags.Has(ib.tag) {
+				return .Err(ConfigError.New("config: duplicate inbound tag: " + ib.tag))
+			}
+			seenTags.Set(ib.tag, true)
+			cfg.inbounds.Push(ib)
+			idx += 1
+		}
+	}
+
+	let outTags: Map[String, Bool] = [:]
+	if let .Some(outArr) = root.GetArr("outbounds") {
+		var idx: I64 = 0
+		for item in outArr {
+			let ob = try ParseOutboundConfig(item, idx)
+			if outTags.Has(ob.tag) {
+				return .Err(ConfigError.New("config: duplicate outbound tag: " + ob.tag))
+			}
+			outTags.Set(ob.tag, true)
+			cfg.outbounds.Push(ob)
+			idx += 1
+		}
+	}
+
+	if cfg.outbounds.Len() == 0 {
+		let defaultDirect = OutboundConfig{ tag: "direct"; kind: "direct" }
+		cfg.outbounds.Push(defaultDirect)
+		outTags.Set("direct", true)
+	}
+
+	if let .Some(routingVal) = root.Get("routing") {
+		cfg.routing = try ParseRoutingConfig(routingVal)
+	} else {
+		cfg.routing.defaultOutbound = cfg.outbounds[0].tag
+	}
+
+	if let .Some(limitsVal) = root.Get("limits") {
+		cfg.limits = try ParseLimitsConfig(limitsVal)
+	}
+
+	try ValidateRelayConfig(cfg, outTags)
+	.Ok(cfg)
+}
+
+fun ValidateRelayConfig(cfg: RelayConfig, outTags: Map[String, Bool]) -> Unit ! ConfigError {
+	if cfg.limits.handshakeTimeoutMs <= 0 || cfg.limits.dialTimeoutMs <= 0 ||
+			cfg.limits.idleTimeoutMs <= 0 || cfg.limits.udpIdleTimeoutMs <= 0 {
+		return .Err(ConfigError.New("config: timeouts must be positive"))
+	}
+	if cfg.limits.maxConns <= 0 || cfg.limits.maxUdpSessions <= 0 {
+		return .Err(ConfigError.New("config: max_conns and max_udp_sessions must be positive"))
+	}
+	if cfg.limits.memoryLimitMb < 0 || cfg.limits.drainTimeoutMs < 0 {
+		return .Err(ConfigError.New("config: memory_limit_mb and drain_timeout_ms must be non-negative"))
+	}
+
+	// Validate default outbound reference (allow built-in "direct" / "block" or any declared tag).
+	let defLower = AsciiLowerString(cfg.routing.defaultOutbound)
+	if defLower != "direct" && defLower != "block" && defLower != "reject" &&
+			!outTags.Has(cfg.routing.defaultOutbound) {
+		return .Err(ConfigError.New("config: unknown default_outbound tag: " + cfg.routing.defaultOutbound))
+	}
+
+	for r in cfg.routing.rules {
+		let rl = AsciiLowerString(r.outbound)
+		if rl != "direct" && rl != "block" && rl != "reject" && !outTags.Has(r.outbound) {
+			return .Err(ConfigError.New("config: routing rule references unknown outbound: " + r.outbound))
+		}
+	}
+
+	for ib in cfg.inbounds {
+		if ib.outbound.Len() > 0 {
+			let ol = AsciiLowerString(ib.outbound)
+			if ol != "direct" && ol != "block" && ol != "reject" && !outTags.Has(ib.outbound) {
+				return .Err(ConfigError.New("config: inbound " + ib.tag + " references unknown outbound: " + ib.outbound))
+			}
+		}
+	}
+
+	// Ensure router compiles cleanly.
+	_ = try cfg.BuildRouter()
+	.Ok(.())
+}
+
+fun ParseInboundConfig(v: json.Value, idx: I64) -> InboundConfig ! ConfigError {
+	match v {
+		.Obj(_) => {}
+		_ => return .Err(ConfigError.New("config: inbound[" + idx.ToString() + "] must be an object"))
+	}
+	var ib = InboundConfig{}
+	ib.tag = v.GetStr("tag") ?? "inbound-" + idx.ToString()
+	let rawType = AsciiLowerString(v.GetStr("type") ?? "")
+	if rawType == "socks" || rawType == "socks5" {
+		ib.kind = "socks5"
+	} else if rawType == "http" || rawType == "http_connect" {
+		ib.kind = "http"
+	} else if rawType == "mixed" {
+		ib.kind = "mixed"
+	} else if rawType == "ss2022" || rawType == "shadowsocks" {
+		ib.kind = "ss2022"
+	} else if rawType == "trojan" {
+		ib.kind = "trojan"
+	} else if rawType == "breeze-mux" || rawType == "breeze_mux" || rawType == "breeze" {
+		ib.kind = "breeze-mux"
+	} else {
+		return .Err(ConfigError.New("config: unsupported inbound type: " + rawType))
+	}
+
+	let rawListen = v.GetStr("listen") ?? "127.0.0.1"
+	let explicitPort = GetOptionalPort(v, "listen_port", "port")
+	let parsedListen = try SplitHostAndPort(rawListen, try explicitPort)
+	ib.listen = parsedListen.0
+	ib.port = parsedListen.1
+
+	ib.username = v.GetStr("username") ?? ""
+	ib.password = v.GetStr("password") ?? ""
+	ib.method = v.GetStr("method") ?? ""
+	ib.psk = v.GetStr("psk") ?? ""
+	ib.serverIpsk = v.GetStr("server_ipsk") ?? ""
+	ib.nodePskHex = v.GetStr("node_psk_hex") ?? ""
+	ib.userId = v.GetStr("user_id") ?? ""
+	ib.proxyUuid = v.GetStr("uuid") ?? ""
+	ib.cipher = v.GetStr("cipher") ?? ""
+	ib.enable0Rtt = v.GetBool("enable_0rtt") ?? true
+	ib.maxStreams = v.GetInt("max_streams") ?? 256
+	ib.initialWindow = v.GetInt("initial_window") ?? 8_388_608
+	ib.udp = v.GetBool("udp") ?? true
+	ib.outbound = v.GetStr("outbound") ?? ""
+
+	if let .Some(uArr) = v.GetArr("users") {
+		for u in uArr {
+			ib.users.Push(try ParseUserConfig(u))
+		}
+	}
+	if let .Some(pArr) = v.GetArr("passwords") {
+		var pi: I64 = 0
+		for p in pArr {
+			match p {
+				.Str(pw) => ib.users.Push(UserConfig{ id: "user-" + pi.ToString(); password: pw })
+				_ => return .Err(ConfigError.New("config: passwords entries must be strings"))
+			}
+			pi += 1
+		}
+	}
+
+	if let .Some(tlsVal) = v.Get("tls") {
+		ib.tls = try ParseTlsInboundConfig(tlsVal)
+	}
+	if let .Some(trVal) = v.Get("transport") {
+		ib.transport = try ParseTransportOverlayConfig(trVal)
+	}
+
+	// Protocol-specific validation.
+	if ib.kind == "ss2022" {
+		let m = match wire.Ss2022Method.FromName(ib.method) {
+			.Ok(v2) => v2
+			.Err(e) => return .Err(ConfigError.New("config: inbound " + ib.tag + " " + e.ToString()))
+		}
+		if ib.users.Len() > 0 {
+			if ib.serverIpsk.Len() == 0 {
+				return .Err(ConfigError.New("config: ss2022 multi-user inbound requires server_ipsk"))
+			}
+			let ipskBytes = try DecodeBase64Key(ib.serverIpsk, m.KeyLen(), "server_ipsk")
+			_ = ipskBytes
+			for u in ib.users {
+				let keyStr = if u.psk.Len() > 0 { u.psk } else { u.password }
+				_ = try DecodeBase64Key(keyStr, m.KeyLen(), "user psk")
+			}
+		} else {
+			if ib.psk.Len() == 0 {
+				return .Err(ConfigError.New("config: ss2022 inbound requires psk"))
+			}
+			_ = try DecodeBase64Key(ib.psk, m.KeyLen(), "psk")
+		}
+	} else if ib.kind == "trojan" {
+		if ib.password.Len() == 0 && ib.users.Len() == 0 {
+			return .Err(ConfigError.New("config: trojan inbound requires password or users"))
+		}
+	} else if ib.kind == "breeze-mux" {
+		_ = try ParseBreezeNodePskHex(ib.nodePskHex)
+		_ = try ParseBreezeCipherSuite(ib.cipher)
+		if ib.users.Len() > 0 {
+			for u in ib.users {
+				_ = try ParseBreezeUuid16(u.id)
+				_ = try ParseBreezeUuid16(if u.uuid.Len() > 0 { u.uuid } else { u.id })
+			}
+		} else {
+			_ = try ParseBreezeUuid16(ib.userId)
+			_ = try ParseBreezeUuid16(if ib.proxyUuid.Len() > 0 {
+				ib.proxyUuid
+			} else {
+				ib.userId
+			})
+		}
+	}
+
+	.Ok(ib)
+}

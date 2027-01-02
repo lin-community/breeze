@@ -1,0 +1,281 @@
+//! Framed-Mux session state machine: stream admission, GOAWAY/admission-reject draining,
+//! and status queries for `MuxFlowController`.
+
+/// Configuration for `MuxFlowController` per-stream and session flow-control state machine.
+pub struct MuxFlowConfig {
+	pub isClient: Bool
+	pub maxStreams: I64
+	pub streamWindow: U32
+	pub tunnelWindow: U32
+	pub waitInitialWindow: Bool
+}
+
+def MuxFlowConfig {
+	pub fun Default(isClient: Bool) -> MuxFlowConfig {
+		MuxFlowConfig{
+			isClient: isClient
+			maxStreams: DEFAULT_MAX_STREAMS
+			streamWindow: DEFAULT_STREAM_WINDOW
+			tunnelWindow: DEFAULT_INITIAL_TUNNEL_WINDOW
+			waitInitialWindow: false
+		}
+	}
+}
+
+/// Per-stream flow-control and half-close state.
+pub struct StreamFlowState {
+	pub streamID: U32
+	pub network: U8
+	pub dst: WireAddr
+	pub directSpliceHint: Bool
+	pub sendWindow: I64
+	pub recvBuffered: I64
+	pub maxBuf: I64
+	pub consumedSince: U32
+	pub localFIN: Bool
+	pub remoteFIN: Bool
+	pub closed: Bool
+	pub rstCode: ?U8
+}
+
+/// Emitted WINDOW_UPDATE credits when received stream data is consumed.
+pub struct FlowCredits {
+	pub streamDelta: U32
+	pub tunnelDelta: U32
+}
+
+/// Opened stream ID + encoded SYN payload.
+pub struct OpenedStream {
+	pub streamID: U32
+	pub synPayload: List[U8]
+}
+
+struct MuxFlowInner {
+	isClient: Bool
+	maxStreams: I64
+	streamWinInit: U32
+	tunnelWinInit: U32
+	tunnelSendWin: I64
+	tunnelConsumed: I64
+	nextStreamID: U32
+	lastPeerStream: U32
+	draining: Bool
+	goAwayLastID: U32
+	rejected: ?AdmissionRejectInfo
+	closed: Bool
+	streams: Map[U32, StreamFlowState]
+}
+
+/// Thread-safe per-stream and session-level flow-control state machine for Framed-Mux.
+pub struct MuxFlowController {
+	mu: Mutex[MuxFlowInner]
+}
+
+def MuxFlowController {
+	pub fun New(cfg: MuxFlowConfig) -> MuxFlowController {
+		let maxStreams = if cfg.maxStreams <= 0 {
+			DEFAULT_MAX_STREAMS
+		} else {
+			cfg.maxStreams
+		}
+		var streamWin = if cfg.streamWindow == 0u32 {
+			DEFAULT_STREAM_WINDOW
+		} else {
+			cfg.streamWindow
+		}
+		if streamWin as I64 > MAX_FLOW_CONTROL_WINDOW {
+			streamWin = MAX_FLOW_CONTROL_WINDOW as U32
+		}
+		var tunnelWin = if cfg.tunnelWindow == 0u32 {
+			if DEFAULT_INITIAL_TUNNEL_WINDOW > streamWin {
+				DEFAULT_INITIAL_TUNNEL_WINDOW
+			} else {
+				streamWin
+			}
+		} else {
+			cfg.tunnelWindow
+		}
+		if tunnelWin as I64 > MAX_FLOW_CONTROL_WINDOW {
+			tunnelWin = MAX_FLOW_CONTROL_WINDOW as U32
+		}
+		if tunnelWin < streamWin {
+			tunnelWin = streamWin
+		}
+		let initialSend = if cfg.waitInitialWindow {
+			0
+		} else {
+			tunnelWin as I64
+		}
+		let nextID: U32 = if cfg.isClient { 1u32 } else { 2u32 }
+
+		MuxFlowController{
+			mu: Mutex[MuxFlowInner].New(MuxFlowInner{
+				isClient: cfg.isClient
+				maxStreams: maxStreams
+				streamWinInit: streamWin
+				tunnelWinInit: tunnelWin
+				tunnelSendWin: initialSend
+				tunnelConsumed: 0
+				nextStreamID: nextID
+				lastPeerStream: 0u32
+				draining: false
+				goAwayLastID: 0u32
+				rejected: .None
+				closed: false
+				streams: Map[U32, StreamFlowState].New()
+			})
+		}
+	}
+
+	/// Always reports `true` — Framed-Mux streams are multiplexed and NEVER eligible for 1:1 splice.
+	pub fun IsMultiplexed(self) -> Bool {
+		true
+	}
+
+	/// Allocates the next odd (client) or even (server) StreamID and encodes its `0x01 SYN` payload.
+	pub fun OpenStream(self, network: U8, dst: WireAddr, directSpliceHint: Bool) -> OpenedStream ! ProtoError {
+		let synPayload = try EncodeSYNPayload(network, dst)
+		let res: OpenedStream ! ProtoError = self.mu.With { st =>
+			if st.closed {
+				return .Err(ProtoError.New(.Closed, "breeze-mux: mux session closed"))
+			}
+			match st.rejected {
+				.Some(info) => return .Err(ProtoError.WithCode(
+					.AdmissionRejected,
+					info.reasonCode,
+					"breeze-mux: connection rejected by admission policy",
+				))
+				.None => {}
+			}
+			if st.draining {
+				return .Err(ProtoError.New(.SessionDraining, "breeze-mux: session draining after GOAWAY"))
+			}
+			if st.streams.Len() >= st.maxStreams {
+				return .Err(ProtoError.New(.StreamLimit, "breeze-mux: max concurrent streams reached"))
+			}
+			let sid = st.nextStreamID
+			st.nextStreamID += 2u32
+			let winI64 = st.streamWinInit as I64
+			let maxBuf = if winI64 * 2 > winI64 + MAX_FRAME_BODY * 4 {
+				winI64 * 2
+			} else {
+				winI64 + MAX_FRAME_BODY * 4
+			}
+			st.streams.Set(sid, StreamFlowState{
+				streamID: sid
+				network: network
+				dst: dst
+				directSpliceHint: directSpliceHint
+				sendWindow: winI64
+				recvBuffered: 0
+				maxBuf: maxBuf
+				consumedSince: 0u32
+				localFIN: false
+				remoteFIN: false
+				closed: false
+				rstCode: .None
+			})
+			.Ok(OpenedStream{ streamID: sid; synPayload: synPayload })
+		}
+		res
+	}
+
+	/// Registers a peer-initiated `0x01 SYN` stream.
+	pub fun AcceptSYN(self, hdr: FrameHeader, payload: Slice[U8]) -> SYNPayload ! ProtoError {
+		if hdr.frameType != FRAME_SYN || hdr.streamID == 0u32 {
+			return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: expected SYN frame"))
+		}
+		let syn = try DecodeSYNPayload(payload)
+		let spliceHint = (hdr.flags & FLAG_SYN_DIRECT_SPLICE_HINT) != 0u8
+		let errOpt: ?ProtoError = self.mu.With { st =>
+			if st.closed {
+				return .Some(ProtoError.New(.Closed, "breeze-mux: mux session closed"))
+			}
+			if st.draining {
+				return .Some(ProtoError.New(.SessionDraining, "breeze-mux: session draining after GOAWAY"))
+			}
+			if st.streams.Has(hdr.streamID) {
+				return .Some(ProtoError.New(.InvalidFrame, "breeze-mux: duplicate StreamID"))
+			}
+			if st.streams.Len() >= st.maxStreams {
+				return .Some(ProtoError.New(.StreamLimit, "breeze-mux: max concurrent streams reached"))
+			}
+			let winI64 = st.streamWinInit as I64
+			let maxBuf = if winI64 * 2 > winI64 + MAX_FRAME_BODY * 4 {
+				winI64 * 2
+			} else {
+				winI64 + MAX_FRAME_BODY * 4
+			}
+			st.streams.Set(hdr.streamID, StreamFlowState{
+				streamID: hdr.streamID
+				network: syn.network
+				dst: syn.addr
+				directSpliceHint: spliceHint
+				sendWindow: winI64
+				recvBuffered: 0
+				maxBuf: maxBuf
+				consumedSince: 0u32
+				localFIN: false
+				remoteFIN: false
+				closed: false
+				rstCode: .None
+			})
+			if hdr.streamID > st.lastPeerStream {
+				st.lastPeerStream = hdr.streamID
+			}
+			.None
+		}
+		match errOpt {
+			.Some(e) => return .Err(e)
+			.None => {}
+		}
+		.Ok(syn)
+	}
+
+	/// Transitions session into draining mode upon `0x08 GOAWAY`.
+	pub fun OnGoAway(self, ga: GoAwayPayload) {
+		self.mu.With { st =>
+			st.draining = true
+			st.goAwayLastID = ga.lastStreamID
+			.()
+		}
+	}
+
+	/// Records structured `0x07 ADMISSION_REJECT` and marks session draining.
+	pub fun OnAdmissionReject(self, info: AdmissionRejectInfo) {
+		self.mu.With { st =>
+			st.rejected = .Some(info)
+			st.draining = true
+			.()
+		}
+	}
+
+	pub fun IsDraining(self) -> Bool {
+		self.mu.With(st => st.draining)
+	}
+
+	pub fun ActiveStreams(self) -> I64 {
+		self.mu.With(st => st.streams.Len())
+	}
+
+	pub fun TunnelSendWindow(self) -> I64 {
+		self.mu.With(st => st.tunnelSendWin)
+	}
+
+	pub fun StreamSendWindow(self, streamID: U32) -> ?I64 {
+		self.mu.With { st =>
+			match st.streams.Get(streamID) {
+				.Some(s) => .Some(s.sendWindow)
+				.None => .None
+			}
+		}
+	}
+
+	pub fun Close(self) {
+		self.mu.With { st =>
+			st.closed = true
+			st.streams.Clear()
+			.()
+		}
+	}
+}

@@ -1,0 +1,229 @@
+//! SIP022 / SIP023 BLAKE3 KDFs, EIH block encryption, timestamp validation, and random salt/padding helpers.
+
+import blake3
+import std.crypto as scrypto
+import std.rand
+
+/// Derives `blake3.DeriveKey("shadowsocks 2022 session subkey", psk || salt)[0..psk.Len()]`.
+pub fun DeriveSs2022SessionSubkey(psk: Slice[U8], salt: Slice[U8]) -> List[U8] ! WireError {
+	let pLen = psk.Len()
+	let sLen = salt.Len()
+	if (pLen != 16 && pLen != 32) || sLen == 0 || pLen + sLen > 64 {
+		return .Err(WireError.New(.InvalidKeyLength, "ss2022: invalid PSK or salt length for session subkey"))
+	}
+	var material: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < pLen {
+		material[i] = psk[i]
+		i += 1
+	}
+	i = 0
+	for i < sLen {
+		material[pLen + i] = salt[i]
+		i += 1
+	}
+	let derived = blake3.DeriveKey(SS2022_CTX_SESSION_SUBKEY, material.AsSlice()[0..pLen + sLen])
+	scrypto.Zeroize(material.AsSlice())
+	let out = SliceToList(derived.AsSlice()[0..pLen])
+	scrypto.Zeroize(derived.AsSlice())
+	.Ok(out)
+}
+
+/// Derives `blake3.DeriveKey("shadowsocks 2022 identity subkey", iPsk || salt)[0..iPsk.Len()]`.
+pub fun DeriveSs2022IdentitySubkey(iPsk: Slice[U8], salt: Slice[U8]) -> List[U8] ! WireError {
+	let pLen = iPsk.Len()
+	if (pLen != 16 && pLen != 32) || salt.Len() != pLen {
+		return .Err(WireError.New(.InvalidKeyLength, "ss2022: invalid iPSK or salt length for identity subkey"))
+	}
+	var material: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < pLen {
+		material[i] = iPsk[i]
+		material[pLen + i] = salt[i]
+		i += 1
+	}
+	let derived = blake3.DeriveKey(SS2022_CTX_IDENTITY_SUBKEY, material.AsSlice()[0..pLen * 2])
+	scrypto.Zeroize(material.AsSlice())
+	let out = SliceToList(derived.AsSlice()[0..pLen])
+	scrypto.Zeroize(derived.AsSlice())
+	.Ok(out)
+}
+
+/// Computes the SIP023 16-byte user identity key hash `BLAKE3(uPsk)[0..16]`.
+pub fun ComputeSs2022UserKeyHash(uPsk: Slice[U8]) -> Array[U8, 16] {
+	let sum = blake3.Hash(uPsk)
+	var out: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		out[i] = sum[i]
+		i += 1
+	}
+	scrypto.Zeroize(sum.AsSlice())
+	out
+}
+
+/// Validates SIP022 ±30s timestamp tolerance without unsigned wrap-around hazards.
+pub fun ValidateSs2022Timestamp(ts: U64, nowUnixSec: I64) -> Unit ! WireError {
+	if ts > 0x7FFFFFFFFFFFFFFFu64 {
+		return .Err(WireError.New(.TimestampSkew, "ss2022: timestamp exceeds I64 max"))
+	}
+	let tsSigned = ts as I64
+	let diff = nowUnixSec - tsSigned
+	if diff < -SS2022_MAX_TIMESTAMP_SKEW || diff > SS2022_MAX_TIMESTAMP_SKEW {
+		return .Err(WireError.New(.TimestampSkew, "ss2022: timestamp outside ±30s skew window"))
+	}
+	.Ok(.())
+}
+
+/// Encrypts a 16-byte SIP023 TCP EIH block using hardware-accelerated `AES-ECB(identity_subkey, nextKeyHash)`.
+pub fun EncryptSs2022TcpEih(iPsk: Slice[U8], salt: Slice[U8], nextKeyHash: Array[U8, 16]) -> Array[U8, 16] ! WireError {
+	let subkey = try DeriveSs2022IdentitySubkey(iPsk, salt)
+	var aes = match scrypto.AesCipher.New(subkey.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			scrypto.Zeroize(subkey.AsSlice())
+			return .Err(WireError.New(.CryptoFailed, e.message))
+		}
+	}
+	scrypto.Zeroize(subkey.AsSlice())
+	let enc = aes.EncryptBlock(nextKeyHash)
+	aes.Zeroize()
+	.Ok(enc)
+}
+
+/// Decrypts a 16-byte SIP023 TCP EIH block using hardware-accelerated `AES-ECB-Decrypt(identity_subkey, encEih)`.
+pub fun DecryptSs2022TcpEih(iPsk: Slice[U8], salt: Slice[U8], encEih: Slice[U8]) -> Array[U8, 16] ! WireError {
+	if encEih.Len() < SS2022_EIH_LEN {
+		return .Err(WireError.New(.Truncated, "ss2022: truncated TCP EIH block"))
+	}
+	let subkey = try DeriveSs2022IdentitySubkey(iPsk, salt)
+	var aes = match scrypto.AesCipher.New(subkey.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			scrypto.Zeroize(subkey.AsSlice())
+			return .Err(WireError.New(.CryptoFailed, e.message))
+		}
+	}
+	scrypto.Zeroize(subkey.AsSlice())
+	let blk = try SliceToArray16(encEih[0..16])
+	let dec = aes.DecryptBlock(blk)
+	aes.Zeroize()
+	.Ok(dec)
+}
+
+/// Encrypts a 16-byte SIP023 UDP EIH block as `AES-ECB(iPsk, nextKeyHash XOR plainSepHeader)`.
+pub fun EncryptSs2022UdpEih(
+	iPsk: Slice[U8],
+	plainSepHeader: Array[U8, 16],
+	nextKeyHash: Array[U8, 16],
+) -> Array[U8, 16] ! WireError {
+	var aes = try NewAesEcb(iPsk)
+	var xored: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		xored[i] = nextKeyHash[i] ^ plainSepHeader[i]
+		i += 1
+	}
+	let enc = aes.EncryptBlock(xored)
+	aes.Zeroize()
+	.Ok(enc)
+}
+
+/// Decrypts a 16-byte SIP023 UDP EIH block as `AES-ECB-Decrypt(iPsk, encEih) XOR plainSepHeader`.
+pub fun DecryptSs2022UdpEih(
+	iPsk: Slice[U8],
+	plainSepHeader: Array[U8, 16],
+	encEih: Slice[U8],
+) -> Array[U8, 16] ! WireError {
+	if encEih.Len() < SS2022_EIH_LEN {
+		return .Err(WireError.New(.Truncated, "ss2022: truncated UDP EIH block"))
+	}
+	var aes = try NewAesEcb(iPsk)
+	let blk = try SliceToArray16(encEih[0..16])
+	let dec = aes.DecryptBlock(blk)
+	aes.Zeroize()
+	var out: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		out[i] = dec[i] ^ plainSepHeader[i]
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Constant-time lookup of a 16-byte user key hash in `users`, returning the matched index.
+pub fun LookupSs2022UserIndex(users: Slice[Ss2022UserKey], hash: Array[U8, 16]) -> Option[I64] {
+	var matchedIdx: I64 = -1
+	var i: I64 = 0
+	for i < users.Len() {
+		if scrypto.ConstantTimeEq(users[i].keyHash.AsSlice(), hash.AsSlice()) {
+			matchedIdx = i
+		}
+		i += 1
+	}
+	if matchedIdx >= 0 {
+		return .Some(matchedIdx)
+	}
+	.None
+}
+
+/// Generates a cryptographically random salt of length `method.SaltLen()` using `std.rand.Bytes`.
+pub fun GenerateSs2022Salt(method: Ss2022Method) -> List[U8] ! WireError {
+	match rand.Bytes(method.SaltLen()) {
+		.Ok(b) => .Ok(b)
+		.Err(e) => .Err(WireError.New(.CryptoFailed, e.ToString()))
+	}
+}
+
+/// Generates cryptographically random padding bytes with length in `[minLen, maxLen]` (clamped to `0..900`).
+pub fun GenerateSs2022Padding(minLen: I64, maxLen: I64) -> List[U8] ! WireError {
+	let lo = if minLen < 0 { 0 } else { minLen }
+	var hi = if maxLen > SS2022_MAX_PADDING_LEN {
+		SS2022_MAX_PADDING_LEN
+	} else {
+		maxLen
+	}
+	if hi < lo {
+		hi = lo
+	}
+	if lo > SS2022_MAX_PADDING_LEN {
+		return .Err(WireError.New(.InvalidPadding, "ss2022: minLen exceeds 900"))
+	}
+	var count = lo
+	let span = hi - lo
+	if span > 0 {
+		let r = match rand.Bytes(2) {
+			.Ok(b) => b
+			.Err(e) => return .Err(WireError.New(.CryptoFailed, e.ToString()))
+		}
+		let v = ReadU16BE(r.AsSlice(), 0) as I64
+		count = lo + v % (span + 1)
+	}
+	if count == 0 {
+		return .Ok([])
+	}
+	match rand.Bytes(count) {
+		.Ok(b) => .Ok(b)
+		.Err(e) => .Err(WireError.New(.CryptoFailed, e.ToString()))
+	}
+}
+
+fun NewAesEcb(key: Slice[U8]) -> scrypto.AesCipher ! WireError {
+	match scrypto.AesCipher.New(key) {
+		.Ok(c) => .Ok(c)
+		.Err(e) => .Err(WireError.New(.InvalidKeyLength, e.message))
+	}
+}
+
+fun SliceToArray16(b: Slice[U8]) -> Array[U8, 16] ! WireError {
+	if b.Len() != 16 {
+		return .Err(WireError.New(.CryptoFailed, "ss2022: expected 16-byte AES block"))
+	}
+	var out: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		out[i] = b[i]
+		i += 1
+	}
+	.Ok(out)
+}

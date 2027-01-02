@@ -61,8 +61,12 @@ jobs:
               lin fmt --check .
               lin check --deny-warnings --include-tests .
               lin test --no-cache .
+              lin test --no-cache --opt speed .
               if [[ "${RUNNER_OS}" == "Linux" ]]; then
                 lin test --no-cache --race .
+                if [[ "${crate}" == "crates/breeze_proto" || "${crate}" == "crates/daemon" || "${crate}" == "crates/ffi_sdk" ]]; then
+                  lin test --no-cache --ubsan .
+                fi
               fi
             )
           done
@@ -81,6 +85,7 @@ jobs:
               lin fmt --check .
               lin check --deny-warnings --include-tests .
               lin test --no-cache .
+              lin test --no-cache --opt speed .
             } finally {
               Pop-Location
             }

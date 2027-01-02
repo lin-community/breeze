@@ -1,0 +1,257 @@
+//! Pure-Lin FIPS 180-4 SHA-224 and draft-irtf-cfrg-xchacha XChaCha20-Poly1305 helpers backed by `std.crypto`.
+
+import std.crypto as scrypto
+
+const SHA224_K: Array[U32, 64] = [
+	0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32,
+	0x923f82a4u32, 0xab1c5ed5u32, 0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+	0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32, 0xe49b69c1u32, 0xefbe4786u32,
+	0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+	0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32,
+	0x06ca6351u32, 0x14292967u32, 0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+	0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32, 0xa2bfe8a1u32, 0xa81a664bu32,
+	0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+	0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32,
+	0x5b9cca4fu32, 0x682e6ff3u32, 0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+	0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+@Inline
+@NoGC
+fun Rotr32(x: U32, n: U32) -> U32 {
+	(x >> n) | (x << (32u32 - n))
+}
+
+@Inline
+@NoGC
+fun Rotl32(x: U32, n: U32) -> U32 {
+	(x << n) | (x >> (32u32 - n))
+}
+
+@Inline
+@NoGC
+fun LoadU32BE(b: Slice[U8], off: I64) -> U32 {
+	((b[off] as U32) << 24u32) | ((b[off + 1] as U32) << 16u32) | ((b[off + 2] as U32) << 8u32) | (b[off + 3] as U32)
+}
+
+@Inline
+@NoGC
+fun LoadU32LE(b: Slice[U8], off: I64) -> U32 {
+	(b[off] as U32) | ((b[off + 1] as U32) << 8u32) | ((b[off + 2] as U32) << 16u32) | ((b[off + 3] as U32) << 24u32)
+}
+
+fun Sha224Compress(var h: Array[U32, 8], block: Slice[U8]) {
+	var w: Array[U32, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		w[i] = LoadU32BE(block, i * 4)
+		i += 1
+	}
+	for i < 64 {
+		let w15 = w[i - 15]
+		let w2 = w[i - 2]
+		let s0 = Rotr32(w15, 7u32) ^ Rotr32(w15, 18u32) ^ (w15 >> 3u32)
+		let s1 = Rotr32(w2, 17u32) ^ Rotr32(w2, 19u32) ^ (w2 >> 10u32)
+		w[i] = w[i - 16] + s0 + w[i - 7] + s1
+		i += 1
+	}
+	var a = h[0]
+	var b = h[1]
+	var c = h[2]
+	var d = h[3]
+	var e = h[4]
+	var f = h[5]
+	var g = h[6]
+	var hh = h[7]
+	i = 0
+	for i < 64 {
+		let s1 = Rotr32(e, 6u32) ^ Rotr32(e, 11u32) ^ Rotr32(e, 25u32)
+		let ch = (e & f) ^ (~e & g)
+		let t1 = hh + s1 + ch + SHA224_K[i] + w[i]
+		let s0 = Rotr32(a, 2u32) ^ Rotr32(a, 13u32) ^ Rotr32(a, 22u32)
+		let maj = (a & b) ^ (a & c) ^ (b & c)
+		let t2 = s0 + maj
+		hh = g
+		g = f
+		f = e
+		e = d + t1
+		d = c
+		c = b
+		b = a
+		a = t1 + t2
+		i += 1
+	}
+	h[0] = h[0] + a
+	h[1] = h[1] + b
+	h[2] = h[2] + c
+	h[3] = h[3] + d
+	h[4] = h[4] + e
+	h[5] = h[5] + f
+	h[6] = h[6] + g
+	h[7] = h[7] + hh
+}
+
+fun HexDigitLower(nibble: U8) -> U8 {
+	if nibble < 10u8 {
+		0x30u8 + nibble
+	} else {
+		0x61u8 + (nibble - 10u8)
+	}
+}
+
+/// Computes FIPS 180-4 SHA-224 digest directly into 56 lowercase ASCII hex bytes.
+fun Sha224Hex56(data: Slice[U8]) -> Array[U8, 56] {
+	var h: Array[U32, 8] = [
+		0xc1059ed8u32, 0x367cd507u32, 0x3070dd17u32, 0xf70e5939u32, 0xffc00b31u32, 0x68581511u32,
+		0x64f98fa7u32, 0xbefa4fa4u32,
+	]
+	let n = data.Len()
+	var off: I64 = 0
+	for off + 64 <= n {
+		Sha224Compress(var h, data[off..off + 64])
+		off += 64
+	}
+	var tail: Array[U8, 128] = Array.Zero()
+	let rem = n - off
+	var i: I64 = 0
+	for i < rem {
+		tail[i] = data[off + i]
+		i += 1
+	}
+	tail[rem] = 0x80u8
+	let totalBlocks = if rem < 56 { 1 } else { 2 }
+	let bitLen = n as U64 * 8u64
+	let lenOff = totalBlocks * 64 - 8
+	var k: I64 = 0
+	for k < 8 {
+		tail[lenOff + k] = ((bitLen >> ((56 - k * 8) as U64)) & 0xFFu64) as U8
+		k += 1
+	}
+	Sha224Compress(var h, tail.AsSlice()[0..64])
+	if totalBlocks == 2 {
+		Sha224Compress(var h, tail.AsSlice()[64..128])
+	}
+	var out: Array[U8, 56] = Array.Zero()
+	var wIdx: I64 = 0
+	for wIdx < 7 {
+		let w = h[wIdx]
+		let base = wIdx * 8
+		out[base] = HexDigitLower(((w >> 28u32) & 0xFu32) as U8)
+		out[base + 1] = HexDigitLower(((w >> 24u32) & 0xFu32) as U8)
+		out[base + 2] = HexDigitLower(((w >> 20u32) & 0xFu32) as U8)
+		out[base + 3] = HexDigitLower(((w >> 16u32) & 0xFu32) as U8)
+		out[base + 4] = HexDigitLower(((w >> 12u32) & 0xFu32) as U8)
+		out[base + 5] = HexDigitLower(((w >> 8u32) & 0xFu32) as U8)
+		out[base + 6] = HexDigitLower(((w >> 4u32) & 0xFu32) as U8)
+		out[base + 7] = HexDigitLower((w & 0xFu32) as U8)
+		wIdx += 1
+	}
+	out
+}
+
+fun QuarterRound(var st: Array[U32, 16], a: I64, b: I64, c: I64, d: I64) {
+	st[a] = st[a] + st[b]
+	st[d] = Rotl32(st[d] ^ st[a], 16u32)
+	st[c] = st[c] + st[d]
+	st[b] = Rotl32(st[b] ^ st[c], 12u32)
+	st[a] = st[a] + st[b]
+	st[d] = Rotl32(st[d] ^ st[a], 8u32)
+	st[c] = st[c] + st[d]
+	st[b] = Rotl32(st[b] ^ st[c], 7u32)
+}
+
+/// Derives a 32-byte HChaCha20 subkey from a 32-byte key and 16-byte nonce prefix (draft-irtf-cfrg-xchacha).
+fun HChaCha20Subkey(key: Slice[U8], nonce16: Slice[U8]) -> Array[U8, 32] {
+	var st: Array[U32, 16] = [
+		0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32, LoadU32LE(key, 0),
+		LoadU32LE(key, 4), LoadU32LE(key, 8), LoadU32LE(key, 12), LoadU32LE(key, 16),
+		LoadU32LE(key, 20), LoadU32LE(key, 24), LoadU32LE(key, 28), LoadU32LE(nonce16, 0),
+		LoadU32LE(nonce16, 4), LoadU32LE(nonce16, 8), LoadU32LE(nonce16, 12),
+	]
+	var round: I64 = 0
+	for round < 10 {
+		QuarterRound(var st, 0, 4, 8, 12)
+		QuarterRound(var st, 1, 5, 9, 13)
+		QuarterRound(var st, 2, 6, 10, 14)
+		QuarterRound(var st, 3, 7, 11, 15)
+		QuarterRound(var st, 0, 5, 10, 15)
+		QuarterRound(var st, 1, 6, 11, 12)
+		QuarterRound(var st, 2, 7, 8, 13)
+		QuarterRound(var st, 3, 4, 9, 14)
+		round += 1
+	}
+	var out: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 4 {
+		let w0 = st[i]
+		out[i * 4] = (w0 & 0xFFu32) as U8
+		out[i * 4 + 1] = ((w0 >> 8u32) & 0xFFu32) as U8
+		out[i * 4 + 2] = ((w0 >> 16u32) & 0xFFu32) as U8
+		out[i * 4 + 3] = ((w0 >> 24u32) & 0xFFu32) as U8
+		let w1 = st[12 + i]
+		out[16 + i * 4] = (w1 & 0xFFu32) as U8
+		out[16 + i * 4 + 1] = ((w1 >> 8u32) & 0xFFu32) as U8
+		out[16 + i * 4 + 2] = ((w1 >> 16u32) & 0xFFu32) as U8
+		out[16 + i * 4 + 3] = ((w1 >> 24u32) & 0xFFu32) as U8
+		i += 1
+	}
+	out
+}
+
+/// Seals `plaintext` under XChaCha20-Poly1305 with a 32-byte key and 24-byte nonce (empty AAD).
+fun XChaCha20Poly1305Seal(key: Slice[U8], nonce24: Slice[U8], plaintext: Slice[U8]) -> List[U8] ! WireError {
+	if key.Len() != 32 || nonce24.Len() != 24 {
+		return .Err(WireError.New(.InvalidNonceLength, "ss2022: invalid XChaCha20 key or nonce length"))
+	}
+	let subkey = HChaCha20Subkey(key, nonce24[0..16])
+	var chachaNonce: Array[U8, 12] = Array.Zero()
+	var i: I64 = 0
+	for i < 8 {
+		chachaNonce[4 + i] = nonce24[16 + i]
+		i += 1
+	}
+	var aead = match scrypto.ChaCha20Poly1305.New(subkey.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			scrypto.Zeroize(subkey.AsSlice())
+			return .Err(WireError.New(.CryptoFailed, e.ToString()))
+		}
+	}
+	scrypto.Zeroize(subkey.AsSlice())
+	let emptyAad: Array[U8, 0] = []
+	let res: List[U8] ! WireError = match aead.Seal(chachaNonce.AsSlice(), plaintext, emptyAad.AsSlice()) {
+		.Ok(ct) => .Ok(ct)
+		.Err(e) => .Err(WireError.New(.CryptoFailed, e.ToString()))
+	}
+	aead.Zeroize()
+	res
+}
+
+/// Opens `ciphertextAndTag` under XChaCha20-Poly1305 with a 32-byte key and 24-byte nonce (empty AAD).
+fun XChaCha20Poly1305Open(key: Slice[U8], nonce24: Slice[U8], ciphertextAndTag: Slice[U8]) -> List[U8] ! WireError {
+	if key.Len() != 32 || nonce24.Len() != 24 {
+		return .Err(WireError.New(.InvalidNonceLength, "ss2022: invalid XChaCha20 key or nonce length"))
+	}
+	let subkey = HChaCha20Subkey(key, nonce24[0..16])
+	var chachaNonce: Array[U8, 12] = Array.Zero()
+	var i: I64 = 0
+	for i < 8 {
+		chachaNonce[4 + i] = nonce24[16 + i]
+		i += 1
+	}
+	var aead = match scrypto.ChaCha20Poly1305.New(subkey.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			scrypto.Zeroize(subkey.AsSlice())
+			return .Err(WireError.New(.CryptoFailed, e.ToString()))
+		}
+	}
+	scrypto.Zeroize(subkey.AsSlice())
+	let emptyAad: Array[U8, 0] = []
+	let res: List[U8] ! WireError = match aead.Open(chachaNonce.AsSlice(), ciphertextAndTag, emptyAad.AsSlice()) {
+		.Ok(pt) => .Ok(pt)
+		.Err(e) => .Err(WireError.New(.CryptoFailed, e.ToString()))
+	}
+	aead.Zeroize()
+	res
+}

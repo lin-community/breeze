@@ -1,0 +1,319 @@
+//! SIP022 / SIP023 Shadowsocks 2022 UDP packet codecs (AES-GCM, XChaCha20-Poly1305, and EIH).
+
+import std.crypto as scrypto
+
+/// Encodes a single-user SIP022 UDP packet (AES-128/256-GCM with AES-ECB separate header, or ChaCha20 with XChaCha20-Poly1305).
+/// `xchachaNonce24` is required (24 bytes) for `ChaCha20Poly1305` and ignored for AES methods.
+pub fun EncodeSs2022UdpPacket(
+	method: Ss2022Method,
+	psk: Slice[U8],
+	isServer: Bool,
+	sessionId: U64,
+	packetId: U64,
+	clientSessionId: U64,
+	ts: U64,
+	padding: Slice[U8],
+	target: TargetAddr,
+	payload: Slice[U8],
+	xchachaNonce24: Slice[U8],
+) -> List[U8] ! WireError {
+	if psk.Len() != method.KeyLen() {
+		return .Err(WireError.New(.InvalidKeyLength, "ss2022: invalid UDP PSK length"))
+	}
+	if padding.Len() > SS2022_MAX_PADDING_LEN {
+		return .Err(WireError.New(.InvalidPadding, "ss2022: UDP padding exceeds 900 bytes"))
+	}
+
+	match method {
+		.ChaCha20Poly1305 => {
+			if xchachaNonce24.Len() != SS2022_XCHACHA_NONCE_LEN {
+				return .Err(WireError.New(.InvalidNonceLength, "ss2022: XChaCha20 UDP nonce must be 24 bytes"))
+			}
+			let body = List[U8].WithCapacity(16 + 19 + padding.Len() + target.WireLen() + payload.Len())
+			AppendU64BE(body, sessionId)
+			AppendU64BE(body, packetId)
+			try AppendSs2022UdpBody(body, isServer, ts, clientSessionId, padding, target, payload)
+			let sealed = match XChaCha20Poly1305Seal(psk, xchachaNonce24, body.AsSlice()) {
+				.Ok(ct) => ct
+				.Err(e) => {
+					scrypto.Zeroize(body.AsSlice())
+					return .Err(e)
+				}
+			}
+			scrypto.Zeroize(body.AsSlice())
+			let out = List[U8].WithCapacity(SS2022_XCHACHA_NONCE_LEN + sealed.Len())
+			out.AppendSlice(xchachaNonce24)
+			out.AppendSlice(sealed.AsSlice())
+			if out.Len() > SS2022_MAX_UDP_PACKET_BYTES {
+				return .Err(WireError.New(.Oversized, "ss2022: UDP packet exceeds 65535 bytes"))
+			}
+			.Ok(out)
+		}
+		_ => {
+			var plainSep: Array[U8, 16] = Array.Zero()
+			PutU64BE16(var plainSep, 0, sessionId)
+			PutU64BE16(var plainSep, 8, packetId)
+
+			var sepAes = try NewAesEcb(psk)
+			let encSep = sepAes.EncryptBlock(plainSep)
+			sepAes.Zeroize()
+
+			let subkey = try DeriveSs2022SessionSubkey(psk, plainSep.AsSlice()[0..8])
+			var aead = try Ss2022Aead.New(method, subkey.AsSlice())
+			scrypto.Zeroize(subkey.AsSlice())
+
+			let body = List[U8].WithCapacity(19 + padding.Len() + target.WireLen() + payload.Len())
+			try AppendSs2022UdpBody(body, isServer, ts, clientSessionId, padding, target, payload)
+
+			let out = List[U8].WithCapacity(SS2022_SEPARATE_HDR_LEN + body.Len() + SS2022_AEAD_TAG_LEN)
+			out.AppendSlice(encSep.AsSlice())
+			try aead.SealInto(out, plainSep.AsSlice()[4..16], body.AsSlice())
+			scrypto.Zeroize(body.AsSlice())
+			aead.Zeroize()
+			if out.Len() > SS2022_MAX_UDP_PACKET_BYTES {
+				return .Err(WireError.New(.Oversized, "ss2022: UDP packet exceeds 65535 bytes"))
+			}
+			.Ok(out)
+		}
+	}
+}
+
+/// Decodes a single-user SIP022 UDP packet (AES-128/256-GCM or ChaCha20-Poly1305).
+pub fun DecodeSs2022UdpPacket(
+	method: Ss2022Method,
+	psk: Slice[U8],
+	isServer: Bool,
+	wire: Slice[U8],
+	nowUnixSec: I64,
+) -> Ss2022UdpPacket ! WireError {
+	if psk.Len() != method.KeyLen() {
+		return .Err(WireError.New(.InvalidKeyLength, "ss2022: invalid UDP PSK length"))
+	}
+	if wire.Len() > SS2022_MAX_UDP_PACKET_BYTES {
+		return .Err(WireError.New(.Oversized, "ss2022: UDP packet exceeds 65535 bytes"))
+	}
+
+	match method {
+		.ChaCha20Poly1305 => {
+			if wire.Len() < SS2022_XCHACHA_NONCE_LEN + SS2022_AEAD_TAG_LEN + 16 + 1 + 8 + 2 + 7 {
+				return .Err(WireError.New(.Truncated, "ss2022: truncated XChaCha20 UDP packet"))
+			}
+			let nonce24 = wire[0..SS2022_XCHACHA_NONCE_LEN]
+			let ct = wire[SS2022_XCHACHA_NONCE_LEN..wire.Len()]
+			let plain = match XChaCha20Poly1305Open(psk, nonce24, ct) {
+				.Ok(p) => p
+				.Err(e) => return .Err(e)
+			}
+			let ps = plain.AsSlice()
+			if ps.Len() < 16 {
+				scrypto.Zeroize(plain.AsSlice())
+				return .Err(WireError.New(.Truncated, "ss2022: truncated XChaCha20 UDP header"))
+			}
+			let sid = ReadU64BE(ps, 0)
+			let pid = ReadU64BE(ps, 8)
+			let dec = try ParseSs2022UdpBody(ps[16..ps.Len()], "", sid, pid, isServer, nowUnixSec)
+			scrypto.Zeroize(plain.AsSlice())
+			.Ok(dec)
+		}
+		_ => {
+			if wire.Len() < SS2022_SEPARATE_HDR_LEN + SS2022_AEAD_TAG_LEN + 1 + 8 + 2 + 7 {
+				return .Err(WireError.New(.Truncated, "ss2022: truncated AES UDP packet"))
+			}
+			var sepAes = try NewAesEcb(psk)
+			let encSepArr = try SliceToArray16(wire[0..SS2022_SEPARATE_HDR_LEN])
+			let plainSepArr = sepAes.DecryptBlock(encSepArr)
+			sepAes.Zeroize()
+			let plainSep = plainSepArr.AsSlice()
+			let subkey = try DeriveSs2022SessionSubkey(psk, plainSep[0..8])
+			var aead = try Ss2022Aead.New(method, subkey.AsSlice())
+			scrypto.Zeroize(subkey.AsSlice())
+
+			let bodyWire = wire[SS2022_SEPARATE_HDR_LEN..wire.Len()]
+			let plainBody = List[U8].WithCapacity(bodyWire.Len())
+			try aead.OpenInto(plainBody, plainSep[4..16], bodyWire)
+			aead.Zeroize()
+
+			let sid = ReadU64BE(plainSep, 0)
+			let pid = ReadU64BE(plainSep, 8)
+			let dec = try ParseSs2022UdpBody(plainBody.AsSlice(), "", sid, pid, isServer, nowUnixSec)
+			scrypto.Zeroize(plainBody.AsSlice())
+			.Ok(dec)
+		}
+	}
+}
+
+/// Encodes a client-to-server SIP023 multi-user EIH AES-GCM UDP packet:
+/// `[AES-ECB(serverIPsk, sepHdr)][AES-ECB(serverIPsk, uPSKHash XOR sepHdr)][AES-GCM(userSubkey, nonce, body)]`.
+pub fun EncodeSs2022UdpPacketWithEih(
+	method: Ss2022Method,
+	serverIPsk: Slice[U8],
+	userPsk: Slice[U8],
+	sessionId: U64,
+	packetId: U64,
+	ts: U64,
+	padding: Slice[U8],
+	target: TargetAddr,
+	payload: Slice[U8],
+) -> List[U8] ! WireError {
+	if !method.SupportsEih() {
+		return .Err(WireError.New(.UnsupportedMethod, "ss2022: cipher method does not support EIH"))
+	}
+	if serverIPsk.Len() != method.KeyLen() || userPsk.Len() != method.KeyLen() {
+		return .Err(WireError.New(.InvalidKeyLength, "ss2022: invalid EIH UDP key length"))
+	}
+	if padding.Len() > SS2022_MAX_PADDING_LEN {
+		return .Err(WireError.New(.InvalidPadding, "ss2022: UDP padding exceeds 900 bytes"))
+	}
+	var plainSep: Array[U8, 16] = Array.Zero()
+	PutU64BE16(var plainSep, 0, sessionId)
+	PutU64BE16(var plainSep, 8, packetId)
+
+	var sepAes = try NewAesEcb(serverIPsk)
+	let encSep = sepAes.EncryptBlock(plainSep)
+	sepAes.Zeroize()
+	let uHash = ComputeSs2022UserKeyHash(userPsk)
+	let encEih = try EncryptSs2022UdpEih(serverIPsk, plainSep, uHash)
+
+	let subkey = try DeriveSs2022SessionSubkey(userPsk, plainSep.AsSlice()[0..8])
+	var aead = try Ss2022Aead.New(method, subkey.AsSlice())
+	scrypto.Zeroize(subkey.AsSlice())
+
+	let body = List[U8].WithCapacity(11 + padding.Len() + target.WireLen() + payload.Len())
+	try AppendSs2022UdpBody(body, false, ts, 0u64, padding, target, payload)
+
+	let out = List[U8].WithCapacity(SS2022_SEPARATE_HDR_LEN + SS2022_EIH_LEN + body.Len() + SS2022_AEAD_TAG_LEN)
+	out.AppendSlice(encSep.AsSlice())
+	out.AppendSlice(encEih.AsSlice())
+	try aead.SealInto(out, plainSep.AsSlice()[4..16], body.AsSlice())
+	scrypto.Zeroize(body.AsSlice())
+	aead.Zeroize()
+	if out.Len() > SS2022_MAX_UDP_PACKET_BYTES {
+		return .Err(WireError.New(.Oversized, "ss2022: UDP packet exceeds 65535 bytes"))
+	}
+	.Ok(out)
+}
+
+/// Decodes a client-to-server SIP023 multi-user EIH AES-GCM UDP packet.
+pub fun DecodeSs2022UdpPacketWithEih(
+	method: Ss2022Method,
+	serverIPsk: Slice[U8],
+	users: Slice[Ss2022UserKey],
+	wire: Slice[U8],
+	nowUnixSec: I64,
+) -> Ss2022UdpPacket ! WireError {
+	if !method.SupportsEih() {
+		return .Err(WireError.New(.UnsupportedMethod, "ss2022: cipher method does not support EIH"))
+	}
+	if serverIPsk.Len() != method.KeyLen() {
+		return .Err(WireError.New(.InvalidKeyLength, "ss2022: invalid server iPSK length"))
+	}
+	if wire.Len() > SS2022_MAX_UDP_PACKET_BYTES {
+		return .Err(WireError.New(.Oversized, "ss2022: UDP packet exceeds 65535 bytes"))
+	}
+	let hdrLen = SS2022_SEPARATE_HDR_LEN + SS2022_EIH_LEN
+	if wire.Len() < hdrLen + SS2022_AEAD_TAG_LEN + 1 + 8 + 2 + 7 {
+		return .Err(WireError.New(.Truncated, "ss2022: truncated EIH UDP packet"))
+	}
+	var sepAes = try NewAesEcb(serverIPsk)
+	let encSepArr = try SliceToArray16(wire[0..SS2022_SEPARATE_HDR_LEN])
+	let plainSepArr = sepAes.DecryptBlock(encSepArr)
+	sepAes.Zeroize()
+	let userHash = try DecryptSs2022UdpEih(serverIPsk, plainSepArr, wire[SS2022_SEPARATE_HDR_LEN..hdrLen])
+	let userIdx = match LookupSs2022UserIndex(users, userHash) {
+		.Some(idx) => idx
+		.None => return .Err(WireError.New(.UnknownUser, "ss2022: unknown EIH UDP user"))
+	}
+	let user = users[userIdx]
+
+	let plainSep = plainSepArr.AsSlice()
+	let subkey = try DeriveSs2022SessionSubkey(user.psk.AsSlice(), plainSep[0..8])
+	var aead = try Ss2022Aead.New(method, subkey.AsSlice())
+	scrypto.Zeroize(subkey.AsSlice())
+
+	let bodyWire = wire[hdrLen..wire.Len()]
+	let plainBody = List[U8].WithCapacity(bodyWire.Len())
+	try aead.OpenInto(plainBody, plainSep[4..16], bodyWire)
+	aead.Zeroize()
+
+	let sid = ReadU64BE(plainSep, 0)
+	let pid = ReadU64BE(plainSep, 8)
+	let dec = try ParseSs2022UdpBody(plainBody.AsSlice(), user.id, sid, pid, false, nowUnixSec)
+	scrypto.Zeroize(plainBody.AsSlice())
+	.Ok(dec)
+}
+
+fun AppendSs2022UdpBody(
+	dst: List[U8],
+	isServer: Bool,
+	ts: U64,
+	clientSessionId: U64,
+	padding: Slice[U8],
+	target: TargetAddr,
+	payload: Slice[U8],
+) -> Unit ! WireError {
+	if isServer {
+		dst.Push(SS2022_HEADER_SERVER_PACKET)
+		AppendU64BE(dst, ts)
+		AppendU64BE(dst, clientSessionId)
+		AppendU16BE(dst, padding.Len() as U16)
+	} else {
+		dst.Push(SS2022_HEADER_CLIENT_PACKET)
+		AppendU64BE(dst, ts)
+		AppendU16BE(dst, padding.Len() as U16)
+	}
+	dst.AppendSlice(padding)
+	try EncodeTargetAddr(dst, target)
+	dst.AppendSlice(payload)
+	.Ok(.())
+}
+
+fun ParseSs2022UdpBody(
+	plain: Slice[U8],
+	userId: String,
+	sessionId: U64,
+	packetId: U64,
+	isServer: Bool,
+	nowUnixSec: I64,
+) -> Ss2022UdpPacket ! WireError {
+	let wantType = if isServer {
+		SS2022_HEADER_SERVER_PACKET
+	} else {
+		SS2022_HEADER_CLIENT_PACKET
+	}
+	let minHdr = if isServer { 1 + 8 + 8 + 2 } else { 1 + 8 + 2 }
+	if plain.Len() < minHdr {
+		return .Err(WireError.New(.Truncated, "ss2022: truncated UDP body header"))
+	}
+	if plain[0] != wantType {
+		return .Err(WireError.New(.InvalidHeader, "ss2022: unexpected UDP body header type"))
+	}
+	let ts = ReadU64BE(plain, 1)
+	try ValidateSs2022Timestamp(ts, nowUnixSec)
+	var clientSid: U64 = 0u64
+	var off: I64 = 9
+	if isServer {
+		clientSid = ReadU64BE(plain, 9)
+		off = 17
+	}
+	let padLen = ReadU16BE(plain, off)
+	if padLen as I64 > SS2022_MAX_PADDING_LEN {
+		return .Err(WireError.New(.InvalidPadding, "ss2022: UDP padding length exceeds 900"))
+	}
+	off += 2
+	if plain.Len() - off < padLen as I64 {
+		return .Err(WireError.New(.InvalidPadding, "ss2022: truncated UDP padding"))
+	}
+	off += padLen as I64
+	let decAddr = try DecodeTargetAddr(plain[off..plain.Len()])
+	let payStart = off + decAddr.consumed
+	.Ok(Ss2022UdpPacket{
+		userId: userId
+		sessionId: sessionId
+		packetId: packetId
+		clientSessionId: clientSid
+		timestamp: ts
+		paddingLen: padLen
+		target: decAddr.addr
+		payload: SliceToList(plain[payStart..plain.Len()])
+	})
+}

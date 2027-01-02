@@ -1,0 +1,483 @@
+// Hardware-accelerated TLS 1.3 record cipher and full-duplex read/write halves.
+
+import std.crypto as scrypto
+import std.io
+import std.net
+import tls
+
+enum FastTlsAead {
+	Aes(scrypto.AesGcm)
+	ChaCha(scrypto.ChaCha20Poly1305)
+	Cleared
+}
+
+/// Zero-allocation RFC 8446 §5 TLS 1.3 per-direction record cipher backed directly by
+/// hardware-accelerated `std.crypto.AesGcm` / `std.crypto.ChaCha20Poly1305`.
+struct FastTlsRecordCipher {
+	aead: FastTlsAead
+	iv: Array[U8, 12]
+	seq: U64
+}
+
+def FastTlsRecordCipher {
+	fun FromHandoffKey(
+		cipherSuite: U16,
+		key: Slice[U8],
+		ivSlice: Slice[U8],
+		seq: U64,
+	) -> FastTlsRecordCipher ! io.IoError {
+		if ivSlice.Len() != 12 {
+			return .Err(io.IoError.New(.InvalidInput, "tls handoff: IV must be 12 bytes"))
+		}
+		var iv: Array[U8, 12] = Array.Zero()
+		var i: I64 = 0
+		for i < 12 {
+			iv[i] = ivSlice[i]
+			i += 1
+		}
+		let aead: FastTlsAead = if cipherSuite == 0x1301u16 {
+			match scrypto.AesGcm.New128(key) {
+				.Ok(c) => .Aes(c)
+				.Err(e) => return .Err(io.IoError.New(.Other, e.message))
+			}
+		} else if cipherSuite == 0x1302u16 {
+			match scrypto.AesGcm.New256(key) {
+				.Ok(c) => .Aes(c)
+				.Err(e) => return .Err(io.IoError.New(.Other, e.message))
+			}
+		} else if cipherSuite == 0x1303u16 {
+			match scrypto.ChaCha20Poly1305.New(key) {
+				.Ok(c) => .ChaCha(c)
+				.Err(e) => return .Err(io.IoError.New(.Other, e.message))
+			}
+		} else {
+			return .Err(io.IoError.New(.Other, "tls handoff: unknown cipher suite"))
+		}
+		.Ok(FastTlsRecordCipher{ aead: aead; iv: iv; seq: seq })
+	}
+
+	@NoGC
+	fun ComputeNonce(self) -> Array[U8, 12] {
+		var nonce = self.iv
+		let seq = self.seq
+		nonce[4] ^= ((seq >> 56u64) & 0xFFu64) as U8
+		nonce[5] ^= ((seq >> 48u64) & 0xFFu64) as U8
+		nonce[6] ^= ((seq >> 40u64) & 0xFFu64) as U8
+		nonce[7] ^= ((seq >> 32u64) & 0xFFu64) as U8
+		nonce[8] ^= ((seq >> 24u64) & 0xFFu64) as U8
+		nonce[9] ^= ((seq >> 16u64) & 0xFFu64) as U8
+		nonce[10] ^= ((seq >> 8u64) & 0xFFu64) as U8
+		nonce[11] ^= (seq & 0xFFu64) as U8
+		nonce
+	}
+
+	/// Appends a complete RFC 8446 `TLSCiphertext` record directly into `outWire` (zero per-record heap alloc).
+	fun EncryptRecordInto(
+		var self,
+		innerType: U8,
+		plaintext: Slice[U8],
+		innerScratch: List[U8],
+		outWire: List[U8],
+	) -> Unit ! io.IoError {
+		let ptLen = plaintext.Len()
+		if ptLen > tls.MAX_TLS_PLAINTEXT_LEN {
+			return .Err(io.IoError.New(.InvalidInput, "tls: plaintext exceeds 16384 bytes"))
+		}
+		if self.seq == 0xFFFFFFFFFFFFFFFFu64 {
+			return .Err(io.IoError.New(.Other, "tls: sequence number overflow"))
+		}
+		let innerLen = ptLen + 1
+		let ctLen = innerLen + 16
+		let hdr: Array[U8, 5] = [
+			tls.CONTENT_APPLICATION_DATA, 0x03u8, 0x03u8, ((ctLen >> 8) & 0xFF) as U8,
+			(ctLen & 0xFF) as U8,
+		]
+		let nonce = self.ComputeNonce()
+
+		innerScratch.Clear()
+		innerScratch.Reserve(innerLen)
+		if ptLen > 0 {
+			innerScratch.AppendSlice(plaintext)
+		}
+		innerScratch.Push(innerType)
+
+		outWire.Reserve(5 + ctLen)
+		let startOut = outWire.Len()
+		outWire.AppendSlice(hdr.AsSlice())
+
+		match self.aead {
+			.Aes(gcm) => match gcm.SealInto(outWire, nonce.AsSlice(), innerScratch.AsSlice(), hdr.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => {
+					// SAFETY: `startOut <= outWire.Len()` rolls back the partial record header/ciphertext without exposing uninitialized memory.
+					unsafe outWire.SetLen(startOut)
+					return .Err(io.IoError.New(.Other, e.message))
+				}
+			}
+			.ChaCha(cc) => match cc.SealInto(outWire, nonce.AsSlice(), innerScratch.AsSlice(), hdr.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => {
+					// SAFETY: `startOut <= outWire.Len()` rolls back the partial record header/ciphertext without exposing uninitialized memory.
+					unsafe outWire.SetLen(startOut)
+					return .Err(io.IoError.New(.Other, e.message))
+				}
+			}
+			.Cleared => {
+				// SAFETY: `startOut <= outWire.Len()` rolls back the 5-byte header appended above.
+				unsafe outWire.SetLen(startOut)
+				return .Err(io.IoError.New(.BrokenPipe, "tls: write cipher closed"))
+			}
+		}
+		self.seq += 1u64
+		.Ok(.())
+	}
+
+	/// Decrypts and authenticates an RFC 8446 `TLSCiphertext` record directly into `dst`,
+	/// stripping trailing zero padding in-place and returning the inner content type.
+	fun DecryptRecordInto(var self, hdr: Slice[U8], ciphertext: Slice[U8], dst: List[U8]) -> U8 ! io.IoError {
+		if hdr.Len() != 5 || hdr[0] != tls.CONTENT_APPLICATION_DATA || hdr[1] != 0x03u8 || hdr[2] != 0x03u8 {
+			return .Err(io.IoError.New(.Other, "tls: invalid TLSCiphertext record header"))
+		}
+		let ctLen = ciphertext.Len()
+		if ctLen < 17 || ctLen > tls.MAX_TLS_CIPHERTEXT_LEN {
+			return .Err(io.IoError.New(.Other, "tls: invalid TLSCiphertext length"))
+		}
+		if self.seq == 0xFFFFFFFFFFFFFFFFu64 {
+			return .Err(io.IoError.New(.Other, "tls: sequence number overflow"))
+		}
+		let nonce = self.ComputeNonce()
+		let startLen = dst.Len()
+		match self.aead {
+			.Aes(gcm) => match gcm.OpenInto(dst, nonce.AsSlice(), ciphertext, hdr) {
+				.Ok(_) => {}
+				.Err(e) => {
+					// SAFETY: `startLen <= dst.Len()` restores the caller's original slice length on AEAD failure.
+					unsafe dst.SetLen(startLen)
+					return .Err(io.IoError.New(.Other, e.message))
+				}
+			}
+			.ChaCha(cc) => match cc.OpenInto(dst, nonce.AsSlice(), ciphertext, hdr) {
+				.Ok(_) => {}
+				.Err(e) => {
+					// SAFETY: `startLen <= dst.Len()` restores the caller's original slice length on AEAD failure.
+					unsafe dst.SetLen(startLen)
+					return .Err(io.IoError.New(.Other, e.message))
+				}
+			}
+			.Cleared => return .Err(io.IoError.New(.BrokenPipe, "tls: read cipher closed"))
+		}
+		self.seq += 1u64
+
+		var end = dst.Len() - 1
+		for end >= startLen && dst[end] == 0u8 {
+			end -= 1
+		}
+		if end < startLen {
+			// SAFETY: `startLen <= dst.Len()` discards the malformed all-zero inner plaintext in-place.
+			unsafe dst.SetLen(startLen)
+			return .Err(io.IoError.New(.Other, "tls: missing inner content type"))
+		}
+		let innerType = dst[end]
+		if end - startLen > tls.MAX_TLS_PLAINTEXT_LEN {
+			// SAFETY: `startLen <= dst.Len()` discards the oversized plaintext in-place.
+			unsafe dst.SetLen(startLen)
+			return .Err(io.IoError.New(.Other, "tls: inner plaintext exceeds 16384 bytes"))
+		}
+		// SAFETY: `startLen <= end < dst.Len()`, truncating trailing innerType + zero padding in-place.
+		unsafe dst.SetLen(end)
+		.Ok(innerType)
+	}
+
+	fun Zeroize(var self) {
+		match self.aead {
+			.Aes(gcm) => {
+				var g = gcm
+				g.Zeroize()
+			}
+			.ChaCha(cc) => {
+				var c = cc
+				c.Zeroize()
+			}
+			.Cleared => {}
+		}
+		self.aead = .Cleared
+		scrypto.Zeroize(self.iv.AsSlice())
+		self.seq = 0u64
+	}
+}
+
+struct TlsReadHalf {
+	tcp: net.TcpStream
+	cipher: FastTlsRecordCipher
+	wireBuf: List[U8]
+	wireOff: I64
+	compactBuf: List[U8]
+	plainBuf: List[U8]
+	plainOff: I64
+	eof: Bool
+}
+
+struct TlsWriteHalf {
+	tcp: net.TcpStream
+	cipher: FastTlsRecordCipher
+	innerBuf: List[U8]
+	wireOutBuf: List[U8]
+}
+
+fun TlsReadHalfEnsureWire(st: ^TlsReadHalf, need: I64) -> Bool ! io.IoError {
+	for (*st).wireBuf.Len() - (*st).wireOff < need {
+		let avail = (*st).wireBuf.Len() - (*st).wireOff
+		if avail <= 0 {
+			(*st).wireBuf = ResetScratchBuf((*st).wireBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+			(*st).wireOff = 0
+		} else if (*st).wireOff >= 32_768 || (*st).wireBuf.Cap() - (*st).wireBuf.Len() < need - avail {
+			(*st).compactBuf.Clear()
+			(*st).compactBuf.AppendSlice((*st).wireBuf.AsSlice()[(*st).wireOff..(*st).wireBuf.Len()])
+			let oldWire = (*st).wireBuf
+			(*st).wireBuf = (*st).compactBuf
+			(*st).compactBuf = ResetScratchBuf(oldWire, STREAM_SCRATCH_MAX_RETAIN_CAP)
+			(*st).wireOff = 0
+		}
+		let missing = need - ((*st).wireBuf.Len() - (*st).wireOff)
+		let readSize = if missing > 65_624 { missing } else { 65_624 }
+		var t = (*st).tcp
+		let got = match t.Read((*st).wireBuf, readSize) {
+			.Ok(k) => k
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(e)
+			}
+		}
+		if got == 0 {
+			if (*st).wireBuf.Len() == (*st).wireOff {
+				return .Ok(false)
+			}
+			return .Err(io.IoError.New(.UnexpectedEof, "tls: unexpected EOF in record"))
+		}
+	}
+	.Ok(true)
+}
+
+fun TlsReadHalfRead(st: ^TlsReadHalf, dst: List[U8], max: I64) -> I64 ! io.IoError {
+	// 1. Drain any buffered leftover plaintext first.
+	if (*st).plainOff < (*st).plainBuf.Len() {
+		let avail = (*st).plainBuf.Len() - (*st).plainOff
+		let take = if max < avail { max } else { avail }
+		dst.AppendSlice((*st).plainBuf.AsSlice()[(*st).plainOff..(*st).plainOff + take])
+		(*st).plainOff += take
+		if (*st).plainOff >= (*st).plainBuf.Len() {
+			(*st).plainBuf = ResetScratchBuf((*st).plainBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+			(*st).plainOff = 0
+		}
+		return .Ok(take)
+	}
+	if (*st).eof {
+		return .Ok(0)
+	}
+
+	var totalApp: I64 = 0
+	for {
+		// If we already decrypted application data into `dst`, only continue coalescing if another
+		// complete TLS record is ALREADY buffered in `wireBuf` and `dst` still has room.
+		let availWire = (*st).wireBuf.Len() - (*st).wireOff
+		if totalApp > 0 {
+			if availWire < 5 {
+				break
+			}
+			let nextLen = (((*st).wireBuf[(*st).wireOff + 3] as I64) << 8) | ((*st).wireBuf[(*st).wireOff + 4] as I64)
+			if availWire < 5 + nextLen || max - totalApp < tls.MAX_TLS_PLAINTEXT_LEN {
+				break
+			}
+		} else {
+			let hasHdr = try TlsReadHalfEnsureWire(st, 5)
+			if !hasHdr {
+				(*st).eof = true
+				return .Ok(0)
+			}
+		}
+
+		let off0 = (*st).wireOff
+		let ctype = (*st).wireBuf[off0]
+		let recLen = (((*st).wireBuf[off0 + 3] as I64) << 8) | ((*st).wireBuf[off0 + 4] as I64)
+		if recLen > tls.MAX_TLS_CIPHERTEXT_LEN {
+			return .Err(io.IoError.New(.Other, "tls: record overflow"))
+		}
+		if (*st).wireBuf.Len() - (*st).wireOff < 5 + recLen {
+			let hasBody = try TlsReadHalfEnsureWire(st, 5 + recLen)
+			if !hasBody {
+				return .Err(io.IoError.New(.UnexpectedEof, "tls: unexpected EOF in record body"))
+			}
+		}
+
+		let recStart = (*st).wireOff
+		let bodyStart = recStart + 5
+		let bodyEnd = bodyStart + recLen
+		(*st).wireOff = bodyEnd
+
+		if ctype == tls.CONTENT_CHANGE_CIPHER_SPEC {
+			if (*st).wireOff >= (*st).wireBuf.Len() {
+				(*st).wireBuf = ResetScratchBuf((*st).wireBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+				(*st).wireOff = 0
+			}
+			continue
+		}
+		if ctype == tls.CONTENT_ALERT {
+			let isCloseNotify = recLen >= 2 && (*st).wireBuf[bodyStart + 1] == tls.ALERT_CLOSE_NOTIFY
+			if (*st).wireOff >= (*st).wireBuf.Len() {
+				(*st).wireBuf = ResetScratchBuf((*st).wireBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+				(*st).wireOff = 0
+			}
+			if isCloseNotify {
+				(*st).eof = true
+				return .Ok(totalApp)
+			}
+			if totalApp > 0 {
+				return .Ok(totalApp)
+			}
+			return .Err(io.IoError.New(.ConnectionReset, "tls: plaintext alert"))
+		}
+		if ctype != tls.CONTENT_APPLICATION_DATA {
+			return .Err(io.IoError.New(.Other, "tls: unexpected outer record type"))
+		}
+
+		let hdrSlice = (*st).wireBuf.AsSlice()[recStart..bodyStart]
+		let ctSlice = (*st).wireBuf.AsSlice()[bodyStart..bodyEnd]
+		let maxPlainEst = if recLen > 17 { recLen - 17 } else { 0 }
+		let canDirect = max - totalApp >= maxPlainEst
+
+		var cipher = (*st).cipher
+		if canDirect {
+			let dstBefore = dst.Len()
+			let innerType = try cipher.DecryptRecordInto(hdrSlice, ctSlice, dst)
+			(*st).cipher = cipher
+			let added = dst.Len() - dstBefore
+			if (*st).wireOff >= (*st).wireBuf.Len() {
+				(*st).wireBuf = ResetScratchBuf((*st).wireBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+				(*st).wireOff = 0
+			}
+			if innerType == tls.CONTENT_HANDSHAKE {
+				// SAFETY: `dstBefore <= dst.Len()` discards post-handshake TLS control bytes appended directly into `dst`.
+				unsafe dst.SetLen(dstBefore)
+				continue
+			}
+			if innerType == tls.CONTENT_ALERT {
+				let isCloseNotify = added >= 2 && dst[dstBefore + 1] == tls.ALERT_CLOSE_NOTIFY
+				// SAFETY: `dstBefore <= dst.Len()` removes the decrypted TLS alert bytes from the application output buffer.
+				unsafe dst.SetLen(dstBefore)
+				if isCloseNotify {
+					(*st).eof = true
+					return .Ok(totalApp)
+				}
+				if totalApp > 0 {
+					return .Ok(totalApp)
+				}
+				return .Err(io.IoError.New(.ConnectionReset, "tls: encrypted alert"))
+			}
+			if innerType == tls.CONTENT_APPLICATION_DATA {
+				if added == 0 {
+					continue
+				}
+				totalApp += added
+				if totalApp >= max {
+					break
+				}
+				continue
+			}
+			// SAFETY: `dstBefore <= dst.Len()` discards non-application-data inner TLS record bytes.
+			unsafe dst.SetLen(dstBefore)
+		} else {
+			(*st).plainBuf.Clear()
+			let innerType = try cipher.DecryptRecordInto(hdrSlice, ctSlice, (*st).plainBuf)
+			(*st).cipher = cipher
+			if (*st).wireOff >= (*st).wireBuf.Len() {
+				(*st).wireBuf = ResetScratchBuf((*st).wireBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+				(*st).wireOff = 0
+			}
+			if innerType == tls.CONTENT_HANDSHAKE {
+				(*st).plainBuf.Clear()
+				continue
+			}
+			if innerType == tls.CONTENT_ALERT {
+				let isCloseNotify = (*st).plainBuf.Len() >= 2 && (*st).plainBuf[1] == tls.ALERT_CLOSE_NOTIFY
+				(*st).plainBuf.Clear()
+				if isCloseNotify {
+					(*st).eof = true
+					return .Ok(totalApp)
+				}
+				if totalApp > 0 {
+					return .Ok(totalApp)
+				}
+				return .Err(io.IoError.New(.ConnectionReset, "tls: encrypted alert"))
+			}
+			if innerType == tls.CONTENT_APPLICATION_DATA {
+				let gotLen = (*st).plainBuf.Len()
+				if gotLen == 0 {
+					continue
+				}
+				let remRoom = max - totalApp
+				let take = if remRoom < gotLen { remRoom } else { gotLen }
+				dst.AppendSlice((*st).plainBuf.AsSlice()[0..take])
+				totalApp += take
+				if take < gotLen {
+					(*st).plainOff = take
+				} else {
+					(*st).plainBuf = ResetScratchBuf((*st).plainBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+					(*st).plainOff = 0
+				}
+				break
+			}
+			(*st).plainBuf.Clear()
+		}
+	}
+	.Ok(totalApp)
+}
+
+fun TlsWriteHalfWrite(st: ^TlsWriteHalf, data: Slice[U8]) -> Unit ! io.IoError {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		// Batch up to 4 × 16 KiB TLS records (64 KiB plaintext -> 65,624 wire bytes) per TCP write syscall.
+		(*st).wireOutBuf.Clear()
+		var batchPlain: I64 = 0
+		var cipher = (*st).cipher
+		for off < total && batchPlain < 65_536 {
+			let rem = total - off
+			let chunkLen = if rem > tls.MAX_TLS_PLAINTEXT_LEN {
+				tls.MAX_TLS_PLAINTEXT_LEN
+			} else {
+				rem
+			}
+			let res = cipher.EncryptRecordInto(
+				tls.CONTENT_APPLICATION_DATA,
+				data[off..off + chunkLen],
+				(*st).innerBuf,
+				(*st).wireOutBuf,
+			)
+			(*st).cipher = cipher
+			try res
+			off += chunkLen
+			batchPlain += chunkLen
+		}
+		var t = (*st).tcp
+		try WriteAllTcpSlice(var t, (*st).wireOutBuf.AsSlice())
+	}
+	(*st).wireOutBuf = ResetScratchBuf((*st).wireOutBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+	(*st).innerBuf = ResetScratchBuf((*st).innerBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+	.Ok(.())
+}
+
+fun TlsWriteHalfSendCloseNotify(st: ^TlsWriteHalf) {
+	let alert: Array[U8, 2] = [tls.ALERT_WARNING, tls.ALERT_CLOSE_NOTIFY]
+	(*st).wireOutBuf.Clear()
+	var cipher = (*st).cipher
+	match cipher.EncryptRecordInto(tls.CONTENT_ALERT, alert.AsSlice(), (*st).innerBuf, (*st).wireOutBuf) {
+		.Ok(_) => {
+			(*st).cipher = cipher
+			var t = (*st).tcp
+			_ = WriteAllTcpSlice(var t, (*st).wireOutBuf.AsSlice())
+		}
+		.Err(_) => {}
+	}
+}

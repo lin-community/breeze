@@ -1,0 +1,321 @@
+// Shadowsocks 2022 (TCP + SIP023 EIH + UDP) inbound handlers.
+
+import router
+import std.crypto as scrypto
+import std.net
+import std.time
+import wire
+
+// SS2022 Inbound (TCP + Optional SIP023 EIH + Anti-Replay + UDP Relay)
+// ============================================================================
+
+fun BuildSs2022UserKeys(ib: InboundConfig, keyLen: I64) -> List[wire.Ss2022UserKey] {
+	let out: List[wire.Ss2022UserKey] = []
+	for u in ib.users {
+		let keyStr = if u.psk.Len() > 0 { u.psk } else { u.password }
+		if let .Ok(pskBytes) = DecodeBase64Key(keyStr, keyLen, "ss2022 user") {
+			let uid = if u.id.Len() > 0 { u.id } else { u.username }
+			if let .Ok(uk) = wire.Ss2022UserKey.New(uid, pskBytes.AsSlice()) {
+				out.Push(uk)
+			}
+		}
+	}
+	out
+}
+
+fun HandleSs2022TcpInbound(
+	rt: DaemonRuntime,
+	ib: InboundConfig,
+	stream: RelayStream,
+	replayOpt: ?Mutex[wire.ReplayCache],
+	authCache: InboundAuthCache,
+) {
+	let method = match authCache.ssMethod {
+		.Some(m) => m
+		.None => match wire.Ss2022Method.FromName(ib.method) {
+			.Ok(m) => m
+			.Err(_) => {
+				stream.Close()
+				return
+			}
+		}
+	}
+	let saltLen = method.SaltLen()
+	let isMultiUser = authCache.ssIsMultiUser
+	let eihLen = if isMultiUser { wire.SS2022_EIH_LEN } else { 0 }
+	let fixedWireLen = wire.SS2022_REQ_FIXED_HDR_LEN + wire.SS2022_AEAD_TAG_LEN
+	let prefixMin = saltLen + eihLen + fixedWireLen
+
+	// Single read-ahead syscall captures fixed header, variable header, and any coalesced initial chunks.
+	let hdrBuf = List[U8].WithCapacity(4096)
+	for hdrBuf.Len() < prefixMin {
+		let got = match stream.Read(hdrBuf, 4096) {
+			.Ok(k) => k
+			.Err(_) => {
+				stream.Close()
+				return
+			}
+		}
+		if got == 0 {
+			stream.Close()
+			return
+		}
+	}
+
+	// Anti-replay salt check before decrypting variable header.
+	let salt = CloneSliceU8(hdrBuf.AsSlice()[0..saltLen])
+	if let .Some(repMu) = replayOpt {
+		let fresh: Bool = repMu.With(rc => (*rc).CheckSalt(salt.AsSlice(), NowUnixSeconds()))
+		if !fresh {
+			stream.Close()
+			return
+		}
+	}
+
+	// Resolve active PSK from precomputed cache (single-user or EIH multi-user).
+	var activePsk: List[U8] = []
+	if isMultiUser {
+		let encEih = hdrBuf.AsSlice()[saltLen..saltLen + wire.SS2022_EIH_LEN]
+		let uHash = match wire.DecryptSs2022TcpEih(authCache.ssServerIPsk.AsSlice(), salt.AsSlice(), encEih) {
+			.Ok(h) => h
+			.Err(_) => {
+				stream.Close()
+				return
+			}
+		}
+		let uIdx = match wire.LookupSs2022UserIndex(authCache.ssUserKeys.AsSlice(), uHash) {
+			.Some(idx) => idx
+			.None => {
+				stream.Close()
+				return
+			}
+		}
+		activePsk = authCache.ssUserKeys[uIdx].psk
+	} else {
+		activePsk = authCache.ssSinglePsk
+	}
+
+	// Decrypt fixed header to learn varLen, then ensure exact varLen + tag(16) bytes are buffered.
+	let subkey = match wire.DeriveSs2022SessionSubkey(activePsk.AsSlice(), salt.AsSlice()) {
+		.Ok(k) => k
+		.Err(_) => {
+			stream.Close()
+			return
+		}
+	}
+	let aead = match wire.Ss2022Aead.New(method, subkey.AsSlice()) {
+		.Ok(a) => a
+		.Err(_) => {
+			scrypto.Zeroize(subkey.AsSlice())
+			stream.Close()
+			return
+		}
+	}
+	scrypto.Zeroize(subkey.AsSlice())
+	var nonce = wire.NonceCounter.New()
+	let fixedPlain = List[U8].WithCapacity(wire.SS2022_REQ_FIXED_HDR_LEN)
+	let fixedSlice = hdrBuf.AsSlice()[saltLen + eihLen..prefixMin]
+	if let .Err(_) = aead.OpenInto(fixedPlain, nonce.nonce.AsSlice(), fixedSlice) {
+		stream.Close()
+		return
+	}
+	if let .Err(_) = nonce.Increment() {
+		stream.Close()
+		return
+	}
+	let fixedHdr = match wire.DecodeSs2022RequestFixedHeader(fixedPlain.AsSlice(), NowUnixSeconds()) {
+		.Ok(h) => h
+		.Err(_) => {
+			stream.Close()
+			return
+		}
+	}
+
+	let varWireLen = fixedHdr.varLen as I64 + wire.SS2022_AEAD_TAG_LEN
+	let reqTotal = prefixMin + varWireLen
+	if hdrBuf.Len() < reqTotal {
+		if let .Err(_) = stream.ReadExact(hdrBuf, reqTotal - hdrBuf.Len()) {
+			stream.Close()
+			return
+		}
+	}
+	fixedPlain.Clear()
+	if let .Err(_) = aead.OpenInto(fixedPlain, nonce.nonce.AsSlice(), hdrBuf.AsSlice()[prefixMin..reqTotal]) {
+		stream.Close()
+		return
+	}
+	if let .Err(_) = nonce.Increment() {
+		stream.Close()
+		return
+	}
+	let varHdr = match wire.DecodeSs2022RequestVarHeader(fixedPlain.AsSlice()) {
+		.Ok(v) => v
+		.Err(_) => {
+			stream.Close()
+			return
+		}
+	}
+	let trailingWire = if reqTotal < hdrBuf.Len() {
+		CloneSliceU8(hdrBuf.AsSlice()[reqTotal..hdrBuf.Len()])
+	} else {
+		let empty: List[U8] = []
+		empty
+	}
+
+	let action = rt.RouteActionFor(ib, varHdr.target, .Tcp)
+	let remote = match rt.outbounds.DialAction(action, varHdr.target, b"") {
+		.Ok(s) => s
+		.Err(_) => {
+			stream.Close()
+			return
+		}
+	}
+
+	let ssStream = NewSs2022ServerStreamWithWire(
+		stream,
+		method,
+		activePsk,
+		salt,
+		aead,
+		nonce,
+		varHdr.initialPayload,
+		trailingWire,
+	)
+	_ = RelayBidirectional(ssStream, remote, rt.pool, rt.config.limits.idleTimeoutMs)
+}
+
+fun RunSs2022UdpInboundLoop(
+	rt: DaemonRuntime,
+	ib: InboundConfig,
+	udpSock: net.UdpSocket,
+	replayMu: Mutex[wire.ReplayCache],
+) {
+	let method = match wire.Ss2022Method.FromName(ib.method) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	let isMultiUser = ib.users.Len() > 0
+	var singlePsk: List[U8] = []
+	var serverIPsk: List[U8] = []
+	var userKeys: List[wire.Ss2022UserKey] = []
+	if isMultiUser {
+		serverIPsk = match DecodeBase64Key(ib.serverIpsk, method.KeyLen(), "server_ipsk") {
+			.Ok(k) => k
+			.Err(_) => return
+		}
+		userKeys = BuildSs2022UserKeys(ib, method.KeyLen())
+	} else {
+		singlePsk = match DecodeBase64Key(ib.psk, method.KeyLen(), "psk") {
+			.Ok(k) => k
+			.Err(_) => return
+		}
+	}
+
+	let serverSessionId = NextRandU64()
+	let replyPacketId = box atomic.I64.New(0)
+	let batchBufs = NewUdpBatchBuffers(UDP_RELAY_BATCH_SIZE)
+	let metas: List[net.UdpRecvMeta] = List[net.UdpRecvMeta].WithCapacity(UDP_RELAY_BATCH_SIZE)
+	var sockMut = udpSock
+	sockMut.SetReadTimeout(time.Duration.FromMillis(500))
+
+	for !(*rt.stopped).Load() {
+		metas.Clear()
+		let cnt = match sockMut.RecvFromBatch(batchBufs.AsSlice(), wire.SS2022_MAX_UDP_PACKET_BYTES, metas) {
+			.Ok(k) => k
+			.Err(e) => {
+				if e.kind == .TimedOut || e.kind == .WouldBlock || e.kind == .Interrupted {
+					continue
+				}
+				return
+			}
+		}
+		let nowSec = NowUnixSeconds()
+		var bi: I64 = 0
+		for bi < cnt {
+			let meta = metas[bi]
+			let pktBuf = batchBufs[bi]
+			bi += 1
+			if meta.n <= 0 {
+				continue
+			}
+			let raw = pktBuf.AsSlice()[0..meta.n]
+			let dec = if isMultiUser {
+				match wire.DecodeSs2022UdpPacketWithEih(method, serverIPsk.AsSlice(), userKeys.AsSlice(), raw, nowSec) {
+					.Ok(p) => p
+					.Err(_) => continue
+				}
+			} else {
+				match wire.DecodeSs2022UdpPacket(method, singlePsk.AsSlice(), false, raw, nowSec) {
+					.Ok(p) => p
+					.Err(_) => continue
+				}
+			}
+
+			// Anti-replay check on (sessionId, packetId).
+			let fresh: Bool = replayMu.With(rc => (*rc).CheckUdpPacket(dec.sessionId, dec.packetId, nowSec))
+			if !fresh {
+				continue
+			}
+
+			let action = rt.RouteActionFor(ib, dec.target, .Udp)
+			if let .Block = action {
+				continue
+			}
+
+			// Pick reply PSK (single user or matched EIH user).
+			var replyPsk = singlePsk
+			if isMultiUser {
+				for u in userKeys {
+					if u.id == dec.userId {
+						replyPsk = u.psk
+						break
+					}
+				}
+			}
+
+			let clientAddr = meta.from
+			let clientSid = dec.sessionId
+			let natKey = "ss2022-udp-" + ib.tag + "-" + clientSid.ToString() + "-" + clientAddr.ToString()
+			let replySock = udpSock
+			let mCopy = method
+			let pskCopy = CloneListU8(replyPsk)
+			let pktIdCounter = replyPacketId
+			let onReply: UdpReplyHandler = (fromTarget: wire.TargetAddr, payload: Slice[U8]) => {
+				let pid = (*pktIdCounter).FetchAdd(1) as U64
+				let pad = match wire.GenerateSs2022Padding(8, 32) {
+					.Ok(p) => p
+					.Err(_) => {
+						let emptyPad: List[U8] = []
+						emptyPad
+					}
+				}
+				var xNonce: List[U8] = []
+				if let .ChaCha20Poly1305 = mCopy {
+					if let .Ok(rn) = rand.Bytes(wire.SS2022_XCHACHA_NONCE_LEN) {
+						xNonce = rn
+					}
+				}
+				if let .Ok(enc) = wire.EncodeSs2022UdpPacket(
+					mCopy,
+					pskCopy.AsSlice(),
+					true,
+					serverSessionId,
+					pid,
+					clientSid,
+					NowUnixSeconds() as U64,
+					pad.AsSlice(),
+					fromTarget,
+					payload,
+					xNonce.AsSlice(),
+				) {
+					var us = replySock
+					_ = us.SendTo(enc.AsSlice(), clientAddr)
+				}
+			}
+			_ = rt.udpNat.SendPacket(natKey, dec.target, dec.payload.AsSlice(), onReply)
+		}
+		ResetUdpBatchBuffers(batchBufs, cnt)
+	}
+}
+
+// ============================================================================

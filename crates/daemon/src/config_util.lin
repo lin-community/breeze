@@ -1,0 +1,229 @@
+// Host/port splitting, Base64/Hex key decoders, and ASCII string helpers.
+
+import wire
+
+/// Splits `"host:port"` or `"[ipv6]:port"` or bare `"host"` with optional explicit port.
+pub fun SplitHostAndPort(raw: String, explicitPort: U16) -> struct(String, U16) ! ConfigError {
+	let s = TrimAsciiSpace(raw)
+	if s.Len() == 0 {
+		return .Err(ConfigError.New("config: empty host/listen address"))
+	}
+	if s.ByteAt(0) == b'[' {
+		let close = FindByteAscii(s, b']')
+		if close <= 1 {
+			return .Err(ConfigError.New("config: malformed bracketed IPv6 address: " + raw))
+		}
+		let host = s.Slice(1, close)
+		if close + 1 == s.Len() {
+			return .Ok(.(host, explicitPort))
+		}
+		if s.ByteAt(close + 1) != b':' {
+			return .Err(ConfigError.New("config: malformed IPv6 host:port: " + raw))
+		}
+		let p = try ParsePortAllowZero(s.Slice(close + 2, s.Len()))
+		return .Ok(.(host, p))
+	}
+	var colonCount: I64 = 0
+	var lastColon: I64 = -1
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == b':' {
+			colonCount += 1
+			lastColon = i
+		}
+		i += 1
+	}
+	if colonCount == 1 {
+		let host = s.Slice(0, lastColon)
+		let p = try ParsePortAllowZero(s.Slice(lastColon + 1, s.Len()))
+		return .Ok(.(host, p))
+	}
+	// Bare IPv4, domain, or unbracketed IPv6 literal with explicit port.
+	.Ok(.(s, explicitPort))
+}
+
+/// Decodes a Base64-encoded SS2022 PSK and checks its exact byte length (`16` or `32`).
+pub fun DecodeBase64Key(b64: String, expectedLen: I64, label: String) -> List[U8] ! ConfigError {
+	let decoded = match wire.Base64StdDecode(TrimAsciiSpace(b64)) {
+		.Ok(b) => b
+		.Err(e) => return .Err(ConfigError.New("config: invalid base64 for " + label + ": " + e.ToString()))
+	}
+	if decoded.Len() != expectedLen {
+		return .Err(ConfigError.New("config: " + label + " must decode to " + expectedLen.ToString() + " bytes, got " + decoded.Len().ToString()))
+	}
+	.Ok(decoded)
+}
+
+/// Parses a SIP022/SIP023 PSK string (`"b64"` or `"serverIPskB64:userPskB64"`), returning `(eihKeys, leafPsk)`.
+pub fun ParseSs2022PskChain(raw: String, keyLen: I64) -> struct(List[List[U8]], List[U8]) ! ConfigError {
+	let parts = SplitByByte(TrimAsciiSpace(raw), b':')
+	if parts.Len() == 0 {
+		return .Err(ConfigError.New("config: empty ss2022 psk"))
+	}
+	let eihKeys: List[List[U8]] = []
+	var i: I64 = 0
+	for i + 1 < parts.Len() {
+		let k = try DecodeBase64Key(parts[i], keyLen, "ss2022 eih psk")
+		eihKeys.Push(k)
+		i += 1
+	}
+	let leaf = try DecodeBase64Key(parts[parts.Len() - 1], keyLen, "ss2022 psk")
+	.Ok(.(eihKeys, leaf))
+}
+
+/// Decodes an even-length ASCII hex string into raw bytes.
+pub fun DecodeHexBytes(raw: String) -> List[U8] ! ConfigError {
+	let s = TrimAsciiSpace(raw)
+	if s.Len() % 2 != 0 {
+		return .Err(ConfigError.New("config: hex string must have even length"))
+	}
+	let out = List[U8].WithCapacity(s.Len() / 2)
+	var i: I64 = 0
+	for i < s.Len() {
+		let hi = HexNibble(s.ByteAt(i))
+		let lo = HexNibble(s.ByteAt(i + 1))
+		if hi < 0 || lo < 0 {
+			return .Err(ConfigError.New("config: invalid hex character"))
+		}
+		out.Push(((hi << 4) | lo) as U8)
+		i += 2
+	}
+	.Ok(out)
+}
+
+/// Encodes bytes into lowercase ASCII hex.
+pub fun EncodeHexBytes(data: Slice[U8]) -> String {
+	let alpha = b"0123456789abcdef"
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < data.Len() {
+		let b = data[i] as I64
+		sb.AppendByte(alpha[(b >> 4) & 0xF])
+		sb.AppendByte(alpha[b & 0xF])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun HexNibble(c: U8) -> I64 {
+	if c >= b'0' && c <= b'9' {
+		return (c - b'0') as I64
+	}
+	if c >= b'a' && c <= b'f' {
+		return (c - b'a') as I64 + 10
+	}
+	if c >= b'A' && c <= b'F' {
+		return (c - b'A') as I64 + 10
+	}
+	-1
+}
+
+fun ParsePortString(s: String) -> U16 ! ConfigError {
+	let p = try ParsePortAllowZero(s)
+	if p == 0u16 {
+		return .Err(ConfigError.New("config: port must be in 1..65535"))
+	}
+	.Ok(p)
+}
+
+fun ParsePortAllowZero(s: String) -> U16 ! ConfigError {
+	let t = TrimAsciiSpace(s)
+	if t.Len() == 0 || t.Len() > 5 {
+		return .Err(ConfigError.New("config: invalid port: " + s))
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < t.Len() {
+		let c = t.ByteAt(i)
+		if c < b'0' || c > b'9' {
+			return .Err(ConfigError.New("config: non-digit in port: " + s))
+		}
+		acc = acc * 10 + (c - b'0') as I64
+		i += 1
+	}
+	if acc < 0 || acc > 65535 {
+		return .Err(ConfigError.New("config: port out of range: " + s))
+	}
+	.Ok(acc as U16)
+}
+
+pub fun AsciiLowerString(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		if c >= b'A' && c <= b'Z' {
+			sb.AppendByte(c + 32u8)
+		} else {
+			sb.AppendByte(c)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+pub fun TrimAsciiSpace(s: String) -> String {
+	var start: I64 = 0
+	var end = s.Len()
+	for start < end {
+		let c = s.ByteAt(start)
+		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+			start += 1
+		} else {
+			break
+		}
+	}
+	for end > start {
+		let c = s.ByteAt(end - 1)
+		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+			end -= 1
+		} else {
+			break
+		}
+	}
+	s.Slice(start, end)
+}
+
+fun EndsWithAscii(s: String, suffix: String) -> Bool {
+	if suffix.Len() > s.Len() {
+		return false
+	}
+	let off = s.Len() - suffix.Len()
+	var i: I64 = 0
+	for i < suffix.Len() {
+		if s.ByteAt(off + i) != suffix.ByteAt(i) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun FindByteAscii(s: String, target: U8) -> I64 {
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == target {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun SplitByByte(s: String, sep: U8) -> List[String] {
+	let out: List[String] = []
+	if s.Len() == 0 {
+		return out
+	}
+	var start: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == sep {
+			out.Push(s.Slice(start, i))
+			start = i + 1
+		}
+		i += 1
+	}
+	out.Push(s.Slice(start, s.Len()))
+	out
+}

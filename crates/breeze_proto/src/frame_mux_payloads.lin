@@ -1,0 +1,314 @@
+//! Framed-Mux control and address payload codecs: `WireAddr`, `SYN`, `ADMISSION_REJECT`,
+//! `GOAWAY`, and `WINDOW_UPDATE`.
+
+/// Wire target endpoint carried inside 0x01 SYN frames.
+pub struct WireAddr {
+	pub addrType: U8 // ADDR_TYPE_IPV4 (0x01), ADDR_TYPE_FQDN (0x03), ADDR_TYPE_IPV6 (0x04)
+	pub ipv4: Array[U8, 4]
+	pub ipv6: Array[U8, 16]
+	pub host: String
+	pub port: U16
+}
+
+def WireAddr {
+	pub fun IPv4(ip: Array[U8, 4], port: U16) -> WireAddr {
+		WireAddr{
+			addrType: ADDR_TYPE_IPV4
+			ipv4: ip
+			ipv6: Array.Zero()
+			host: ""
+			port: port
+		}
+	}
+
+	pub fun IPv6(ip: Array[U8, 16], port: U16) -> WireAddr {
+		WireAddr{
+			addrType: ADDR_TYPE_IPV6
+			ipv4: Array.Zero()
+			ipv6: ip
+			host: ""
+			port: port
+		}
+	}
+
+	pub fun FQDN(host: String, port: U16) -> WireAddr {
+		WireAddr{
+			addrType: ADDR_TYPE_FQDN
+			ipv4: Array.Zero()
+			ipv6: Array.Zero()
+			host: host
+			port: port
+		}
+	}
+}
+
+/// Encodes `AddrType(1B) | Addr | Port(2B BE)`.
+pub fun EncodeWireAddr(addr: WireAddr) -> List[U8] ! ProtoError {
+	if addr.port == 0u16 {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: wire address port must be non-zero"))
+	}
+	if addr.addrType == ADDR_TYPE_IPV4 {
+		let out = List[U8].WithCapacity(7)
+		out.Push(ADDR_TYPE_IPV4)
+		out.AppendSlice(addr.ipv4.AsSlice())
+		AppendU16BE(out, addr.port)
+		return .Ok(out)
+	}
+	if addr.addrType == ADDR_TYPE_IPV6 {
+		let out = List[U8].WithCapacity(19)
+		out.Push(ADDR_TYPE_IPV6)
+		out.AppendSlice(addr.ipv6.AsSlice())
+		AppendU16BE(out, addr.port)
+		return .Ok(out)
+	}
+	if addr.addrType == ADDR_TYPE_FQDN {
+		if addr.host.Len() == 0 || addr.host.Len() > MAX_DOMAIN_LEN {
+			return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: invalid FQDN length"))
+		}
+		let out = List[U8].WithCapacity(4 + addr.host.Len())
+		out.Push(ADDR_TYPE_FQDN)
+		out.Push(addr.host.Len() as U8)
+		AppendStringBytes(out, addr.host)
+		AppendU16BE(out, addr.port)
+		return .Ok(out)
+	}
+	.Err(ProtoError.New(.InvalidFrame, "breeze-mux: invalid wire address type"))
+}
+
+/// Decoded wire address and byte count consumed.
+pub struct DecodedWireAddr {
+	pub addr: WireAddr
+	pub consumed: I64
+}
+
+/// Decodes `AddrType(1B) | Addr | Port(2B BE)`.
+pub fun DecodeWireAddr(raw: Slice[U8]) -> DecodedWireAddr ! ProtoError {
+	if raw.Len() < 4 {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: truncated wire address"))
+	}
+	let kind = raw[0]
+	if kind == ADDR_TYPE_IPV4 {
+		if raw.Len() < 7 {
+			return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: truncated IPv4 wire address"))
+		}
+		let port = ReadU16BE(raw, 5)
+		if port == 0u16 {
+			return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: zero port in IPv4 address"))
+		}
+		var ip4: Array[U8, 4] = Array.Zero()
+		ip4[0] = raw[1]
+		ip4[1] = raw[2]
+		ip4[2] = raw[3]
+		ip4[3] = raw[4]
+		return .Ok(DecodedWireAddr{ addr: WireAddr.IPv4(ip4, port); consumed: 7 })
+	}
+	if kind == ADDR_TYPE_IPV6 {
+		if raw.Len() < 19 {
+			return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: truncated IPv6 wire address"))
+		}
+		let port = ReadU16BE(raw, 17)
+		if port == 0u16 {
+			return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: zero port in IPv6 address"))
+		}
+		let ip6 = SliceToArr16(raw, 1)
+		return .Ok(DecodedWireAddr{ addr: WireAddr.IPv6(ip6, port); consumed: 19 })
+	}
+	if kind == ADDR_TYPE_FQDN {
+		let dLen = raw[1] as I64
+		if dLen == 0 || raw.Len() < 2 + dLen + 2 {
+			return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: truncated FQDN wire address"))
+		}
+		let port = ReadU16BE(raw, 2 + dLen)
+		if port == 0u16 {
+			return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: zero port in FQDN address"))
+		}
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < dLen {
+			sb.AppendByte(raw[2 + i])
+			i += 1
+		}
+		return .Ok(DecodedWireAddr{ addr: WireAddr.FQDN(sb.Build(), port); consumed: 4 + dLen })
+	}
+	.Err(ProtoError.New(.InvalidFrame, "breeze-mux: unsupported wire address type"))
+}
+
+/// Decoded target endpoint of a 0x01 SYN frame.
+pub struct SYNPayload {
+	pub network: U8 // WIRE_NET_TCP (0x01) or WIRE_NET_UDP (0x02)
+	pub addr: WireAddr
+}
+
+/// Encodes a 0x01 SYN payload.
+pub fun EncodeSYNPayload(network: U8, addr: WireAddr) -> List[U8] ! ProtoError {
+	if network != WIRE_NET_TCP && network != WIRE_NET_UDP {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: invalid SYN network byte"))
+	}
+	let addrBytes = try EncodeWireAddr(addr)
+	let out = List[U8].WithCapacity(1 + addrBytes.Len())
+	out.Push(network)
+	out.AppendSlice(addrBytes.AsSlice())
+	.Ok(out)
+}
+
+/// Decodes a 0x01 SYN payload.
+pub fun DecodeSYNPayload(raw: Slice[U8]) -> SYNPayload ! ProtoError {
+	if raw.Len() < 4 {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: truncated SYN payload"))
+	}
+	let netByte = raw[0]
+	if netByte != WIRE_NET_TCP && netByte != WIRE_NET_UDP {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: invalid SYN network byte"))
+	}
+	let dec = try DecodeWireAddr(raw[1..raw.Len()])
+	if 1 + dec.consumed != raw.Len() {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: trailing bytes in SYN payload"))
+	}
+	.Ok(SYNPayload{ network: netByte; addr: dec.addr })
+}
+
+/// Structured 0x07 ADMISSION_REJECT wire payload.
+pub struct AdmissionRejectInfo {
+	pub reasonCode: U8
+	pub retryAfterMs: U16
+	pub maxPrewarm: U8
+	pub hints: String
+}
+
+/// Encodes 0x07 ADMISSION_REJECT:
+/// `ReasonCode(1B) | RetryAfterMs(2B BE, clamped [500,60000]) | MaxPrewarm(1B, 0..1) | HintsLen(2B BE) | Hints`
+pub fun EncodeAdmissionRejectPayload(info: AdmissionRejectInfo) -> List[U8] ! ProtoError {
+	if info.reasonCode < REJECT_SOFT_LIMIT_VIP_ONLY || info.reasonCode > REJECT_DEVICE_LIMIT_EXCEEDED {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: invalid admission reject reason"))
+	}
+	var retry = info.retryAfterMs
+	if retry < MIN_RETRY_AFTER_MS {
+		retry = MIN_RETRY_AFTER_MS
+	}
+	if retry > MAX_RETRY_AFTER_MS {
+		retry = MAX_RETRY_AFTER_MS
+	}
+	let maxPrewarm: U8 = if info.maxPrewarm > 1u8 {
+		1u8
+	} else {
+		info.maxPrewarm
+	}
+	if info.hints.Len() > MAX_REJECT_HINTS_LEN {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: admission reject hints exceed 256 bytes"))
+	}
+	let out = List[U8].WithCapacity(6 + info.hints.Len())
+	out.Push(info.reasonCode)
+	AppendU16BE(out, retry)
+	out.Push(maxPrewarm)
+	AppendU16BE(out, info.hints.Len() as U16)
+	AppendStringBytes(out, info.hints)
+	.Ok(out)
+}
+
+/// Decodes 0x07 ADMISSION_REJECT payload.
+pub fun DecodeAdmissionRejectPayload(raw: Slice[U8]) -> AdmissionRejectInfo ! ProtoError {
+	if raw.Len() < MIN_REJECT_PAYLOAD_LEN || raw.Len() > MAX_REJECT_PAYLOAD_LEN {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: invalid admission reject payload length"))
+	}
+	let reason = raw[0]
+	if reason < REJECT_SOFT_LIMIT_VIP_ONLY || reason > REJECT_DEVICE_LIMIT_EXCEEDED {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: invalid admission reject reason"))
+	}
+	var retry = ReadU16BE(raw, 1)
+	if retry < MIN_RETRY_AFTER_MS {
+		retry = MIN_RETRY_AFTER_MS
+	}
+	if retry > MAX_RETRY_AFTER_MS {
+		retry = MAX_RETRY_AFTER_MS
+	}
+	let maxPrewarm: U8 = if raw[3] > 1u8 { 1u8 } else { raw[3] }
+	let hintsLen = ReadU16BE(raw, 4) as I64
+	if hintsLen > MAX_REJECT_HINTS_LEN || 6 + hintsLen != raw.Len() {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: invalid admission reject hints length"))
+	}
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < hintsLen {
+		sb.AppendByte(raw[6 + i])
+		i += 1
+	}
+	.Ok(AdmissionRejectInfo{
+		reasonCode: reason
+		retryAfterMs: retry
+		maxPrewarm: maxPrewarm
+		hints: sb.Build()
+	})
+}
+
+/// Exact 7-byte 0x08 GOAWAY payload.
+pub struct GoAwayPayload {
+	pub lastStreamID: U32
+	pub drainTimeoutMs: U16
+	pub reasonCode: U8
+}
+
+/// Encodes 0x08 GOAWAY: `LastStreamID(4B BE) | DrainTimeoutMs(2B BE, clamped [1000,60000]) | ReasonCode(1B)`.
+pub fun EncodeGoAwayPayload(g: GoAwayPayload) -> List[U8] ! ProtoError {
+	if g.reasonCode > GOAWAY_OVERLOAD_SHED {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: invalid GOAWAY reason"))
+	}
+	var drain = g.drainTimeoutMs
+	if drain == 0u16 {
+		drain = DEFAULT_DRAIN_TIMEOUT_MS
+	}
+	if drain < MIN_DRAIN_TIMEOUT_MS {
+		drain = MIN_DRAIN_TIMEOUT_MS
+	}
+	if drain > MAX_DRAIN_TIMEOUT_MS {
+		drain = MAX_DRAIN_TIMEOUT_MS
+	}
+	let out = List[U8].WithCapacity(GOAWAY_PAYLOAD_LEN)
+	AppendU32BE(out, g.lastStreamID)
+	AppendU16BE(out, drain)
+	out.Push(g.reasonCode)
+	.Ok(out)
+}
+
+/// Decodes 0x08 GOAWAY payload.
+pub fun DecodeGoAwayPayload(raw: Slice[U8]) -> GoAwayPayload ! ProtoError {
+	if raw.Len() != GOAWAY_PAYLOAD_LEN {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: GOAWAY payload must be 7 bytes"))
+	}
+	if raw[6] > GOAWAY_OVERLOAD_SHED {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: invalid GOAWAY reason"))
+	}
+	var drain = ReadU16BE(raw, 4)
+	if drain < MIN_DRAIN_TIMEOUT_MS {
+		drain = MIN_DRAIN_TIMEOUT_MS
+	}
+	if drain > MAX_DRAIN_TIMEOUT_MS {
+		drain = MAX_DRAIN_TIMEOUT_MS
+	}
+	.Ok(GoAwayPayload{
+		lastStreamID: ReadU32BE(raw, 0)
+		drainTimeoutMs: drain
+		reasonCode: raw[6]
+	})
+}
+
+/// Encodes 4-byte non-zero `0x05 WINDOW_UPDATE` delta.
+pub fun EncodeWindowUpdatePayload(delta: U32) -> List[U8] ! ProtoError {
+	if delta == 0u32 {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: WINDOW_UPDATE delta must be non-zero"))
+	}
+	let out = List[U8].WithCapacity(4)
+	AppendU32BE(out, delta)
+	.Ok(out)
+}
+
+/// Decodes 4-byte non-zero `0x05 WINDOW_UPDATE` delta.
+pub fun DecodeWindowUpdatePayload(raw: Slice[U8]) -> U32 ! ProtoError {
+	if raw.Len() != 4 {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: WINDOW_UPDATE payload must be 4 bytes"))
+	}
+	let delta = ReadU32BE(raw, 0)
+	if delta == 0u32 {
+		return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: WINDOW_UPDATE delta must be non-zero"))
+	}
+	.Ok(delta)
+}

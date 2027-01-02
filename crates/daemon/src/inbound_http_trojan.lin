@@ -1,0 +1,326 @@
+// HTTP CONNECT and Trojan (TCP/UDP + fallback) inbound handlers.
+
+import router
+import std.net
+import std.rand
+import wire
+
+// HTTP CONNECT Inbound (Strict RFC 9110 + Optional Basic 407 Auth)
+// ============================================================================
+
+fun HandleHttpConnectInbound(rt: DaemonRuntime, ib: InboundConfig, stream: RelayStream) {
+	let buf = List[U8].WithCapacity(1024)
+	var parsedOpt: ?wire.HttpConnectRequest = .None
+	for buf.Len() < wire.HTTP_DEFAULT_MAX_HEADER_BYTES {
+		let n = match stream.Read(buf, 2048) {
+			.Ok(k) => k
+			.Err(_) => {
+				stream.Close()
+				return
+			}
+		}
+		if n == 0 {
+			stream.Close()
+			return
+		}
+		match wire.ParseHttpConnectRequest(buf.AsSlice(), wire.HTTP_DEFAULT_MAX_HEADER_BYTES) {
+			.Ok(req) => {
+				parsedOpt = .Some(req)
+				break
+			}
+			.Err(e) => {
+				if e.Is(.Truncated) {
+					continue
+				}
+				if let .Ok(errResp) = wire.BuildHttpConnectErrorResponse(400u16, "Bad Request") {
+					_ = stream.WriteAll(errResp.AsSlice())
+				}
+				stream.Close()
+				return
+			}
+		}
+	}
+	let req = match parsedOpt {
+		.Some(r) => r
+		.None => {
+			if let .Ok(errResp) = wire.BuildHttpConnectErrorResponse(431u16, "Request Header Fields Too Large") {
+				_ = stream.WriteAll(errResp.AsSlice())
+			}
+			stream.Close()
+			return
+		}
+	}
+
+	if InboundRequiresUserPass(ib) {
+		var authed = false
+		if let .Some(authVal) = req.proxyAuth {
+			if let .Ok(creds) = wire.DecodeBasicAuthHeader(authVal) {
+				authed = VerifyUserPassInbound(ib, creds.username, creds.password)
+			}
+		}
+		if !authed {
+			if let .Ok(resp407) = wire.BuildHttpConnectResponse407("breeze") {
+				_ = stream.WriteAll(resp407.AsSlice())
+			}
+			stream.Close()
+			return
+		}
+	}
+
+	let tail = if req.headerLen < buf.Len() {
+		CloneSliceU8(buf.AsSlice()[req.headerLen..buf.Len()])
+	} else {
+		let empty: List[U8] = []
+		empty
+	}
+
+	let action = rt.RouteActionFor(ib, req.target, .Tcp)
+	let remote = match rt.outbounds.DialAction(action, req.target, tail.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => {
+			let code = if e.kind == .PermissionDenied {
+				403u16
+			} else {
+				502u16
+			}
+			let reason = if e.kind == .PermissionDenied {
+				"Forbidden"
+			} else {
+				"Bad Gateway"
+			}
+			if let .Ok(errResp) = wire.BuildHttpConnectErrorResponse(code, reason) {
+				_ = stream.WriteAll(errResp.AsSlice())
+			}
+			stream.Close()
+			return
+		}
+	}
+
+	let okResp = wire.BuildHttpConnectResponse200()
+	if let .Err(_) = stream.WriteAll(okResp.AsSlice()) {
+		remote.Close()
+		stream.Close()
+		return
+	}
+	_ = RelayBidirectional(stream, remote, rt.pool, rt.config.limits.idleTimeoutMs)
+}
+
+// ============================================================================
+
+// Trojan Inbound (Constant-Time SHA-224 Auth + TCP + UDP + Fallback)
+// ============================================================================
+
+fun BuildTrojanAuthTable(ib: InboundConfig) -> wire.TrojanAuthTable {
+	var tbl = wire.TrojanAuthTable.New()
+	if ib.password.Len() > 0 {
+		tbl.AddPassword("default", ib.password)
+	}
+	var idx: I64 = 0
+	for u in ib.users {
+		let pw = if u.password.Len() > 0 {
+			u.password
+		} else {
+			u.psk
+		}
+		if pw.Len() > 0 {
+			let uid = if u.id.Len() > 0 {
+				u.id
+			} else {
+				"user-" + idx.ToString()
+			}
+			tbl.AddPassword(uid, pw)
+		}
+		idx += 1
+	}
+	tbl
+}
+
+fun HandleTrojanInbound(rt: DaemonRuntime, ib: InboundConfig, stream: RelayStream, authCache: InboundAuthCache) {
+	let authTable = match authCache.trojanAuth {
+		.Some(t) => t
+		.None => BuildTrojanAuthTable(ib)
+	}
+	let buf = List[U8].WithCapacity(wire.TROJAN_MAX_HEADER_LEN)
+	var headerOpt: ?wire.TrojanRequestHeader = .None
+
+	for buf.Len() < wire.TROJAN_MAX_HEADER_LEN {
+		let n = match stream.Read(buf, wire.TROJAN_MAX_HEADER_LEN - buf.Len()) {
+			.Ok(k) => k
+			.Err(_) => {
+				stream.Close()
+				return
+			}
+		}
+		if n == 0 {
+			stream.Close()
+			return
+		}
+		let cls = wire.ClassifyTrojanHeader(buf.AsSlice())
+		match cls.state {
+			.Complete => {
+				headerOpt = cls.header
+				break
+			}
+			.Incomplete => continue
+			.Invalid => {
+				if ib.tls.fallbackAddr.Len() > 0 {
+					ForwardFallbackStream(rt, ib.tls.fallbackAddr, buf, stream)
+				} else {
+					stream.Close()
+				}
+				return
+			}
+		}
+	}
+
+	let hdr = match headerOpt {
+		.Some(h) => h
+		.None => {
+			if ib.tls.fallbackAddr.Len() > 0 {
+				ForwardFallbackStream(rt, ib.tls.fallbackAddr, buf, stream)
+			} else {
+				stream.Close()
+			}
+			return
+		}
+	}
+
+	// Constant-time password hash verification.
+	let authed = match authTable.Lookup(hdr.hash) {
+		.Some(_) => true
+		.None => false
+	}
+	if !authed {
+		if ib.tls.fallbackAddr.Len() > 0 {
+			ForwardFallbackStream(rt, ib.tls.fallbackAddr, buf, stream)
+		} else {
+			stream.Close()
+		}
+		return
+	}
+
+	let tail = if hdr.consumed < buf.Len() {
+		CloneSliceU8(buf.AsSlice()[hdr.consumed..buf.Len()])
+	} else {
+		let empty: List[U8] = []
+		empty
+	}
+
+	if hdr.command == wire.TROJAN_CMD_UDP_ASSOCIATE {
+		if !ib.udp {
+			stream.Close()
+			return
+		}
+		HandleTrojanUdpStream(rt, ib, stream.WithPrefix(tail))
+		return
+	}
+
+	// TROJAN_CMD_CONNECT
+	let action = rt.RouteActionFor(ib, hdr.addr, .Tcp)
+	let remote = match rt.outbounds.DialAction(action, hdr.addr, b"") {
+		.Ok(s) => s
+		.Err(_) => {
+			stream.Close()
+			return
+		}
+	}
+	_ = RelayBidirectional(stream.WithPrefix(tail), remote, rt.pool, rt.config.limits.idleTimeoutMs)
+}
+
+fun HandleTrojanUdpStream(rt: DaemonRuntime, ib: InboundConfig, stream: RelayStream) {
+	let writeMu = Mutex[RelayStream].New(stream)
+	let natKey = "trojan-udp-" + ib.tag + "-" + NextRandU64().ToString()
+	defer {
+		rt.udpNat.Remove(natKey)
+		stream.Close()
+	}
+
+	stream.SetReadTimeoutMs(rt.config.limits.udpIdleTimeoutMs)
+	var buf = List[U8].WithCapacity(4096)
+	var compactBuf: List[U8] = []
+	var payloadBuf: List[U8] = []
+	for !(*rt.stopped).Load() {
+		// Decode as many complete Trojan UDP frames as currently buffered.
+		for buf.Len() > 0 {
+			match wire.DecodeTrojanUdpPacket(buf.AsSlice()) {
+				.Ok(pkt) => {
+					payloadBuf.Clear()
+					payloadBuf.AppendSlice(pkt.PayloadSlice(buf.AsSlice()))
+					let target = pkt.addr
+					let consumed = pkt.totalLen
+					if consumed >= buf.Len() {
+						buf = ResetScratchBuf(buf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+					} else {
+						compactBuf.Clear()
+						compactBuf.AppendSlice(buf.AsSlice()[consumed..buf.Len()])
+						let oldBuf = buf
+						buf = compactBuf
+						compactBuf = ResetScratchBuf(oldBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+					}
+
+					let action = rt.RouteActionFor(ib, target, .Udp)
+					if let .Block = action {
+						payloadBuf = ResetScratchBuf(payloadBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+						continue
+					}
+					let wMu = writeMu
+					let onReply: UdpReplyHandler = (fromTarget: wire.TargetAddr, replyPayload: Slice[U8]) => {
+						let enc = List[U8].WithCapacity(32 + replyPayload.Len())
+						if let .Ok(_) = wire.EncodeTrojanUdpPacket(enc, fromTarget, replyPayload) {
+							wMu.With { s =>
+								_ = (*s).WriteAllList(enc)
+							}
+						}
+					}
+					_ = rt.udpNat.SendPacket(natKey, target, payloadBuf.AsSlice(), onReply)
+					payloadBuf = ResetScratchBuf(payloadBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+				}
+				.Err(e) => {
+					if e.Is(.Truncated) {
+						break
+					}
+					return
+				}
+			}
+		}
+
+		let n = match stream.Read(buf, 4096) {
+			.Ok(k) => k
+			.Err(_) => return
+		}
+		if n == 0 {
+			return
+		}
+	}
+}
+
+fun NextRandU64() -> U64 {
+	match rand.U64() {
+		.Ok(v) => v
+		.Err(_) => NowMonotonicMs() as U64
+	}
+}
+
+fun ForwardFallbackTcp(rt: DaemonRuntime, fallbackAddr: String, rawPrefix: List[U8], tcp: net.TcpStream) {
+	let stream = RelayStream.FromTcpWithPrefix(tcp, rawPrefix)
+	ForwardFallbackStream(rt, fallbackAddr, [], stream)
+}
+
+fun ForwardFallbackStream(rt: DaemonRuntime, fallbackAddr: String, rawPrefix: List[U8], clientStream: RelayStream) {
+	let parsed = match SplitHostAndPort(fallbackAddr, 80u16) {
+		.Ok(p) => p
+		.Err(_) => {
+			clientStream.Close()
+			return
+		}
+	}
+	let fbTcp = match DialTcpHostPort(parsed.0, parsed.1, rt.config.limits.dialTimeoutMs) {
+		.Ok(s) => s
+		.Err(_) => {
+			clientStream.Close()
+			return
+		}
+	}
+	let fbStream = RelayStream.FromTcp(fbTcp)
+	_ = RelayBidirectional(clientStream.WithPrefix(rawPrefix), fbStream, rt.pool, rt.config.limits.idleTimeoutMs)
+}

@@ -1,0 +1,152 @@
+//! C ABI exports for thread-safe generational `ReplayCache` handles.
+
+import core.atomic
+import wire
+
+// ---------------------------------------------------------------------------
+// Stateful Handle: ReplayCache
+// ---------------------------------------------------------------------------
+
+struct ReplayTable {
+	pub slots: List[?Mutex[wire.ReplayCache]]
+	pub gens: List[U32]
+	pub free: List[I64]
+}
+
+let gReplayTable: Mutex[?^ReplayTable] = Mutex[?^ReplayTable].New(.None)
+let gReplayActive: atomic.I64 = atomic.I64.New(0)
+
+fun ReplayInsert(rc: wire.ReplayCache) -> U64 {
+	let wrapped = Mutex[wire.ReplayCache].New(rc)
+	gReplayTable.With { optPtr =>
+		let tbl = match *optPtr {
+			.Some(t) => t
+			.None => {
+				let nt = box ReplayTable{ slots: []; gens: []; free: [] }
+				*optPtr = .Some(nt)
+				nt
+			}
+		}
+		var idx: I64 = 0
+		var gen: U32 = 1u32
+		if !tbl.free.IsEmpty() {
+			idx = tbl.free[tbl.free.Len() - 1]
+			_ = tbl.free.Pop()
+			tbl.slots.Set(idx, .Some(wrapped))
+			gen = tbl.gens[idx]
+		} else {
+			idx = tbl.slots.Len()
+			if idx < 0 || idx >= 0x7FFFFFFF {
+				return 0u64
+			}
+			tbl.slots.Push(.Some(wrapped))
+			tbl.gens.Push(1u32)
+			gen = 1u32
+		}
+		_ = gReplayActive.FetchAdd(1)
+		EncodeHandle(HANDLE_TAG_REPLAY, gen, idx)
+	}
+}
+
+fun ReplayLookup(handle: U64) -> ?Mutex[wire.ReplayCache] {
+	let dec = DecodeHandle(HANDLE_TAG_REPLAY, handle)
+	if !dec.valid {
+		return .None
+	}
+	gReplayTable.With { optPtr =>
+		let tbl = match *optPtr {
+			.Some(t) => t
+			.None => return .None
+		}
+		if dec.idx < 0 || dec.idx >= tbl.slots.Len() || tbl.gens[dec.idx] != dec.gen {
+			return .None
+		}
+		tbl.slots[dec.idx]
+	}
+}
+
+fun ReplayRemove(handle: U64) -> Bool {
+	let dec = DecodeHandle(HANDLE_TAG_REPLAY, handle)
+	if !dec.valid {
+		return false
+	}
+	gReplayTable.With { optPtr =>
+		let tbl = match *optPtr {
+			.Some(t) => t
+			.None => return false
+		}
+		if dec.idx < 0 || dec.idx >= tbl.slots.Len() || tbl.gens[dec.idx] != dec.gen {
+			return false
+		}
+		if let .Some(_) = tbl.slots[dec.idx] {
+			tbl.slots.Set(dec.idx, .None)
+			tbl.gens.Set(dec.idx, NextHandleGen(dec.gen))
+			tbl.free.Push(dec.idx)
+			_ = gReplayActive.FetchSub(1)
+			return true
+		}
+		false
+	}
+}
+
+/// Creates a bounded dual-generation anti-replay cache handle. Returns `0` on invalid arguments.
+@Export("breeze_replay_new")
+pub fun BreezeReplayNew(maxItemsPerEpoch: I64, epochSec: I64, nowSec: I64) -> U64 {
+	if maxItemsPerEpoch <= 0 {
+		return 0u64
+	}
+	let res = recover {
+		match wire.ReplayCache.New(maxItemsPerEpoch, epochSec, nowSec) {
+			.Ok(rc) => ReplayInsert(rc)
+			.Err(_) => 0u64
+		}
+	}
+	match res {
+		.Ok(h) => h
+		.Err(_) => 0u64
+	}
+}
+
+fun ReplayCheckSaltImpl(handle: U64, salt: *U8, saltLen: I64, nowSec: I64) -> I32 {
+	let mu = match ReplayLookup(handle) {
+		.Some(m) => m
+		.None => return BREEZE_ERR_INVALID_HANDLE
+	}
+	let saltBuf = CopyRawToList(salt, saltLen)
+	let fresh = mu.With(rc => (*rc).CheckSalt(saltBuf.AsSlice(), nowSec))
+	if fresh {
+		BREEZE_REPLAY_FRESH
+	} else {
+		BREEZE_REPLAY_DUPLICATE
+	}
+}
+
+/// Checks whether `salt[0..saltLen]` is fresh and records it.
+/// Returns `1` (fresh), `0` (replayed), or `< 0` on error.
+@Export("breeze_replay_check_salt")
+pub fun BreezeReplayCheckSalt(handle: U64, salt: *U8, saltLen: I64, nowSec: I64) -> I32 {
+	if salt as USize == 0 as USize || saltLen <= 0 {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	let res = recover { ReplayCheckSaltImpl(handle, salt, saltLen, nowSec) }
+	match res {
+		.Ok(v) => v
+		.Err(_) => BREEZE_ERR_INTERNAL
+	}
+}
+
+/// Deterministically releases a `ReplayCache` handle (double-free safe).
+@Export("breeze_replay_free")
+pub fun BreezeReplayFree(handle: U64) -> I32 {
+	let res = recover {
+		if ReplayRemove(handle) {
+			BREEZE_OK
+		} else {
+			BREEZE_ERR_INVALID_HANDLE
+		}
+	}
+	match res {
+		.Ok(v) => v
+		.Err(_) => BREEZE_ERR_INTERNAL
+	}
+}

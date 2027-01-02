@@ -1,0 +1,316 @@
+// Outbound, user, TLS, transport overlay, routing, and limits JSON config parsers.
+
+import std.json
+import wire
+
+fun ParseOutboundConfig(v: json.Value, idx: I64) -> OutboundConfig ! ConfigError {
+	match v {
+		.Obj(_) => {}
+		_ => return .Err(ConfigError.New("config: outbound[" + idx.ToString() + "] must be an object"))
+	}
+	var ob = OutboundConfig{}
+	ob.tag = v.GetStr("tag") ?? "outbound-" + idx.ToString()
+	let rawType = AsciiLowerString(v.GetStr("type") ?? "")
+	if rawType == "direct" {
+		ob.kind = "direct"
+	} else if rawType == "block" || rawType == "reject" {
+		ob.kind = "block"
+	} else if rawType == "socks" || rawType == "socks5" {
+		ob.kind = "socks5"
+	} else if rawType == "http" || rawType == "http_connect" {
+		ob.kind = "http"
+	} else if rawType == "ss2022" || rawType == "shadowsocks" {
+		ob.kind = "ss2022"
+	} else if rawType == "trojan" {
+		ob.kind = "trojan"
+	} else if rawType == "breeze-mux" || rawType == "breeze_mux" || rawType == "breeze" {
+		ob.kind = "breeze-mux"
+	} else {
+		return .Err(ConfigError.New("config: unsupported outbound type: " + rawType))
+	}
+
+	ob.username = v.GetStr("username") ?? ""
+	ob.password = v.GetStr("password") ?? ""
+	ob.method = v.GetStr("method") ?? ""
+	ob.psk = v.GetStr("psk") ?? ""
+	ob.nodePskHex = v.GetStr("node_psk_hex") ?? ""
+	ob.userId = v.GetStr("user_id") ?? ""
+	ob.proxyUuid = v.GetStr("uuid") ?? ""
+	ob.cipher = v.GetStr("cipher") ?? ""
+	ob.enable0Rtt = v.GetBool("enable_0rtt") ?? true
+	ob.maxStreams = v.GetInt("max_streams") ?? 256
+	ob.initialWindow = v.GetInt("initial_window") ?? 8_388_608
+
+	if let .Some(tlsVal) = v.Get("tls") {
+		ob.tls = try ParseTlsOutboundConfig(tlsVal)
+	}
+	if let .Some(trVal) = v.Get("transport") {
+		ob.transport = try ParseTransportOverlayConfig(trVal)
+	}
+
+	if ob.kind != "direct" && ob.kind != "block" {
+		let rawServer = v.GetStr("server") ?? ""
+		if rawServer.Len() == 0 {
+			return .Err(ConfigError.New("config: outbound " + ob.tag + " requires server"))
+		}
+		let explicitPort = try GetOptionalPort(v, "server_port", "port")
+		let parsedSrv = try SplitHostAndPort(rawServer, explicitPort)
+		if parsedSrv.1 == 0u16 {
+			return .Err(ConfigError.New("config: outbound " + ob.tag + " requires non-zero server_port/port"))
+		}
+		ob.server = parsedSrv.0
+		ob.port = parsedSrv.1
+	}
+
+	if ob.kind == "ss2022" {
+		let m = match wire.Ss2022Method.FromName(ob.method) {
+			.Ok(v2) => v2
+			.Err(e) => return .Err(ConfigError.New("config: outbound " + ob.tag + " " + e.ToString()))
+		}
+		if ob.psk.Len() == 0 {
+			return .Err(ConfigError.New("config: ss2022 outbound requires psk"))
+		}
+		_ = try ParseSs2022PskChain(ob.psk, m.KeyLen())
+	} else if ob.kind == "trojan" {
+		if ob.password.Len() == 0 {
+			return .Err(ConfigError.New("config: trojan outbound requires password"))
+		}
+	} else if ob.kind == "breeze-mux" {
+		_ = try ParseBreezeNodePskHex(ob.nodePskHex)
+		_ = try ParseBreezeCipherSuite(ob.cipher)
+		_ = try ParseBreezeUuid16(if ob.proxyUuid.Len() > 0 {
+			ob.proxyUuid
+		} else {
+			ob.userId
+		})
+	}
+
+	.Ok(ob)
+}
+
+fun ParseUserConfig(v: json.Value) -> UserConfig ! ConfigError {
+	match v {
+		.Obj(_) => {}
+		_ => return .Err(ConfigError.New("config: user entry must be an object"))
+	}
+	let uname = v.GetStr("username") ?? ""
+	let uid = v.GetStr("id") ?? uname
+	.Ok(UserConfig{
+		id: uid
+		username: uname
+		password: v.GetStr("password") ?? ""
+		psk: v.GetStr("psk") ?? ""
+		uuid: v.GetStr("uuid") ?? ""
+		priority: v.GetInt("priority") ?? 0
+	})
+}
+
+fun ParseTlsInboundConfig(v: json.Value) -> TlsInboundConfig ! ConfigError {
+	match v {
+		.Obj(_) => {}
+		_ => return .Err(ConfigError.New("config: tls inbound section must be an object"))
+	}
+	var cfg = TlsInboundConfig{}
+	cfg.enabled = v.GetBool("enabled") ?? true
+	cfg.certPem = v.GetStr("cert_pem") ?? ""
+	cfg.keyPem = v.GetStr("key_pem") ?? ""
+	cfg.certPath = v.GetStr("cert_path") ?? ""
+	cfg.keyPath = v.GetStr("key_path") ?? ""
+	cfg.selfSignedCn = v.GetStr("self_signed_cn") ?? ""
+	cfg.alpn = try ParseStringList(v, "alpn")
+	cfg.enablePq = v.GetBool("enable_pq") ?? false
+	cfg.fallbackAddr = v.GetStr("fallback_addr") ?? ""
+	cfg.fallbackSniAllow = try ParseStringList(v, "fallback_sni_allow")
+	.Ok(cfg)
+}
+
+fun ParseTlsOutboundConfig(v: json.Value) -> TlsOutboundConfig ! ConfigError {
+	match v {
+		.Obj(_) => {}
+		_ => return .Err(ConfigError.New("config: tls outbound section must be an object"))
+	}
+	var cfg = TlsOutboundConfig{}
+	cfg.enabled = v.GetBool("enabled") ?? true
+	cfg.serverName = v.GetStr("server_name") ?? v.GetStr("sni") ?? ""
+	cfg.alpn = try ParseStringList(v, "alpn")
+	cfg.insecureSkipVerify = v.GetBool("insecure_skip_verify") ?? false
+	cfg.caPem = v.GetStr("ca_pem") ?? ""
+	cfg.caPath = v.GetStr("ca_path") ?? ""
+	cfg.enablePq = v.GetBool("enable_pq") ?? false
+	if let .Some(prof) = v.Get("client_hello_profile") {
+		cfg.clientHelloProfile = try ParseClientHelloProfileConfig(prof)
+	}
+	.Ok(cfg)
+}
+
+fun ParseClientHelloProfileConfig(v: json.Value) -> ClientHelloProfileConfig ! ConfigError {
+	match v {
+		.Obj(_) => {}
+		_ => return .Err(ConfigError.New("config: client_hello_profile must be an object"))
+	}
+	var cfg = ClientHelloProfileConfig{}
+	cfg.enabled = v.GetBool("enabled") ?? true
+	cfg.grease = v.GetBool("grease") ?? false
+	cfg.sessionIdHex = v.GetStr("session_id_hex") ?? ""
+	cfg.alpn = try ParseStringList(v, "alpn")
+	if let .Some(arr) = v.GetArr("extension_order") {
+		for item in arr {
+			match item {
+				.Int(n) => cfg.extensionOrder.Push(n)
+				_ => return .Err(ConfigError.New("config: extension_order entries must be integers"))
+			}
+		}
+	}
+	.Ok(cfg)
+}
+
+fun ParseTransportOverlayConfig(v: json.Value) -> TransportOverlayConfig ! ConfigError {
+	match v {
+		.Obj(_) => {}
+		_ => return .Err(ConfigError.New("config: transport section must be an object"))
+	}
+	var cfg = TransportOverlayConfig{}
+	let kind = AsciiLowerString(v.GetStr("type") ?? "raw")
+	if kind != "raw" && kind != "ws" && kind != "h2" && kind != "smux" {
+		return .Err(ConfigError.New("config: unsupported transport type: " + kind))
+	}
+	cfg.kind = kind
+	cfg.path = v.GetStr("path") ?? "/"
+	cfg.host = v.GetStr("host") ?? ""
+	cfg.earlyDataHeader = v.GetStr("early_data_header") ?? "Sec-WebSocket-Protocol"
+	cfg.maxEarlyData = v.GetInt("max_early_data") ?? 0
+	cfg.h2Authority = v.GetStr("h2_authority") ?? ""
+	cfg.useStdTls = v.GetBool("use_std_tls") ?? false
+	cfg.smuxVersion = v.GetInt("smux_version") ?? 2
+	if cfg.smuxVersion != 1 && cfg.smuxVersion != 2 {
+		return .Err(ConfigError.New("config: smux_version must be 1 or 2"))
+	}
+	if let .Some(hdrs) = v.GetObj("headers") {
+		for k, hv in hdrs {
+			match hv {
+				.Str(s) => cfg.headers.Set(k, s)
+				_ => return .Err(ConfigError.New("config: transport header value must be string for key " + k))
+			}
+		}
+	}
+	.Ok(cfg)
+}
+
+fun ParseRoutingConfig(v: json.Value) -> RoutingConfig ! ConfigError {
+	match v {
+		.Obj(_) => {}
+		_ => return .Err(ConfigError.New("config: routing section must be an object"))
+	}
+	var cfg = RoutingConfig{}
+	cfg.defaultOutbound = v.GetStr("default_outbound") ?? "direct"
+	cfg.allowLan = v.GetBool("allow_lan") ?? false
+	cfg.mmdbPath = v.GetStr("mmdb_path") ?? ""
+	if let .Some(rArr) = v.GetArr("rules") {
+		for item in rArr {
+			cfg.rules.Push(try ParseRouteRuleConfig(item))
+		}
+	}
+	.Ok(cfg)
+}
+
+fun ParseRouteRuleConfig(v: json.Value) -> RouteRuleConfig ! ConfigError {
+	match v {
+		.Obj(_) => {}
+		_ => return .Err(ConfigError.New("config: routing rule must be an object"))
+	}
+	var r = RouteRuleConfig{}
+	r.domain = try ParseStringList(v, "domain")
+	r.domainSuffix = try ParseStringList(v, "domain_suffix")
+	r.domainKeyword = try ParseStringList(v, "domain_keyword")
+	r.ipCidr = try ParseStringList(v, "ip_cidr")
+	r.geoip = try ParseStringList(v, "geoip")
+	r.network = v.GetStr("network") ?? "any"
+	r.outbound = v.GetStr("outbound") ?? "direct"
+	if let .Some(pv) = v.Get("port") {
+		match pv {
+			.Str(s) => {
+				r.port = s
+			}
+			.Int(n) => {
+				r.port = n.ToString()
+			}
+			_ => return .Err(ConfigError.New("config: rule port must be string or integer"))
+		}
+	}
+	.Ok(r)
+}
+
+fun ParseLimitsConfig(v: json.Value) -> LimitsConfig ! ConfigError {
+	match v {
+		.Obj(_) => {}
+		_ => return .Err(ConfigError.New("config: limits section must be an object"))
+	}
+	var cfg = LimitsConfig{}
+	if let .Some(n) = v.GetInt("handshake_timeout_ms") {
+		cfg.handshakeTimeoutMs = n
+	}
+	if let .Some(n) = v.GetInt("dial_timeout_ms") {
+		cfg.dialTimeoutMs = n
+	}
+	if let .Some(n) = v.GetInt("idle_timeout_ms") {
+		cfg.idleTimeoutMs = n
+	}
+	if let .Some(n) = v.GetInt("udp_idle_timeout_ms") {
+		cfg.udpIdleTimeoutMs = n
+	}
+	if let .Some(n) = v.GetInt("max_conns") {
+		cfg.maxConns = n
+	}
+	if let .Some(n) = v.GetInt("max_udp_sessions") {
+		cfg.maxUdpSessions = n
+	}
+	if let .Some(n) = v.GetInt("memory_limit_mb") {
+		cfg.memoryLimitMb = n
+	}
+	if let .Some(n) = v.GetInt("drain_timeout_ms") {
+		cfg.drainTimeoutMs = n
+	}
+	.Ok(cfg)
+}
+
+fun ParseStringList(obj: json.Value, key: String) -> List[String] ! ConfigError {
+	let out: List[String] = []
+	match obj.Get(key) {
+		.None => return .Ok(out)
+		.Some(v) => match v {
+			.Str(s) => {
+				out.Push(s)
+				.Ok(out)
+			}
+			.Arr(items) => {
+				for item in items {
+					match item {
+						.Str(s) => out.Push(s)
+						_ => return .Err(ConfigError.New("config: expected string array for " + key))
+					}
+				}
+				.Ok(out)
+			}
+			_ => .Err(ConfigError.New("config: expected string or string array for " + key))
+		}
+	}
+}
+
+fun GetOptionalPort(obj: json.Value, key1: String, key2: String) -> U16 ! ConfigError {
+	let valOpt = match obj.Get(key1) {
+		.Some(v) => .Some(v)
+		.None => obj.Get(key2)
+	}
+	match valOpt {
+		.None => .Ok(0u16)
+		.Some(v) => match v {
+			.Int(n) => {
+				if n < 0 || n > 65535 {
+					return .Err(ConfigError.New("config: port out of range 0..65535"))
+				}
+				.Ok(n as U16)
+			}
+			_ => .Err(ConfigError.New("config: port must be an integer"))
+		}
+	}
+}

@@ -1,0 +1,383 @@
+//! Client-side 1-RTT & 0-RTT hybrid X25519 + ML-KEM-768 handshake initiation,
+//! early-data TX derivation, and `ServerAccept` completion.
+
+import std.time
+import uuid
+
+/// Client-side handshake configuration.
+pub struct ClientHandshakeOptions {
+	pub nodePSK: Array[U8, 32]
+	pub proxyUUID: uuid.Uuid
+	pub carrierID: U8
+	pub cipherSuite: U8
+	pub requestDirectSplice: Bool
+	pub requestOuterUnwrap: Bool
+	pub requestQUICDatagram: Bool
+	pub ticket: ?CachedTicket
+	pub paddingLen: I64 // <= 0 chooses random [32, 256]
+	pub mlkemDecapsCounter: ?AtomicCounter
+}
+
+/// Transient client handshake state between `Start` and `Finish`.
+pub struct ClientHandshakeState {
+	opts: ClientHandshakeOptions
+	kp: HybridKeyPair
+	clientNonce: Array[U8, 16]
+	transcriptPart: List[U8]
+	earlyKeys: ?EarlyKeys
+	active: Bool
+}
+
+/// Output of `StartClientHandshake`.
+pub struct ClientHandshakeStart {
+	pub state: ClientHandshakeState
+	pub wireClientInit: List[U8]
+}
+
+fun ChooseClientPaddingLen() -> I64 {
+	let span = DEFAULT_CLIENT_PAD_MAX - DEFAULT_CLIENT_PAD_MIN + 1
+	match RandomBytesChecked(1) {
+		.Ok(bs) => DEFAULT_CLIENT_PAD_MIN + bs[0] as I64 % span
+		.Err(_) => DEFAULT_CLIENT_PAD_MIN
+	}
+}
+
+/// Starts a client handshake at explicit `nowSec`: generates ephemeral X25519 + ML-KEM-768,
+/// computes PreAuthKey + HintMask + AuthTag, and encodes wire `ClientInit`.
+pub fun StartClientHandshakeAt(opts: ClientHandshakeOptions, nowSec: I64) -> ClientHandshakeStart ! ProtoError {
+	if IsAllZero(opts.nodePSK.AsSlice()) {
+		return .Err(ProtoError.New(.InvalidNodePSK, "breeze-mux: node_psk must be non-zero"))
+	}
+	if opts.proxyUUID.IsNil() {
+		return .Err(ProtoError.New(.InvalidUser, "breeze-mux: proxy_uuid must be non-zero"))
+	}
+	if !IsValidCarrier(opts.carrierID) {
+		return .Err(ProtoError.New(.UnsupportedCarrier, "breeze-mux: unsupported carrier"))
+	}
+	var effOpts = opts
+	if effOpts.cipherSuite == 0u8 {
+		effOpts.cipherSuite = CIPHER_AES256_GCM
+	}
+	if !IsValidCipher(effOpts.cipherSuite) {
+		return .Err(ProtoError.New(.UnsupportedCipher, "breeze-mux: unsupported cipher suite"))
+	}
+
+	var kp = try HybridKeyPair.Generate()
+	let ts = nowSec as U64
+	let clientNonce = match RandomArr16() {
+		.Ok(v) => v
+		.Err(e) => {
+			kp.Zero()
+			return .Err(e)
+		}
+	}
+
+	var preAuthKey = match DerivePreAuthKey(effOpts.nodePSK, effOpts.proxyUUID.bytes) {
+		.Ok(k) => k
+		.Err(e) => {
+			kp.Zero()
+			return .Err(e)
+		}
+	}
+	var hintMask = ComputeHintMask(effOpts.nodePSK, ts, clientNonce)
+	let maskedUserID = Xor16(effOpts.proxyUUID.bytes, hintMask)
+	ZeroizeArr16(var hintMask)
+
+	var flags: U8 = 0u8
+	var ticketBlob: List[U8] = []
+	var earlyKeys: ?EarlyKeys = .None
+	match effOpts.ticket {
+		.Some(t) => {
+			if t.blob.Len() > 0 && t.blob.Len() <= MAX_TICKET_LEN {
+				flags |= FLAG_CLIENT_0RTT
+				ticketBlob = CloneList(t.blob)
+				let ek = match DeriveEarlyKeys(t.resumePSK, clientNonce) {
+					.Ok(v) => v
+					.Err(e) => {
+						ZeroizeArr32(var preAuthKey)
+						kp.Zero()
+						return .Err(e)
+					}
+				}
+				earlyKeys = .Some(ek)
+			}
+		}
+		.None => {}
+	}
+	if effOpts.requestDirectSplice && effOpts.carrierID == CARRIER_TCP_REALITY {
+		flags |= FLAG_CLIENT_DIRECT_SPLICE
+		if effOpts.requestOuterUnwrap {
+			flags |= FLAG_CLIENT_OUTER_UNWRAP
+		}
+	}
+	if effOpts.requestQUICDatagram && effOpts.carrierID == CARRIER_UDP_QUIC {
+		flags |= FLAG_CLIENT_QUIC_DATAGRAM
+	}
+
+	let xPub = kp.X25519Pub()
+	let mEK = kp.MlkemEK()
+	let ksDigest = match ComputeKeyShareDigest(xPub, mEK.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			ZeroizeArr32(var preAuthKey)
+			kp.Zero()
+			return .Err(e)
+		}
+	}
+	let tDigest = ComputeTicketDigest(ticketBlob.AsSlice())
+	let preInput = BuildPreAuthInput(
+		VERSION_V1,
+		flags,
+		effOpts.carrierID,
+		effOpts.cipherSuite,
+		ts,
+		clientNonce,
+		maskedUserID,
+		ksDigest,
+		tDigest,
+	)
+	let authTag = ComputePreAuthTag(preAuthKey, preInput)
+	ZeroizeArr32(var preAuthKey)
+
+	var padLen = effOpts.paddingLen
+	if padLen <= 0 {
+		padLen = ChooseClientPaddingLen()
+	}
+	if padLen > MAX_PADDING_LEN {
+		padLen = MAX_PADDING_LEN
+	}
+	let padding = match RandomBytesChecked(padLen) {
+		.Ok(v) => v
+		.Err(e) => {
+			kp.Zero()
+			return .Err(e)
+		}
+	}
+
+	let wireCI = match EncodeClientInit(ClientInit{
+		version: VERSION_V1
+		flags: flags
+		carrierID: effOpts.carrierID
+		cipherSuite: effOpts.cipherSuite
+		timestamp: ts
+		clientNonce: clientNonce
+		maskedUserID: maskedUserID
+		authTag: authTag
+		x25519Pub: xPub
+		mlkem768EK: mEK
+		ticketBlob: CloneList(ticketBlob)
+		padding: padding
+	}) {
+		.Ok(v) => v
+		.Err(e) => {
+			kp.Zero()
+			return .Err(e)
+		}
+	}
+
+	let transcriptEnd = CLIENT_INIT_FIXED_PREFIX_LEN + ticketBlob.Len()
+	let transcriptPart = CloneSlice(wireCI.AsSlice()[0..transcriptEnd])
+
+	.Ok(ClientHandshakeStart{
+		state: ClientHandshakeState{
+			opts: effOpts
+			kp: kp
+			clientNonce: clientNonce
+			transcriptPart: transcriptPart
+			earlyKeys: earlyKeys
+			active: true
+		}
+		wireClientInit: wireCI
+	})
+}
+
+/// Starts a client handshake using the system UTC clock.
+pub fun StartClientHandshake(opts: ClientHandshakeOptions) -> ClientHandshakeStart ! ProtoError {
+	StartClientHandshakeAt(opts, time.SystemTime.Now().UnixSeconds())
+}
+
+def ClientHandshakeState {
+	/// Scrubs all ephemeral client secrets and abandoned 0-RTT early keys.
+	pub fun Zero(var self) {
+		self.kp.Zero()
+		match self.earlyKeys {
+			.Some(ek) => {
+				var k = ek
+				k.Zero()
+			}
+			.None => {}
+		}
+		self.earlyKeys = .None
+		ZeroizeArr16(var self.clientNonce)
+		ZeroizeList(self.transcriptPart)
+		self.transcriptPart = []
+		self.active = false
+	}
+
+	/// Returns an isolated `KeyEpoch = 0x0000` AEAD TX state when a 0-RTT ticket was attached.
+	pub fun EarlyTXState(self) -> ?AEADDirectionState ! ProtoError {
+		if !self.active {
+			return .Ok(.None)
+		}
+		match self.earlyKeys {
+			.Some(ek) => {
+				let st = try AEADDirectionState.New(
+					self.opts.cipherSuite,
+					ek.c2sKey,
+					ek.baseIV,
+					KEY_EPOCH_0RTT,
+					DIRECTION_C2S,
+					CHANNEL_FRAMED_MUX,
+				)
+				.Ok(.Some(st))
+			}
+			.None => .Ok(.None)
+		}
+	}
+
+	/// Verifies `ServerAccept`, decapsulates X25519 + ML-KEM-768, verifies `ServerAuthTag`,
+	/// decrypts `EncryptedExt`, upgrades to `KeyEpoch = 0x0001`, and wipes ephemeral & 0-RTT keys.
+	pub fun Finish(var self, sa: ServerAccept, serverAcceptPreTag: Slice[U8]) -> HandshakeResult ! ProtoError {
+		if !self.active || serverAcceptPreTag.Len() != SERVER_ACCEPT_PRE_TAG_LEN {
+			self.Zero()
+			return .Err(ProtoError.New(.InvalidHandshake, "breeze-mux: invalid client handshake state or pre-tag"))
+		}
+		match self.opts.mlkemDecapsCounter {
+			.Some(c) => {
+				_ = c.Add(1u64)
+			}
+			.None => {}
+		}
+		var shared = match self.kp.Decapsulate(sa.x25519Pub, sa.mlkem768CT.AsSlice()) {
+			.Ok(s) => s
+			.Err(e) => {
+				self.Zero()
+				return .Err(e)
+			}
+		}
+
+		let transcriptHash = ComputeTranscriptHash(self.transcriptPart.AsSlice(), serverAcceptPreTag)
+		var keys = match DeriveSessionKeys(
+			shared.x25519SS,
+			shared.mlkemSS,
+			self.opts.nodePSK,
+			self.clientNonce,
+			sa.serverNonce,
+			transcriptHash,
+		) {
+			.Ok(k) => k
+			.Err(e) => {
+				shared.Zero()
+				self.Zero()
+				return .Err(e)
+			}
+		}
+		shared.Zero()
+
+		if !VerifyServerAuthTag(keys.hsKey, transcriptHash, sa.serverAuthTag) {
+			keys.Zero()
+			self.Zero()
+			return .Err(ProtoError.New(.ServerAuthFailed, "breeze-mux: server authentication tag mismatch"))
+		}
+
+		var exts = ServerExtensions{ newSessionTicket: []; initialTunnelWindow: 0u32; carrierHint: [] }
+		if sa.encryptedExt.Len() > 0 {
+			let hsCipher = match AeadCipher.New(sa.selectedCipher, keys.hsKey) {
+				.Ok(c) => c
+				.Err(e) => {
+					keys.Zero()
+					self.Zero()
+					return .Err(e)
+				}
+			}
+			var extNonce = EncodeAEADNonce(keys.s2cBaseIV, KEY_EPOCH_1RTT, DIRECTION_S2C, CHANNEL_ENCRYPTED_EXT, 0u64)
+			let openRes = hsCipher.Open(extNonce.AsSlice(), sa.encryptedExt.AsSlice(), transcriptHash.AsSlice())
+			ZeroizeArr12(var extNonce)
+			hsCipher.Zeroize()
+			let plain = match openRes {
+				.Ok(v) => v
+				.Err(_) => {
+					keys.Zero()
+					self.Zero()
+					return .Err(ProtoError.New(.ServerAuthFailed, "breeze-mux: encrypted extensions auth failed"))
+				}
+			}
+			exts = match DecodeServerExtensions(plain.AsSlice()) {
+				.Ok(v) => v
+				.Err(e) => {
+					ZeroizeList(plain)
+					keys.Zero()
+					self.Zero()
+					return .Err(e)
+				}
+			}
+			ZeroizeList(plain)
+		}
+
+		let quicDgram = (sa.flags & FLAG_SERVER_QUIC_DATAGRAM) != 0u8
+		let directSplice = (sa.flags & FLAG_SERVER_DIRECT_SPLICE) != 0u8
+		let outerUnwrap = directSplice && self.opts.requestOuterUnwrap && (sa.flags & FLAG_SERVER_OUTER_UNWRAP) != 0u8
+
+		let txState = match AEADDirectionState.New(
+			sa.selectedCipher,
+			keys.c2sKey,
+			keys.c2sBaseIV,
+			KEY_EPOCH_1RTT,
+			DIRECTION_C2S,
+			CHANNEL_FRAMED_MUX,
+		) {
+			.Ok(s) => s
+			.Err(e) => {
+				exts.Zero()
+				keys.Zero()
+				self.Zero()
+				return .Err(e)
+			}
+		}
+		let rxState = match AEADDirectionState.New(
+			sa.selectedCipher,
+			keys.s2cKey,
+			keys.s2cBaseIV,
+			KEY_EPOCH_1RTT,
+			DIRECTION_S2C,
+			CHANNEL_FRAMED_MUX,
+		) {
+			.Ok(s) => s
+			.Err(e) => {
+				var t = txState
+				t.Zero()
+				exts.Zero()
+				keys.Zero()
+				self.Zero()
+				return .Err(e)
+			}
+		}
+
+		let resumePSK = keys.resumePSK
+		let carrierID = self.opts.carrierID
+		keys.Zero()
+		self.Zero()
+
+		.Ok(HandshakeResult{
+			userID: uuid.Nil()
+			priority: 0u8
+			carrierID: carrierID
+			cipherSuite: sa.selectedCipher
+			used0RTT: (sa.flags & FLAG_SERVER_0RTT_ACCEPTED) != 0u8
+			directSpliceGranted: directSplice
+			outerUnwrapGranted: outerUnwrap
+			quicDatagramEnabled: quicDgram
+			maxPrewarm: if sa.maxPrewarm > 1u8 {
+				1u8
+			} else {
+				sa.maxPrewarm
+			}
+			tx: txState
+			rx: rxState
+			newSessionTicket: exts.newSessionTicket
+			resumePSK: resumePSK
+			initialTunnelWindow: exts.initialTunnelWindow
+			carrierHint: exts.carrierHint
+		})
+	}
+}

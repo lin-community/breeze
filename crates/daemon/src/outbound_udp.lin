@@ -1,0 +1,381 @@
+// Outbound UDP relay sessions for SOCKS5, SS2022, and Trojan.
+
+import core.atomic
+import std.io
+import std.net
+import std.rand
+import std.time
+import wire
+
+def OutboundRegistry {
+	fun OpenSocks5Udp(self, ob: OutboundConfig, onReply: UdpReplyHandler) -> UdpOutboundSession ! io.IoError {
+		let ctrlStream = try self.DialProxyTransport(ob, b"")
+		let reply = match self.Socks5HandshakeAndCommand(ctrlStream, ob, wire.SOCKS5_CMD_UDP_ASSOCIATE, ZeroIpv4Target()) {
+			.Ok(r) => r
+			.Err(e) => {
+				ctrlStream.Close()
+				return .Err(e)
+			}
+		}
+		let relayAddr = match ResolveSocks5UdpRelayAddr(reply.bindAddr, ob.server) {
+			.Ok(a) => a
+			.Err(e) => {
+				ctrlStream.Close()
+				return .Err(e)
+			}
+		}
+		let bindIp = if relayAddr.ip.IsV6() {
+			net.IpAddr.UnspecifiedV6()
+		} else {
+			net.IpAddr.UnspecifiedV4()
+		}
+		var udpSock = match net.UdpSocket.Bind(net.SocketAddr.New(bindIp, 0u16)) {
+			.Ok(s) => s
+			.Err(e) => {
+				ctrlStream.Close()
+				return .Err(e)
+			}
+		}
+		udpSock.SetReadTimeout(time.Duration.FromMillis(500))
+
+		let closed = box atomic.Bool.New(false)
+		let sockCopy = udpSock
+		let ctrlCopy = ctrlStream
+		let closeFn = () => {
+			if !(*closed).Swap(true) {
+				var u = sockCopy
+				u.Close()
+				ctrlCopy.Close()
+			}
+		}
+
+		// Watch upstream SOCKS5 TCP control stream; server-initiated close tears down UDP socket.
+		let doneForCtrl = closed
+		let closeForCtrl = closeFn
+		_ = spawn {
+			ctrlCopy.SetReadTimeoutMs(0)
+			let sink = List[U8].WithCapacity(64)
+			for !(*doneForCtrl).Load() {
+				sink.Clear()
+				match ctrlCopy.Read(sink, 64) {
+					.Ok(n) => if n == 0 {
+						break
+					}
+					.Err(_) => break
+				}
+			}
+			closeForCtrl()
+		}
+
+		// Read RFC 1928 §7 UDP replies from upstream SOCKS5 relay via RecvFromBatch.
+		let doneForRecv = closed
+		let closeForRecv = closeFn
+		let recvSock = udpSock
+		_ = spawn {
+			var us = recvSock
+			let bufs = NewUdpBatchBuffers(UDP_RELAY_BATCH_SIZE)
+			let metas: List[net.UdpRecvMeta] = List[net.UdpRecvMeta].WithCapacity(UDP_RELAY_BATCH_SIZE)
+			for !(*doneForRecv).Load() {
+				metas.Clear()
+				match us.RecvFromBatch(bufs.AsSlice(), wire.SOCKS5_MAX_UDP_PACKET_LEN, metas) {
+					.Ok(cnt) => {
+						var i: I64 = 0
+						for i < cnt {
+							let meta = metas[i]
+							if meta.n > 0 {
+								let raw = bufs[i].AsSlice()[0..meta.n]
+								if let .Ok(dec) = wire.DecodeSocks5UdpPacket(raw) {
+									onReply(dec.addr, dec.PayloadSlice(raw))
+								}
+							}
+							i += 1
+						}
+						ResetUdpBatchBuffers(bufs, cnt)
+					}
+					.Err(e) => {
+						if e.kind == .TimedOut || e.kind == .WouldBlock || e.kind == .Interrupted {
+							continue
+						}
+						break
+					}
+				}
+			}
+			closeForRecv()
+		}
+
+		let sendSock = udpSock
+		let doneForSend = closed
+		.Ok(UdpOutboundSession{
+			ops: box UdpOutboundOps{
+				send: (target: wire.TargetAddr, payload: Slice[U8]) => {
+					if (*doneForSend).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "socks5 udp outbound: session closed"))
+					}
+					let enc = List[U8].WithCapacity(32 + payload.Len())
+					if let .Err(e) = wire.EncodeSocks5UdpPacket(enc, target, payload) {
+						return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+					}
+					var us = sendSock
+					_ = try us.SendTo(enc.AsSlice(), relayAddr)
+					.Ok(.())
+				}
+				close: closeFn
+			}
+		})
+	}
+
+	fun OpenSs2022Udp(self, ob: OutboundConfig, onReply: UdpReplyHandler) -> UdpOutboundSession ! io.IoError {
+		let method = match wire.Ss2022Method.FromName(ob.method) {
+			.Ok(m) => m
+			.Err(e) => return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		let pskChain = match ParseSs2022PskChain(ob.psk, method.KeyLen()) {
+			.Ok(p) => p
+			.Err(e) => return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		let eihKeys = pskChain.0
+		let leafPsk = pskChain.1
+		if eihKeys.Len() > 1 {
+			return .Err(io.IoError.New(.InvalidInput, "ss2022 udp outbound: multi-hop EIH > 1 not supported"))
+		}
+		let hasEih = eihKeys.Len() == 1
+		if hasEih && !method.SupportsEih() {
+			return .Err(io.IoError.New(.InvalidInput, "ss2022 udp outbound: cipher does not support EIH"))
+		}
+		let serverIPsk: List[U8] = if hasEih {
+			CloneListU8(eihKeys[0])
+		} else {
+			let emptyKey: List[U8] = []
+			emptyKey
+		}
+
+		let serverAddr = try ResolveHostPortUdp(ob.server, ob.port)
+		let bindIp = if serverAddr.ip.IsV6() {
+			net.IpAddr.UnspecifiedV6()
+		} else {
+			net.IpAddr.UnspecifiedV4()
+		}
+		var udpSock = try net.UdpSocket.Bind(net.SocketAddr.New(bindIp, 0u16))
+		udpSock.SetReadTimeout(time.Duration.FromMillis(500))
+
+		let clientSessionId = NextRandU64()
+		let packetCounter = box atomic.I64.New(0)
+		let closed = box atomic.Bool.New(false)
+		let sockCopy = udpSock
+		let closeFn = () => {
+			if !(*closed).Swap(true) {
+				var u = sockCopy
+				u.Close()
+			}
+		}
+
+		// Read SIP022 UDP replies from upstream SS2022 server via RecvFromBatch.
+		let doneForRecv = closed
+		let recvSock = udpSock
+		let mRecv = method
+		let pskRecv = CloneListU8(leafPsk)
+		let sidRecv = clientSessionId
+		_ = spawn {
+			var us = recvSock
+			let bufs = NewUdpBatchBuffers(UDP_RELAY_BATCH_SIZE)
+			let metas: List[net.UdpRecvMeta] = List[net.UdpRecvMeta].WithCapacity(UDP_RELAY_BATCH_SIZE)
+			for !(*doneForRecv).Load() {
+				metas.Clear()
+				match us.RecvFromBatch(bufs.AsSlice(), wire.SS2022_MAX_UDP_PACKET_BYTES, metas) {
+					.Ok(cnt) => {
+						let nowSec = NowUnixSeconds()
+						var i: I64 = 0
+						for i < cnt {
+							let meta = metas[i]
+							if meta.n > 0 {
+								let raw = bufs[i].AsSlice()[0..meta.n]
+								if let .Ok(dec) = wire.DecodeSs2022UdpPacket(mRecv, pskRecv.AsSlice(), true, raw, nowSec) {
+									if dec.clientSessionId == sidRecv {
+										onReply(dec.target, dec.payload.AsSlice())
+									}
+								}
+							}
+							i += 1
+						}
+						ResetUdpBatchBuffers(bufs, cnt)
+					}
+					.Err(e) => {
+						if e.kind == .TimedOut || e.kind == .WouldBlock || e.kind == .Interrupted {
+							continue
+						}
+						break
+					}
+				}
+			}
+		}
+
+		let sendSock = udpSock
+		let doneForSend = closed
+		let mSend = method
+		let pskSend = CloneListU8(leafPsk)
+		let iPskSend = serverIPsk
+		let sidSend = clientSessionId
+		.Ok(UdpOutboundSession{
+			ops: box UdpOutboundOps{
+				send: (target: wire.TargetAddr, payload: Slice[U8]) => {
+					if (*doneForSend).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "ss2022 udp outbound: session closed"))
+					}
+					let pid = (*packetCounter).FetchAdd(1) as U64
+					let pad = match wire.GenerateSs2022Padding(8, 32) {
+						.Ok(p) => p
+						.Err(_) => {
+							let emptyPad: List[U8] = []
+							emptyPad
+						}
+					}
+					let nowSec = NowUnixSeconds() as U64
+					let enc = if hasEih {
+						match wire.EncodeSs2022UdpPacketWithEih(
+							mSend,
+							iPskSend.AsSlice(),
+							pskSend.AsSlice(),
+							sidSend,
+							pid,
+							nowSec,
+							pad.AsSlice(),
+							target,
+							payload,
+						) {
+							.Ok(b) => b
+							.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+						}
+					} else {
+						var xNonce: List[U8] = []
+						if let .ChaCha20Poly1305 = mSend {
+							xNonce = match rand.Bytes(wire.SS2022_XCHACHA_NONCE_LEN) {
+								.Ok(rn) => rn
+								.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+							}
+						}
+						match wire.EncodeSs2022UdpPacket(
+							mSend,
+							pskSend.AsSlice(),
+							false,
+							sidSend,
+							pid,
+							0u64,
+							nowSec,
+							pad.AsSlice(),
+							target,
+							payload,
+							xNonce.AsSlice(),
+						) {
+							.Ok(b) => b
+							.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+						}
+					}
+					var us = sendSock
+					_ = try us.SendTo(enc.AsSlice(), serverAddr)
+					.Ok(.())
+				}
+				close: closeFn
+			}
+		})
+	}
+
+	fun OpenTrojanUdp(
+		self,
+		ob: OutboundConfig,
+		targetHint: wire.TargetAddr,
+		onReply: UdpReplyHandler,
+	) -> UdpOutboundSession ! io.IoError {
+		let stream = try self.DialProxyTransport(ob, b"")
+		stream.SetWriteTimeoutMs(self.limits.handshakeTimeoutMs)
+		let hash = wire.TrojanHashPassword(ob.password)
+		let hdr = List[U8].WithCapacity(128)
+		if let .Err(e) = wire.EncodeTrojanRequestHeader(hdr, hash, wire.TROJAN_CMD_UDP_ASSOCIATE, targetHint) {
+			stream.Close()
+			return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+		if let .Err(e) = stream.WriteAll(hdr.AsSlice()) {
+			stream.Close()
+			return .Err(e)
+		}
+		stream.SetReadTimeoutMs(self.limits.udpIdleTimeoutMs)
+		stream.SetWriteTimeoutMs(self.limits.udpIdleTimeoutMs)
+
+		let writeMu = Mutex[RelayStream].New(stream)
+		let closed = box atomic.Bool.New(false)
+		let streamCopy = stream
+		let closeFn = () => {
+			if !(*closed).Swap(true) {
+				streamCopy.Close()
+			}
+		}
+
+		// Read framed Trojan UDP reply packets from upstream stream.
+		let doneForRecv = closed
+		let closeForRecv = closeFn
+		let recvStream = stream
+		_ = spawn {
+			var buf = List[U8].WithCapacity(4096)
+			var compactBuf: List[U8] = []
+			var payloadBuf: List[U8] = []
+			for !(*doneForRecv).Load() {
+				for buf.Len() > 0 {
+					match wire.DecodeTrojanUdpPacket(buf.AsSlice()) {
+						.Ok(pkt) => {
+							payloadBuf.Clear()
+							payloadBuf.AppendSlice(pkt.PayloadSlice(buf.AsSlice()))
+							let fromTarget = pkt.addr
+							let consumed = pkt.totalLen
+							if consumed >= buf.Len() {
+								buf = ResetScratchBuf(buf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+							} else {
+								compactBuf.Clear()
+								compactBuf.AppendSlice(buf.AsSlice()[consumed..buf.Len()])
+								let oldBuf = buf
+								buf = compactBuf
+								compactBuf = ResetScratchBuf(oldBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+							}
+							onReply(fromTarget, payloadBuf.AsSlice())
+							payloadBuf = ResetScratchBuf(payloadBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+						}
+						.Err(e) => {
+							if e.Is(.Truncated) {
+								break
+							}
+							closeForRecv()
+							return
+						}
+					}
+				}
+				let n = match recvStream.Read(buf, 4096) {
+					.Ok(k) => k
+					.Err(_) => {
+						closeForRecv()
+						return
+					}
+				}
+				if n == 0 {
+					closeForRecv()
+					return
+				}
+			}
+			closeForRecv()
+		}
+
+		let doneForSend = closed
+		.Ok(UdpOutboundSession{
+			ops: box UdpOutboundOps{
+				send: (target: wire.TargetAddr, payload: Slice[U8]) => {
+					if (*doneForSend).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "trojan udp outbound: session closed"))
+					}
+					let enc = List[U8].WithCapacity(32 + payload.Len())
+					if let .Err(e) = wire.EncodeTrojanUdpPacket(enc, target, payload) {
+						return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+					}
+					writeMu.With(s => (*s).WriteAllList(enc))
+				}
+				close: closeFn
+			}
+		})
+	}
+}

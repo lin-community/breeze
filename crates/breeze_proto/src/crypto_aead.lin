@@ -1,0 +1,284 @@
+//! AEAD ciphers (AES-256-GCM / ChaCha20-Poly1305), 96-bit nonce XOR encoding,
+//! and directional record state with fail-closed 2^48 rekey enforcement.
+
+import std.crypto
+
+/// Encodes the 96-bit AEAD nonce:
+/// `(KeyEpoch(2B BE) || Direction(1B) || ChannelKind(1B) || FrameSeq(8B BE)) XOR BaseIV(12B)`
+pub fun EncodeAEADNonce(baseIV: Array[U8, 12], epoch: U16, dir: U8, channelKind: U8, frameSeq: U64) -> Array[U8, 12] {
+	var out: Array[U8, 12] = Array.Zero()
+	out[0] = (((epoch >> 8u16) & 0xFFu16) as U8) ^ baseIV[0]
+	out[1] = ((epoch & 0xFFu16) as U8) ^ baseIV[1]
+	out[2] = dir ^ baseIV[2]
+	out[3] = channelKind ^ baseIV[3]
+	out[4] = (((frameSeq >> 56u64) & 0xFFu64) as U8) ^ baseIV[4]
+	out[5] = (((frameSeq >> 48u64) & 0xFFu64) as U8) ^ baseIV[5]
+	out[6] = (((frameSeq >> 40u64) & 0xFFu64) as U8) ^ baseIV[6]
+	out[7] = (((frameSeq >> 32u64) & 0xFFu64) as U8) ^ baseIV[7]
+	out[8] = (((frameSeq >> 24u64) & 0xFFu64) as U8) ^ baseIV[8]
+	out[9] = (((frameSeq >> 16u64) & 0xFFu64) as U8) ^ baseIV[9]
+	out[10] = (((frameSeq >> 8u64) & 0xFFu64) as U8) ^ baseIV[10]
+	out[11] = ((frameSeq & 0xFFu64) as U8) ^ baseIV[11]
+	out
+}
+
+/// Cipher wrapper supporting AES-256-GCM (`0x01`) and ChaCha20-Poly1305 (`0x02`).
+pub enum AeadCipher {
+	Aes(crypto.AesGcm)
+	ChaCha(crypto.ChaCha20Poly1305)
+	Cleared
+}
+
+def AeadCipher {
+	/// Instantiates the negotiated v1 AEAD cipher.
+	pub fun New(suite: U8, key: Array[U8, 32]) -> AeadCipher ! ProtoError {
+		if suite == CIPHER_AES256_GCM {
+			let gcm = match crypto.AesGcm.New256(key.AsSlice()) {
+				.Ok(v) => v
+				.Err(e) => return .Err(ProtoError.New(.CryptoFailure, "breeze-mux: aes-256-gcm: ${e.ToString()}"))
+			}
+			return .Ok(.Aes(gcm))
+		}
+		if suite == CIPHER_CHACHA20_POLY1305 {
+			let cc = match crypto.ChaCha20Poly1305.New(key.AsSlice()) {
+				.Ok(v) => v
+				.Err(e) => return .Err(ProtoError.New(.CryptoFailure, "breeze-mux: chacha20-poly1305: ${e.ToString()}"))
+			}
+			return .Ok(.ChaCha(cc))
+		}
+		.Err(ProtoError.New(.UnsupportedCipher, "breeze-mux: unsupported cipher suite"))
+	}
+
+	pub fun IsActive(self) -> Bool {
+		match self {
+			.Cleared => false
+			_ => true
+		}
+	}
+
+	pub fun SealInto(self, dst: List[U8], nonce: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> Unit ! ProtoError {
+		match self {
+			.Aes(gcm) => match gcm.SealInto(dst, nonce, plaintext, aad) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ProtoError.New(.CryptoFailure, "breeze-mux: aead seal: ${e.ToString()}"))
+			}
+			.ChaCha(cc) => match cc.SealInto(dst, nonce, plaintext, aad) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ProtoError.New(.CryptoFailure, "breeze-mux: aead seal: ${e.ToString()}"))
+			}
+			.Cleared => .Err(ProtoError.New(.Closed, "breeze-mux: AEAD state closed"))
+		}
+	}
+
+	pub fun OpenInto(
+		self,
+		dst: List[U8],
+		nonce: Slice[U8],
+		ciphertextAndTag: Slice[U8],
+		aad: Slice[U8],
+	) -> Unit ! ProtoError {
+		match self {
+			.Aes(gcm) => match gcm.OpenInto(dst, nonce, ciphertextAndTag, aad) {
+				.Ok(_) => .Ok(.())
+				.Err(_) => .Err(ProtoError.New(.RecordAuthFailed, "breeze-mux: AEAD record authentication failed"))
+			}
+			.ChaCha(cc) => match cc.OpenInto(dst, nonce, ciphertextAndTag, aad) {
+				.Ok(_) => .Ok(.())
+				.Err(_) => .Err(ProtoError.New(.RecordAuthFailed, "breeze-mux: AEAD record authentication failed"))
+			}
+			.Cleared => .Err(ProtoError.New(.Closed, "breeze-mux: AEAD state closed"))
+		}
+	}
+
+	pub fun Seal(self, nonce: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> List[U8] ! ProtoError {
+		let out = List[U8].WithCapacity(plaintext.Len() + AEAD_TAG_LEN)
+		try self.SealInto(out, nonce, plaintext, aad)
+		.Ok(out)
+	}
+
+	pub fun Open(self, nonce: Slice[U8], ciphertextAndTag: Slice[U8], aad: Slice[U8]) -> List[U8] ! ProtoError {
+		let cap = if ciphertextAndTag.Len() > AEAD_TAG_LEN {
+			ciphertextAndTag.Len() - AEAD_TAG_LEN
+		} else {
+			0
+		}
+		let out = List[U8].WithCapacity(cap)
+		try self.OpenInto(out, nonce, ciphertextAndTag, aad)
+		.Ok(out)
+	}
+
+	pub fun Zeroize(var self) {
+		match *self {
+			.Aes(gcm) => {
+				var g = gcm
+				g.Zeroize()
+			}
+			.ChaCha(cc) => {
+				var c = cc
+				c.Zeroize()
+			}
+			.Cleared => {}
+		}
+		*self = AeadCipher.Cleared
+	}
+}
+
+/// Maintains one directional AEAD key, base IV, epoch, and strictly monotonic FrameSeq
+/// with fail-closed 2^48 rekey enforcement.
+pub struct AEADDirectionState {
+	suite: U8
+	cipher: AeadCipher
+	baseIV: Array[U8, 12]
+	noncePrefix: Array[U8, 4]
+	baseIVLo: U64
+	epoch: U16
+	dir: U8
+	channelKind: U8
+	seq: U64
+}
+
+def AEADDirectionState {
+	/// Constructs a directional AEAD record state.
+	pub fun New(
+		suite: U8,
+		key: Array[U8, 32],
+		baseIV: Array[U8, 12],
+		epoch: U16,
+		dir: U8,
+		channelKind: U8,
+	) -> AEADDirectionState ! ProtoError {
+		let cipher = try AeadCipher.New(suite, key)
+		var prefix: Array[U8, 4] = Array.Zero()
+		prefix[0] = (((epoch >> 8u16) & 0xFFu16) as U8) ^ baseIV[0]
+		prefix[1] = ((epoch & 0xFFu16) as U8) ^ baseIV[1]
+		prefix[2] = dir ^ baseIV[2]
+		prefix[3] = channelKind ^ baseIV[3]
+		let ivLo = ReadU64BE(baseIV.AsSlice(), 4)
+		.Ok(AEADDirectionState{
+			suite: suite
+			cipher: cipher
+			baseIV: baseIV
+			noncePrefix: prefix
+			baseIVLo: ivLo
+			epoch: epoch
+			dir: dir
+			channelKind: channelKind
+			seq: 0u64
+		})
+	}
+
+	/// Returns an inert cleared state placeholder.
+	pub fun Cleared() -> AEADDirectionState {
+		AEADDirectionState{
+			suite: 0u8
+			cipher: .Cleared
+			baseIV: Array.Zero()
+			noncePrefix: Array.Zero()
+			baseIVLo: 0u64
+			epoch: 0u16
+			dir: 0u8
+			channelKind: 0u8
+			seq: 0u64
+		}
+	}
+
+	pub fun IsActive(self) -> Bool {
+		self.cipher.IsActive()
+	}
+
+	/// Encodes the next monotonic 96-bit nonce and advances `seq`, failing closed
+	/// with `ProtoErrorKind.RekeyRequired` once `seq >= 2^48`.
+	pub fun NextNonce(var self) -> Array[U8, 12] ! ProtoError {
+		if !self.cipher.IsActive() {
+			return .Err(ProtoError.New(.Closed, "breeze-mux: AEAD state closed"))
+		}
+		if self.seq >= REKEY_FRAME_LIMIT {
+			return .Err(ProtoError.New(.RekeyRequired, "breeze-mux: 2^48 AEAD frame limit reached, rekey required"))
+		}
+		var out: Array[U8, 12] = Array.Zero()
+		out[0] = self.noncePrefix[0]
+		out[1] = self.noncePrefix[1]
+		out[2] = self.noncePrefix[2]
+		out[3] = self.noncePrefix[3]
+		let x = self.seq ^ self.baseIVLo
+		out[4] = ((x >> 56u64) & 0xFFu64) as U8
+		out[5] = ((x >> 48u64) & 0xFFu64) as U8
+		out[6] = ((x >> 40u64) & 0xFFu64) as U8
+		out[7] = ((x >> 32u64) & 0xFFu64) as U8
+		out[8] = ((x >> 24u64) & 0xFFu64) as U8
+		out[9] = ((x >> 16u64) & 0xFFu64) as U8
+		out[10] = ((x >> 8u64) & 0xFFu64) as U8
+		out[11] = (x & 0xFFu64) as U8
+		self.seq += 1u64
+		.Ok(out)
+	}
+
+	/// Seals `plaintext` with `aad` using the next monotonic nonce, appending `ciphertext || tag` into `dst`.
+	pub fun SealNextInto(var self, dst: List[U8], plaintext: Slice[U8], aad: Slice[U8]) -> Unit ! ProtoError {
+		var nonce = try self.NextNonce()
+		let res = self.cipher.SealInto(dst, nonce.AsSlice(), plaintext, aad)
+		ZeroizeArr12(var nonce)
+		res
+	}
+
+	/// Opens `ciphertextAndTag` with `aad` using the next monotonic nonce, appending plaintext into `dst`.
+	pub fun OpenNextInto(var self, dst: List[U8], ciphertextAndTag: Slice[U8], aad: Slice[U8]) -> Unit ! ProtoError {
+		var nonce = try self.NextNonce()
+		let res = self.cipher.OpenInto(dst, nonce.AsSlice(), ciphertextAndTag, aad)
+		ZeroizeArr12(var nonce)
+		res
+	}
+
+	/// Seals `plaintext` with `aad` using the next monotonic nonce.
+	pub fun SealNext(var self, plaintext: Slice[U8], aad: Slice[U8]) -> List[U8] ! ProtoError {
+		let out = List[U8].WithCapacity(plaintext.Len() + AEAD_TAG_LEN)
+		try self.SealNextInto(out, plaintext, aad)
+		.Ok(out)
+	}
+
+	/// Opens `ciphertextAndTag` with `aad` using the next monotonic nonce.
+	pub fun OpenNext(var self, ciphertextAndTag: Slice[U8], aad: Slice[U8]) -> List[U8] ! ProtoError {
+		let cap = if ciphertextAndTag.Len() > AEAD_TAG_LEN {
+			ciphertextAndTag.Len() - AEAD_TAG_LEN
+		} else {
+			0
+		}
+		let out = List[U8].WithCapacity(cap)
+		try self.OpenNextInto(out, ciphertextAndTag, aad)
+		.Ok(out)
+	}
+
+	pub fun Suite(self) -> U8 {
+		self.suite
+	}
+
+	pub fun Epoch(self) -> U16 {
+		self.epoch
+	}
+
+	pub fun Seq(self) -> U64 {
+		self.seq
+	}
+
+	/// Reports whether `FrameSeq` has crossed the 2^47 proactive rekey warning mark.
+	pub fun NeedsRekeyWarn(self) -> Bool {
+		self.cipher.IsActive() && self.seq >= REKEY_WARN_THRESHOLD
+	}
+
+	/// Overrides `FrameSeq` for deterministic boundary testing (e.g. 2^47 and 2^48).
+	pub fun SetSeqForTest(var self, seq: U64) {
+		self.seq = seq
+	}
+
+	/// Scrubs BaseIV, nonce prefix, and cipher key schedule.
+	pub fun Zero(var self) {
+		ZeroizeArr12(var self.baseIV)
+		var i: I64 = 0
+		for i < 4 {
+			self.noncePrefix[i] = 0u8
+			i += 1
+		}
+		self.baseIVLo = 0u64
+		self.cipher.Zeroize()
+	}
+}

@@ -1,0 +1,296 @@
+// Transport overlay dial/accept (TLS, WS, H2, Smux) and raw TCP/slice helpers.
+
+import grpc
+import smux
+import std.io
+import std.net
+import std.tls as stdtls
+import tls
+import ws
+
+pub fun DialTransportOverlay(
+	base: RelayStream,
+	trCfg: TransportOverlayConfig,
+	serverHost: String,
+	serverPort: U16,
+	earlyData: Slice[U8],
+) -> RelayStream ! io.IoError {
+	if trCfg.kind == "" || trCfg.kind == "raw" {
+		if earlyData.Len() > 0 {
+			try base.WriteAll(earlyData)
+		}
+		return .Ok(base)
+	}
+	if trCfg.kind == "ws" {
+		let custom = WrapRelayStreamAsWsCustom(base)
+		let host = if trCfg.host.Len() > 0 {
+			trCfg.host
+		} else {
+			serverHost + ":" + serverPort.ToString()
+		}
+		let path = if trCfg.path.Len() > 0 {
+			trCfg.path
+		} else {
+			"/"
+		}
+		let url = "ws://" + host + path
+		var edBytes: List[U8] = []
+		var remainStart: I64 = 0
+		if trCfg.maxEarlyData > 0 && earlyData.Len() > 0 {
+			let take = if earlyData.Len() < trCfg.maxEarlyData {
+				earlyData.Len()
+			} else {
+				trCfg.maxEarlyData
+			}
+			edBytes = CloneSliceU8(earlyData[0..take])
+			remainStart = take
+		}
+		let opts = ws.ConnectOptions{
+			headers: trCfg.headers
+			earlyDataHeader: trCfg.earlyDataHeader
+			earlyData: edBytes
+		}
+		let conn = match ws.ConnectCustom(custom, url, opts) {
+			.Ok(c) => c
+			.Err(e) => return .Err(io.IoError.New(.Other, "ws dial failed: " + e.ToString()))
+		}
+		let rs = RelayStream.FromWsConn(conn)
+		if remainStart < earlyData.Len() {
+			try rs.WriteAll(earlyData[remainStart..earlyData.Len()])
+		}
+		return .Ok(rs)
+	}
+	if trCfg.kind == "h2" {
+		let h2Custom = WrapRelayStreamAsH2Custom(base, "h2")
+		let tr = grpc.Transport.Custom(h2Custom)
+		var sess = match grpc.H2RawSession.ClientHandshakeTransport(tr) {
+			.Ok(s) => s
+			.Err(e) => return .Err(io.IoError.New(.Other, "h2 client handshake failed: " + e.Message()))
+		}
+		let path = if trCfg.path.Len() > 0 {
+			trCfg.path
+		} else {
+			"/tunnel"
+		}
+		let authority = if trCfg.h2Authority.Len() > 0 {
+			trCfg.h2Authority
+		} else if trCfg.host.Len() > 0 {
+			trCfg.host
+		} else {
+			serverHost
+		}
+		let hdrs: List[grpc.HpackHeader] = []
+		for k, v in trCfg.headers {
+			hdrs.Push(grpc.HpackHeader.New(AsciiLowerString(k), v))
+		}
+		let rawStream = match sess.OpenRawStream("POST", path, authority, hdrs) {
+			.Ok(st) => st
+			.Err(e) => {
+				sess.Close()
+				return .Err(io.IoError.New(.Other, "h2 open stream failed: " + e.Message()))
+			}
+		}
+		let sCopy = sess
+		let rs = RelayStream.FromH2RawStream(rawStream) { =>
+			var sc = sCopy
+			sc.Close()
+		}
+		if earlyData.Len() > 0 {
+			try rs.WriteAll(earlyData)
+		}
+		return .Ok(rs)
+	}
+	.Err(io.IoError.New(.InvalidInput, "transport: unsupported stream overlay kind: " + trCfg.kind))
+}
+
+/// Accepts a server-side transport overlay (`raw`, `ws` w/ custom Upgrade headers & 0-RTT Early-Data,
+/// or `h2` via `grpc.H2RawStream`) over `base`.
+pub fun AcceptTransportOverlay(base: RelayStream, trCfg: TransportOverlayConfig) -> RelayStream ! io.IoError {
+	if trCfg.kind == "" || trCfg.kind == "raw" {
+		return .Ok(base)
+	}
+	if trCfg.kind == "ws" {
+		let custom = WrapRelayStreamAsWsCustom(base)
+		let opts = ws.AcceptOptions{ headers: trCfg.headers; earlyDataHeader: trCfg.earlyDataHeader }
+		let conn = match ws.AcceptCustomWithOptions(custom, opts) {
+			.Ok(c) => c
+			.Err(e) => return .Err(io.IoError.New(.Other, "ws accept failed: " + e.ToString()))
+		}
+		return .Ok(RelayStream.FromWsConn(conn))
+	}
+	if trCfg.kind == "h2" {
+		let h2Custom = WrapRelayStreamAsH2Custom(base, "h2")
+		let tr = grpc.Transport.Custom(h2Custom)
+		var sess = match grpc.H2RawSession.ServerHandshakeTransport(tr) {
+			.Ok(s) => s
+			.Err(e) => return .Err(io.IoError.New(.Other, "h2 server handshake failed: " + e.Message()))
+		}
+		var rawStream = match sess.AcceptRawStream() {
+			.Ok(st) => st
+			.Err(e) => {
+				sess.Close()
+				return .Err(io.IoError.New(.Other, "h2 accept stream failed: " + e.Message()))
+			}
+		}
+		let respHdrs: List[grpc.HpackHeader] = []
+		for k, v in trCfg.headers {
+			respHdrs.Push(grpc.HpackHeader.New(AsciiLowerString(k), v))
+		}
+		if let .Err(e) = rawStream.SendResponseHeaders(200, respHdrs, false) {
+			sess.Close()
+			return .Err(io.IoError.New(.Other, "h2 send response headers failed: " + e.Message()))
+		}
+		let sCopy = sess
+		return .Ok(RelayStream.FromH2RawStream(rawStream) { =>
+			var sc = sCopy
+			sc.Close()
+		})
+	}
+	.Err(io.IoError.New(.InvalidInput, "transport: unsupported accept overlay kind: " + trCfg.kind))
+}
+
+/// Opens a client `smux@0.1.0` `SmuxSession` (v1 or v2) over `base`.
+pub fun OpenSmuxClientSession(base: RelayStream, version: I64) -> smux.SmuxSession ! io.IoError {
+	let custom = WrapRelayStreamAsSmuxCustom(base)
+	let tr = smux.SmuxTransport.FromCustom(custom)
+	let cfg = if version == 1 {
+		smux.SmuxConfig.DefaultV1()
+	} else {
+		smux.SmuxConfig.DefaultV2()
+	}
+	match smux.Client(tr, cfg) {
+		.Ok(s) => .Ok(s)
+		.Err(e) => .Err(io.IoError.New(.Other, "smux client init failed: " + e.ToString()))
+	}
+}
+
+/// Accepts a server `smux@0.1.0` `SmuxSession` (v1 or v2) over `base`.
+pub fun AcceptSmuxServerSession(base: RelayStream, version: I64) -> smux.SmuxSession ! io.IoError {
+	let custom = WrapRelayStreamAsSmuxCustom(base)
+	let tr = smux.SmuxTransport.FromCustom(custom)
+	let cfg = if version == 1 {
+		smux.SmuxConfig.DefaultV1()
+	} else {
+		smux.SmuxConfig.DefaultV2()
+	}
+	match smux.Server(tr, cfg) {
+		.Ok(s) => .Ok(s)
+		.Err(e) => .Err(io.IoError.New(.Other, "smux server init failed: " + e.ToString()))
+	}
+}
+
+/// Connects a `grpc.Transport.StdTls` `H2RawSession` using `std.tls` (for native `StdTls` H2 tunnels).
+pub fun DialH2StdTlsRawStream(
+	host: String,
+	port: U16,
+	tlsCfg: stdtls.Config,
+	path: String,
+	authority: String,
+	headers: List[grpc.HpackHeader],
+) -> RelayStream ! io.IoError {
+	let tr = match grpc.ConnectStdTlsTransport(host, port as I64, tlsCfg, "h2") {
+		.Ok(t) => t
+		.Err(e) => return .Err(io.IoError.New(.Other, "h2 stdtls connect failed: " + e.ToString()))
+	}
+	var sess = match grpc.H2RawSession.ClientHandshakeTransport(tr) {
+		.Ok(s) => s
+		.Err(e) => return .Err(io.IoError.New(.Other, "h2 stdtls handshake failed: " + e.Message()))
+	}
+	let rawStream = match sess.OpenRawStream("POST", path, authority, headers) {
+		.Ok(st) => st
+		.Err(e) => {
+			sess.Close()
+			return .Err(io.IoError.New(.Other, "h2 stdtls open stream failed: " + e.Message()))
+		}
+	}
+	let sCopy = sess
+	.Ok(RelayStream.FromH2RawStream(rawStream) { =>
+		var sc = sCopy
+		sc.Close()
+	})
+}
+
+/// Accepts a `grpc.Transport.StdTls` `H2RawStream` over a raw TCP socket.
+pub fun AcceptH2StdTlsRawStream(
+	tcp: net.TcpStream,
+	srvCfg: stdtls.ServerConfig,
+	respHeaders: List[grpc.HpackHeader],
+) -> RelayStream ! io.IoError {
+	let tr = match grpc.AcceptStdTlsTransport(tcp, srvCfg, "h2") {
+		.Ok(t) => t
+		.Err(e) => return .Err(io.IoError.New(.Other, "h2 stdtls accept failed: " + e.ToString()))
+	}
+	var sess = match grpc.H2RawSession.ServerHandshakeTransport(tr) {
+		.Ok(s) => s
+		.Err(e) => return .Err(io.IoError.New(.Other, "h2 stdtls server handshake failed: " + e.Message()))
+	}
+	var rawStream = match sess.AcceptRawStream() {
+		.Ok(st) => st
+		.Err(e) => {
+			sess.Close()
+			return .Err(io.IoError.New(.Other, "h2 stdtls accept stream failed: " + e.Message()))
+		}
+	}
+	if let .Err(e) = rawStream.SendResponseHeaders(200, respHeaders, false) {
+		sess.Close()
+		return .Err(io.IoError.New(.Other, "h2 stdtls send response headers failed: " + e.Message()))
+	}
+	let sCopy = sess
+	.Ok(RelayStream.FromH2RawStream(rawStream) { =>
+		var sc = sCopy
+		sc.Close()
+	})
+}
+
+pub fun WriteAllTcpSlice(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! io.IoError {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match tcp.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(io.IoError.New(.WriteZero, "tcp: zero write"))
+				}
+				off += n
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(e)
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Writes multiple slices to `tcp` in a single scatter-gather `writev(2)` syscall via `TcpStream.WriteAllVectored`.
+pub fun WriteAllTcpVectored(var tcp: net.TcpStream, bufs: Slice[Slice[U8]]) -> Unit ! io.IoError {
+	tcp.WriteAllVectored(bufs)
+}
+
+fun StringListContainsIgnoreCase(xs: List[String], needle: String) -> Bool {
+	let target = AsciiLowerString(needle)
+	for x in xs {
+		if AsciiLowerString(x) == target {
+			return true
+		}
+	}
+	false
+}
+
+pub fun CloneListU8(src: List[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(src.Len())
+	if src.Len() > 0 {
+		out.AppendSlice(src.AsSlice())
+	}
+	out
+}
+
+pub fun CloneSliceU8(src: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(src.Len())
+	if src.Len() > 0 {
+		out.AppendSlice(src)
+	}
+	out
+}

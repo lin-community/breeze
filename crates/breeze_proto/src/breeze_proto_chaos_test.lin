@@ -1,0 +1,475 @@
+//! Adversarial fault-injection and chaos tests for `breeze_proto`:
+//! corrupt STEKS ticket tamper, 64-shard replay flood eviction/rejection,
+//! truncated/oversized Framed-Mux header rejection + unsafe rollback path,
+//! and malformed PQ handshake rejection.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.sync
+import std.testing
+import uuid
+
+fun ChaosMakeNonce(seq: U64) -> Array[U8, 16] {
+	var nonce: Array[U8, 16] = Array.Zero()
+	nonce[0] = ((seq >> 56u64) & 0xFFu64) as U8
+	nonce[1] = ((seq >> 48u64) & 0xFFu64) as U8
+	nonce[2] = ((seq >> 40u64) & 0xFFu64) as U8
+	nonce[3] = ((seq >> 32u64) & 0xFFu64) as U8
+	nonce[4] = ((seq >> 24u64) & 0xFFu64) as U8
+	nonce[5] = ((seq >> 16u64) & 0xFFu64) as U8
+	nonce[6] = ((seq >> 8u64) & 0xFFu64) as U8
+	nonce[7] = (seq & 0xFFu64) as U8
+	nonce[15] = (seq * 131u64 + 17u64 & 0xFFu64) as U8
+	nonce
+}
+
+fun ChaosErr[T](t: ^testing.Test, r: T ! ProtoError, expected: ProtoErrorKind, msg: String) {
+	match r {
+		.Ok(_) => t.Assert(false, "expected error for: ${msg}")
+		.Err(e) => t.Assert(e.kind == expected, "${msg}: got ${e.ToString()}")
+	}
+}
+
+fun ChaosHdr(ft: U8, flags: U8, sid: U32, payLen: U16, padLen: U16) -> FrameHeader {
+	FrameHeader{
+		frameType: ft
+		flags: flags
+		streamID: sid
+		payloadLen: payLen
+		padLen: padLen
+	}
+}
+
+fun ChaosFilled(n: I64, b: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(b)
+		i += 1
+	}
+	out
+}
+
+fun ChaosLenZeros(recLen: U16, bodyZeros: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(2 + bodyZeros)
+	AppendU16BE(out, recLen)
+	var i: I64 = 0
+	for i < bodyZeros {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestChaosCorruptSTEKSTicketTamper(t: ^testing.Test) {
+	let baseSec: I64 = 1760100000
+	let nodeFP = ComputeNodeKeyFingerprint(TestNodePSK(31u8))
+	let otherFP = ComputeNodeKeyFingerprint(TestNodePSK(99u8))
+	let user = TestUser(42u8)
+
+	let mgr = MustOk(STEKSManager.New(STEKSConfig{
+		rotationPeriodSec: 3600
+		prevGraceSec: 600
+		ticketTTLSec: 600
+		initialNowSec: baseSec
+	}))
+	let validBlob = MustOk(mgr.SealAt(
+		TicketPayload{
+			userID: user.userID
+			issuedAt: baseSec as U64
+			expiresAt: (baseSec + 600) as U64
+			allowedCarriersMask: CarrierMaskBit(CARRIER_TCP_REALITY)
+			cipherSuite: CIPHER_AES256_GCM
+			resumePSK: TestNodePSK(77u8)
+			nodeKeyFingerprint: nodeFP
+			extraTLV: [0x01u8, 0x02u8, 0x03u8]
+		},
+		baseSec,
+	))
+	t.Assert(
+		validBlob.Len() >= TICKET_MIN_ENVELOPE_LEN && validBlob.Len() <= MAX_TICKET_LEN,
+		"valid sealed ticket bounds",
+	)
+
+	var rejectedExpected: U64 = 0u64
+
+	// 1. Corrupt version, KeyID, Nonce, Ciphertext, and AEAD tag bytes.
+	let tamperOffsets: List[I64] = [
+		0, 1, 8, 9, 20, 21, validBlob.Len() / 2, validBlob.Len() - 16, validBlob.Len() - 1,
+	]
+	for off in tamperOffsets {
+		let bad = CloneList(validBlob)
+		bad[off] = bad[off] ^ 0x5Au8
+		let r = mgr.OpenAt(bad.AsSlice(), nodeFP, CARRIER_TCP_REALITY, baseSec + 1)
+		ChaosErr(t, r, .InvalidTicket, "tampered ticket byte at ${off}")
+		rejectedExpected += 1u64
+	}
+
+	// 2. Empty, truncated, and oversized (513B) envelopes.
+	let empty: List[U8] = []
+	ChaosErr(t, mgr.OpenAt(empty.AsSlice(), nodeFP, CARRIER_TCP_REALITY, baseSec), .InvalidTicket, "empty ticket")
+	let truncSlice = validBlob.AsSlice()[0..TICKET_MIN_ENVELOPE_LEN - 1]
+	ChaosErr(t, mgr.OpenAt(truncSlice, nodeFP, CARRIER_TCP_REALITY, baseSec), .InvalidTicket, "truncated ticket")
+	let oversized = ChaosFilled(MAX_TICKET_LEN + 1, 0x01u8)
+	ChaosErr(
+		t,
+		mgr.OpenAt(oversized.AsSlice(), nodeFP, CARRIER_TCP_REALITY, baseSec),
+		.InvalidTicket,
+		"oversized 513B ticket",
+	)
+	rejectedExpected += 3u64
+
+	// 3. Wrong NodePSK fingerprint, disallowed carrier, expired, and future-issued.
+	let rFp = mgr.OpenAt(validBlob.AsSlice(), otherFP, CARRIER_TCP_REALITY, baseSec + 5)
+	ChaosErr(t, rFp, .InvalidTicket, "wrong node fingerprint")
+	let rCar = mgr.OpenAt(validBlob.AsSlice(), nodeFP, CARRIER_UDP_QUIC, baseSec + 5)
+	ChaosErr(t, rCar, .InvalidTicket, "disallowed carrier")
+	let rExp = mgr.OpenAt(validBlob.AsSlice(), nodeFP, CARRIER_TCP_REALITY, baseSec + 601)
+	ChaosErr(t, rExp, .TicketExpired, "expired ticket")
+	let rFut = mgr.OpenAt(validBlob.AsSlice(), nodeFP, CARRIER_TCP_REALITY, baseSec - 31)
+	ChaosErr(t, rFut, .InvalidTicket, "future-issued ticket")
+	rejectedExpected += 4u64
+
+	// 4. Double STEKS rotation retires and scrubs the original signing key.
+	MustOk(mgr.RotateNowAt(baseSec + 10))
+	let reopened = MustOk(mgr.OpenAt(validBlob.AsSlice(), nodeFP, CARRIER_TCP_REALITY, baseSec + 15))
+	t.Assert(reopened.userID.Equals(user.userID), "prev key valid within grace")
+	MustOk(mgr.RotateNowAt(baseSec + 20))
+	let rRet = mgr.OpenAt(validBlob.AsSlice(), nodeFP, CARRIER_TCP_REALITY, baseSec + 25)
+	ChaosErr(t, rRet, .InvalidTicket, "retired key scrubbed after 2nd rotation")
+	rejectedExpected += 1u64
+
+	let st = mgr.Stats()
+	t.Equal(st.ticketsRejected, rejectedExpected, "exact STEKS rejection accounting")
+	t.Equal(st.ticketsOpened, 1u64, "exact STEKS open accounting")
+	t.Assert(st.retiredKeysCleared >= 1u64, "retired STEKS key scrubbed")
+
+	mgr.Close()
+	let rClosed = mgr.OpenAt(validBlob.AsSlice(), nodeFP, CARRIER_TCP_REALITY, baseSec + 26)
+	ChaosErr(t, rClosed, .Closed, "closed STEKS manager must fail closed")
+}
+
+@Test
+fun TestChaosReplay64FloodEvictionAndRejection(t: ^testing.Test) {
+	let baseSec: I64 = 1760200000
+	let baseNs: I64 = baseSec * 1000000000
+	let epochNs: I64 = 10 * 1000000000 // 10s epoch with +-30s skew allows deterministic 2-epoch eviction
+
+	let rf = MustOk(ReplayFilter.New(ReplayConfig{
+		memoryBytes: 262144 // 256 KiB across 64 shards
+		epochNs: epochNs
+		maxSkewSec: 30
+		initialNowNs: baseNs
+	}))
+	t.Equal(rf.ShardCount(), REPLAY_SHARD_COUNT, "64 shards active")
+
+	// 1. Concurrent flood across all 64 shards (8 workers x 200 unique nonces = 1600).
+	let workers: I64 = 8
+	let perWorker: I64 = 200
+	let accepted = box atomic.U64.New(0u64)
+	let wg = sync.WaitGroup.New()
+	var w: I64 = 0
+	for w < workers {
+		let workerID = w
+		wg.Add(1)
+		_ = spawn {
+			var k: I64 = 0
+			for k < perWorker {
+				let seq = (workerID * 10000 + k + 1) as U64
+				if rf.CheckAndRecordAt(baseSec as U64, ChaosMakeNonce(seq), baseNs).IsOk() {
+					_ = (*accepted).FetchAdd(1u64)
+				}
+				k += 1
+			}
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+	t.Equal((*accepted).Load(), (workers * perWorker) as U64, "all 1600 unique nonces accepted across 64 shards")
+
+	// 2. Immediate replay of every flooded nonce MUST be rejected with ReplayDetected.
+	var replayRejected: I64 = 0
+	var checkW: I64 = 0
+	for checkW < workers {
+		var k: I64 = 0
+		for k < perWorker {
+			let seq = (checkW * 10000 + k + 1) as U64
+			let r = rf.CheckAndRecordAt(baseSec as U64, ChaosMakeNonce(seq), baseNs)
+			ChaosErr(t, r, .ReplayDetected, "flood replay must reject")
+			replayRejected += 1
+			k += 1
+		}
+		checkW += 1
+	}
+	t.Equal(replayRejected, workers * perWorker, "100% replay rejection")
+
+	// 3. Clock-skew flood (past, future, and U64 overflow) MUST reject with TimestampSkew.
+	ChaosErr(
+		t,
+		rf.CheckAndRecordAt((baseSec - 31) as U64, ChaosMakeNonce(999991u64), baseNs),
+		.TimestampSkew,
+		"past skew -31s",
+	)
+	ChaosErr(
+		t,
+		rf.CheckAndRecordAt((baseSec + 31) as U64, ChaosMakeNonce(999992u64), baseNs),
+		.TimestampSkew,
+		"future skew +31s",
+	)
+	ChaosErr(
+		t,
+		rf.CheckAndRecordAt(1u64 << 63u64, ChaosMakeNonce(999993u64), baseNs),
+		.TimestampSkew,
+		"overflow timestamp",
+	)
+
+	// 4. Epoch boundary retention (+1 epoch -> prev retains) and 2-epoch eviction (+3 epochs -> cleared).
+	let probeNonce = ChaosMakeNonce(1u64)
+	let rPrev = rf.CheckAndRecordAt(baseSec as U64, probeNonce, baseNs + epochNs)
+	ChaosErr(t, rPrev, .ReplayDetected, "1-epoch rotation retains nonce in prev bucket")
+	// Advance to baseNs + 3*epochNs (elapsed=2*epochNs from epochStartNs=baseNs+epochNs, |30s| <= 30s skew).
+	MustOk(rf.CheckAndRecordAt(baseSec as U64, probeNonce, baseNs + 3 * epochNs))
+	let rRe = rf.CheckAndRecordAt(baseSec as U64, probeNonce, baseNs + 3 * epochNs)
+	ChaosErr(t, rRe, .ReplayDetected, "re-inserted nonce after eviction rejects replay")
+
+	let st = rf.Stats()
+	t.Assert(st.rotations >= 2u64, "shard rotations recorded")
+	t.Assert(st.rejectedReplay >= (workers * perWorker + 2) as U64, "replay rejections accounted")
+	t.Equal(st.rejectedSkew, 3u64, "skew rejections accounted")
+}
+
+@Test
+fun TestChaosFramedMuxTruncatedAndOversizedHeaders(t: ^testing.Test) {
+	// 1. Truncated 10-byte headers (lengths 0..9).
+	let sampleHdr = MustOk(EncodeFrameHeader(ChaosHdr(FRAME_DATA, 0u8, 7u32, 128u16, 16u16)))
+	var cut: I64 = 0
+	for cut < FRAME_HEADER_LEN {
+		ChaosErr(t, DecodeFrameHeader(sampleHdr.AsSlice()[0..cut]), .InvalidFrame, "truncated header len=${cut}")
+		cut += 1
+	}
+
+	// 2. Oversized body lengths (payloadLen + padLen > 16384).
+	ChaosErr(t, EncodeFrameHeader(ChaosHdr(FRAME_DATA, 0u8, 1u32, 16384u16, 1u16)), .FrameTooLarge, "16384+1 body")
+	ChaosErr(t, EncodeFrameHeader(ChaosHdr(FRAME_DATA, 0u8, 1u32, 65535u16, 65535u16)), .FrameTooLarge, "max u16 body")
+
+	// 3. Invalid frame types, flags, and StreamID violations across all 8 frame types.
+	let badHeaders: List[FrameHeader] = [
+		ChaosHdr(0x00u8, 0u8, 1u32, 0u16, 0u16),
+		ChaosHdr(0x09u8, 0u8, 1u32, 0u16, 0u16),
+		ChaosHdr(FRAME_SYN, 0u8, 0u32, 7u16, 0u16),
+		ChaosHdr(FRAME_SYN, 0x02u8, 1u32, 7u16, 0u16),
+		ChaosHdr(FRAME_DATA, 0x04u8, 1u32, 4u16, 0u16),
+		ChaosHdr(FRAME_FIN, 0u8, 1u32, 1u16, 0u16),
+		ChaosHdr(FRAME_RST, 0u8, 1u32, 2u16, 0u16),
+		ChaosHdr(FRAME_WINDOW_UPDATE, 0u8, 0u32, 3u16, 0u16),
+		ChaosHdr(FRAME_PING_PONG, 0u8, 1u32, 8u16, 0u16),
+		ChaosHdr(FRAME_ADMISSION_REJECT, 0u8, 0u32, 5u16, 0u16),
+		ChaosHdr(FRAME_ADMISSION_REJECT, 0u8, 0u32, 263u16, 0u16),
+		ChaosHdr(FRAME_GOAWAY, 0u8, 1u32, 7u16, 0u16),
+	]
+	for bh in badHeaders {
+		ChaosErr(t, EncodeFrameHeader(bh), .InvalidFrame, "illegal frame header")
+	}
+
+	// 4. OpenRecordInto rejects recordLen < 26, recordLen > 16410, and incomplete records.
+	let key = TestNodePSK(61u8)
+	var iv: Array[U8, 12] = Array.Zero()
+	iv[0] = 0xAAu8
+	var rx = MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, key, iv, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+	let scratch = List[U8].WithCapacity(64)
+	let dst = List[U8].WithCapacity(64)
+
+	ChaosErr(t, OpenRecordInto(var rx, ChaosLenZeros(25u16, 30).AsSlice(), scratch, dst), .InvalidFrame, "recordLen=25")
+	ChaosErr(
+		t,
+		OpenRecordInto(var rx, ChaosLenZeros(16411u16, 30).AsSlice(), scratch, dst),
+		.FrameTooLarge,
+		"recordLen=16411",
+	)
+	ChaosErr(
+		t,
+		OpenRecordInto(var rx, ChaosLenZeros(100u16, 30).AsSlice(), scratch, dst),
+		.InvalidFrame,
+		"incomplete record",
+	)
+	rx.Zero()
+
+	// 5. Exercise SealRecordInto error rollback (`unsafe dst.SetLen(startDstLen)`) on 2^48 rekey boundary.
+	var tx = MustOk(AEADDirectionState.New(CIPHER_AES256_GCM, key, iv, KEY_EPOCH_1RTT, DIRECTION_C2S, CHANNEL_FRAMED_MUX))
+	tx.SetSeqForTest(REKEY_FRAME_LIMIT)
+	let rollbackDst = CloneSlice(b"KEEP")
+	let emptyPad: List[U8] = []
+	let rSeal = SealRecordInto(
+		var tx,
+		rollbackDst,
+		scratch,
+		ChaosHdr(FRAME_DATA, 0u8, 1u32, 0u16, 0u16),
+		b"boom",
+		emptyPad.AsSlice(),
+	)
+	ChaosErr(t, rSeal, .RekeyRequired, "rekey limit rollback")
+	t.Equal(rollbackDst.Len(), 4, "dst length rolled back cleanly to prefix")
+	t.Assert(BytesEqual(rollbackDst.AsSlice(), b"KEEP"), "dst prefix bytes preserved after rollback")
+	tx.Zero()
+}
+
+@Test
+fun TestChaosMalformedPQHandshakeRejection(t: ^testing.Test) {
+	let baseSec: I64 = 1760300000
+	let baseNs: I64 = baseSec * 1000000000
+	let nodePSK = TestNodePSK(19u8)
+	let user = TestUser(7u8)
+	let users = MustOk(UserStore.New(nodePSK, [user]))
+	let replay = MustOk(ReplayFilter.New(ReplayConfig{
+		memoryBytes: 65536
+		epochNs: DEFAULT_REPLAY_EPOCH_NS
+		maxSkewSec: 30
+		initialNowNs: baseNs
+	}))
+	let steks = MustOk(STEKSManager.New(STEKSConfig{
+		rotationPeriodSec: 3600
+		prevGraceSec: 600
+		ticketTTLSec: 600
+		initialNowSec: baseSec
+	}))
+	let encapsCounter = AtomicCounter.New(0u64)
+
+	var start = MustOk(StartClientHandshakeAt(
+		ClientHandshakeOptions{
+			nodePSK: nodePSK
+			proxyUUID: user.proxyUUID
+			carrierID: CARRIER_TCP_REALITY
+			cipherSuite: CIPHER_AES256_GCM
+			requestDirectSplice: true
+			requestOuterUnwrap: false
+			requestQUICDatagram: false
+			ticket: .None
+			paddingLen: 32
+			mlkemDecapsCounter: .None
+		},
+		baseSec,
+	))
+	let validCI = start.wireClientInit
+
+	// 1. Truncated, bad-version, bad-flag, bad-carrier, and oversized ClientInit.
+	ChaosErr(t, DecodeClientInit(validCI.AsSlice()[0..CLIENT_INIT_MIN_LEN - 1]), .InvalidHandshake, "short ClientInit")
+	let badVer = CloneList(validCI)
+	badVer[0] = 0x02u8
+	ChaosErr(t, DecodeClientInit(badVer.AsSlice()), .UnsupportedVersion, "bad ClientInit version")
+	ChaosErr(
+		t,
+		VerifyClientInitPreAuthAt(badVer.AsSlice(), nodePSK, users, .Some(replay), baseNs),
+		.PreAuthFailed,
+		"pre-auth bad version",
+	)
+
+	let badFlags = CloneList(validCI)
+	badFlags[1] = 0x80u8
+	ChaosErr(t, DecodeClientInit(badFlags.AsSlice()), .InvalidHandshake, "unknown client flags")
+
+	let badSpliceCarrier = CloneList(validCI)
+	badSpliceCarrier[2] = CARRIER_UDP_QUIC
+	ChaosErr(t, DecodeClientInit(badSpliceCarrier.AsSlice()), .InvalidHandshake, "direct-splice on udp_quic")
+
+	let badTicketLen = CloneList(validCI)
+	badTicketLen[1276] = 0x02u8
+	badTicketLen[1277] = 0x01u8 // 513 > MAX_TICKET_LEN
+	ChaosErr(t, DecodeClientInit(badTicketLen.AsSlice()), .InvalidHandshake, "oversized ticketLen")
+
+	// 2. Bit-flipping X25519 pubkey, ML-KEM-768 EK, maskedUserID, or AuthTag fails Pre-Auth with 0 ML-KEM encaps.
+	let pqTamperOffsets: List[I64] = [28, 44, 60, 91, 92, 600, 1275]
+	for off in pqTamperOffsets {
+		let bad = CloneList(validCI)
+		bad[off] = bad[off] ^ 0x01u8
+		bad[12] = (bad[12] as I64 + off + 1 & 0xFF) as U8
+		let rPre = VerifyClientInitPreAuthAt(bad.AsSlice(), nodePSK, users, .Some(replay), baseNs)
+		ChaosErr(t, rPre, .PreAuthFailed, "tampered ClientInit byte ${off}")
+	}
+	t.Equal(encapsCounter.Load(), 0u64, "zero ML-KEM encapsulations before pre-auth")
+
+	// 3. Unauthenticated PreAuthCheckResult refused by CompleteServerHandshakeAt.
+	let fakePre = PreAuthCheckResult{
+		authenticated: false
+		userID: user.userID
+		priority: 1u8
+		flags: 0u8
+		carrierID: CARRIER_TCP_REALITY
+		cipherSuite: CIPHER_AES256_GCM
+		timestamp: baseSec as U64
+		clientNonce: Array.Zero()
+		ticketLen: 0
+		rejectReason: "forged"
+	}
+	let srvOpts = ServerHandshakeOptions{
+		nodePSK: nodePSK
+		steks: .Some(steks)
+		allowedCiphers: [CIPHER_AES256_GCM, CIPHER_CHACHA20_POLY1305]
+		allowDirectSplice: true
+		allowOuterUnwrap: false
+		allowQUICDatagram: false
+		maxPrewarm: 1u8
+		initialTunnelWindow: DEFAULT_INITIAL_TUNNEL_WINDOW
+		carrierHint: []
+		mlkemEncapsCounter: .Some(encapsCounter)
+		paddingLen: 32
+	}
+	ChaosErr(
+		t,
+		CompleteServerHandshakeAt(validCI.AsSlice(), fakePre, srvOpts, baseSec),
+		.PreAuthFailed,
+		"unauthenticated pre-auth",
+	)
+	t.Equal(encapsCounter.Load(), 0u64, "still zero ML-KEM encapsulations")
+
+	// 4. Legitimate server handshake followed by malformed ServerAccept mutations on client Finish.
+	let pre = MustOk(VerifyClientInitPreAuthAt(validCI.AsSlice(), nodePSK, users, .Some(replay), baseNs))
+	let srvOut = MustOk(CompleteServerHandshakeAt(validCI.AsSlice(), pre, srvOpts, baseSec))
+	t.Equal(encapsCounter.Load(), 1u64, "exactly 1 ML-KEM encaps after pre-auth")
+
+	ChaosErr(
+		t,
+		DecodeServerAccept(srvOut.wireServerAccept.AsSlice()[0..SERVER_ACCEPT_MIN_LEN - 1]),
+		.InvalidHandshake,
+		"short ServerAccept",
+	)
+	let badExtLen = CloneList(srvOut.wireServerAccept)
+	badExtLen[1156] = 0x00u8
+	badExtLen[1157] = 0x0Fu8 // 15 < AEAD_TAG_LEN (16)
+	ChaosErr(t, DecodeServerAccept(badExtLen.AsSlice()), .InvalidHandshake, "encryptedExtLen < 16 rejected")
+
+	// Corrupted ML-KEM-768 ciphertext in ServerAccept fails ServerAuthTag and wipes client state.
+	let badSAWire = CloneList(srvOut.wireServerAccept)
+	badSAWire[100] = badSAWire[100] ^ 0xFFu8 // inside mlkem768CT [52..1140]
+	let badSADec = MustOk(DecodeServerAccept(badSAWire.AsSlice()))
+	ChaosErr(
+		t,
+		start.state.Finish(badSADec.msg, badSADec.preTag.AsSlice()),
+		.ServerAuthFailed,
+		"tampered ML-KEM-768 CT",
+	)
+	let goodSADec = MustOk(DecodeServerAccept(srvOut.wireServerAccept.AsSlice()))
+	ChaosErr(
+		t,
+		start.state.Finish(goodSADec.msg, goodSADec.preTag.AsSlice()),
+		.InvalidHandshake,
+		"wiped client state reused",
+	)
+
+	// 5. Direct ML-KEM EK / CT length rejection.
+	let shortEK = ChaosFilled(MLKEM768_EK_LEN - 1, 0u8)
+	ChaosErr(t, EncapsulateHybrid(TestNodePSK(1u8), shortEK.AsSlice()), .InvalidHandshake, "short ML-KEM EK")
+	var kp = MustOk(HybridKeyPair.Generate())
+	let shortCT = ChaosFilled(MLKEM768_CT_LEN - 1, 0u8)
+	ChaosErr(t, kp.Decapsulate(TestNodePSK(2u8), shortCT.AsSlice()), .InvalidHandshake, "short ML-KEM CT")
+	kp.Zero()
+
+	var srvRes = srvOut.result
+	srvRes.tx.Zero()
+	srvRes.rx.Zero()
+	srvRes.Zero()
+	steks.Close()
+	users.Close()
+}

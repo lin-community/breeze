@@ -1,0 +1,273 @@
+//! RFC 9110 HTTP CONNECT request/response builders and strict framing/token validation helpers.
+
+/// Builds a strict RFC 9110 `CONNECT host:port HTTP/1.1` request with optional Basic auth and extra headers.
+pub fun BuildHttpConnectRequest(
+	target: TargetAddr,
+	auth: Option[BasicCredentials],
+	extraHeaders: Slice[HttpHeader],
+) -> List[U8] ! WireError {
+	if target.port == 0u16 {
+		return .Err(WireError.New(.InvalidAddress, "http: CONNECT target port must be non-zero"))
+	}
+	try target.Validate()
+	let authority = target.AuthorityString()
+
+	var authHeader = ""
+	var hasAuth = false
+	match auth {
+		.Some(creds) => {
+			authHeader = try EncodeBasicAuthHeader(creds.username, creds.password)
+			hasAuth = true
+		}
+		.None => {}
+	}
+
+	let sb = StringBuilder.New()
+	sb.Append("CONNECT ")
+	sb.Append(authority)
+	sb.Append(" HTTP/1.1\r\nHost: ")
+	sb.Append(authority)
+	sb.Append("\r\n")
+	if hasAuth {
+		sb.Append("Proxy-Authorization: ")
+		sb.Append(authHeader)
+		sb.Append("\r\n")
+	}
+
+	var i: I64 = 0
+	for i < extraHeaders.Len() {
+		let h = extraHeaders[i]
+		let nb = h.name.Bytes()
+		let vb = h.value.Bytes()
+		if !IsValidHttpToken(nb) {
+			return .Err(WireError.New(.HeaderInjection, "http: invalid extra header name"))
+		}
+		if HasIllegalHeaderValueBytes(vb) {
+			return .Err(WireError.New(.HeaderInjection, "http: illegal control byte in extra header value"))
+		}
+		if AsciiEqualsIgnoreCase(nb, "transfer-encoding".Bytes()) ||
+				AsciiEqualsIgnoreCase(nb, "content-length".Bytes()) {
+			return .Err(WireError.New(.RequestSmuggling, "http: forbidden framing header on CONNECT"))
+		}
+		if AsciiEqualsIgnoreCase(nb, "host".Bytes()) {
+			i += 1
+			continue
+		}
+		if hasAuth && AsciiEqualsIgnoreCase(nb, "proxy-authorization".Bytes()) {
+			i += 1
+			continue
+		}
+		sb.Append(h.name)
+		sb.Append(": ")
+		sb.Append(h.value)
+		sb.Append("\r\n")
+		i += 1
+	}
+	sb.Append("\r\n")
+	.Ok(SliceToList(sb.Build().Bytes()))
+}
+
+/// Builds the canonical `HTTP/1.1 200 Connection Established\r\n\r\n` response.
+pub fun BuildHttpConnectResponse200() -> List[U8] {
+	SliceToList("HTTP/1.1 200 Connection Established\r\n\r\n".Bytes())
+}
+
+/// Builds a `407 Proxy Authentication Required` response with a validated Basic `realm`.
+pub fun BuildHttpConnectResponse407(realm: String) -> List[U8] ! WireError {
+	let rb = realm.Bytes()
+	var i: I64 = 0
+	for i < rb.Len() {
+		let c = rb[i]
+		if c < 0x20u8 || c >= 0x7Fu8 || c == 0x22u8 || c == 0x5Cu8 {
+			return .Err(WireError.New(.HeaderInjection, "http: invalid character in auth realm"))
+		}
+		i += 1
+	}
+	let sb = StringBuilder.New()
+	sb.Append("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"")
+	sb.Append(realm)
+	sb.Append("\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+	.Ok(SliceToList(sb.Build().Bytes()))
+}
+
+/// Builds an HTTP/1.1 error response (e.g., 400, 403, 431, 502) with `Connection: close`.
+pub fun BuildHttpConnectErrorResponse(statusCode: U16, reason: String) -> List[U8] ! WireError {
+	if statusCode < 100u16 || statusCode > 599u16 {
+		return .Err(WireError.New(.InvalidHeader, "http: status code out of range 100..599"))
+	}
+	if HasIllegalHeaderValueBytes(reason.Bytes()) {
+		return .Err(WireError.New(.HeaderInjection, "http: illegal control byte in reason phrase"))
+	}
+	let sb = StringBuilder.New()
+	sb.Append("HTTP/1.1 ")
+	AppendU16Decimal(sb, statusCode)
+	sb.AppendByte(0x20u8)
+	sb.Append(reason)
+	sb.Append("\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+	.Ok(SliceToList(sb.Build().Bytes()))
+}
+
+fun LocateHttpHeaderEnd(raw: Slice[U8], limit: I64) -> I64 ! WireError {
+	let n = raw.Len()
+	if n == 0 {
+		return .Err(WireError.New(.Truncated, "http: empty header buffer"))
+	}
+	let scanLimit = if n < limit { n } else { limit }
+	match FindDoubleCrlf(raw[0..scanLimit], 0) {
+		.Some(idx) => {
+			let headerLen = idx + 4
+			if HasBareCrOrLf(raw[0..headerLen]) {
+				return .Err(WireError.New(.InvalidCrlf, "http: bare CR or LF in header block"))
+			}
+			.Ok(headerLen)
+		}
+		.None => {
+			// Check for bare CR/LF in received prefix before reporting Truncated or Oversized.
+			var i: I64 = 0
+			for i < scanLimit {
+				let b = raw[i]
+				if b == 0x0Au8 {
+					if i == 0 || raw[i - 1] != 0x0Du8 {
+						return .Err(WireError.New(.InvalidCrlf, "http: bare LF rejected"))
+					}
+				} else if b == 0x0Du8 {
+					if i + 1 < scanLimit && raw[i + 1] != 0x0Au8 {
+						return .Err(WireError.New(.InvalidCrlf, "http: bare CR rejected"))
+					}
+				}
+				i += 1
+			}
+			if n >= limit {
+				return .Err(WireError.New(.Oversized, "http: header block exceeds maxHeaderBytes"))
+			}
+			.Err(WireError.New(.Truncated, "http: incomplete header block"))
+		}
+	}
+}
+
+fun FindByte(s: Slice[U8], target: U8, start: I64) -> I64 {
+	var i = start
+	for i < s.Len() {
+		if s[i] == target {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun SliceEquals(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun AsciiLower(c: U8) -> U8 {
+	if c >= 0x41u8 && c <= 0x5Au8 {
+		return c + 0x20u8
+	}
+	c
+}
+
+fun AsciiEqualsIgnoreCase(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if AsciiLower(a[i]) != AsciiLower(b[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun IsValidHttpToken(s: Slice[U8]) -> Bool {
+	let n = s.Len()
+	if n == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		let c = s[i]
+		let ok = (c >= 0x30u8 && c <= 0x39u8) || (c >= 0x41u8 && c <= 0x5Au8) ||
+			(c >= 0x61u8 && c <= 0x7Au8) || c == 0x21u8 || c == 0x23u8 || c == 0x24u8 ||
+			c == 0x25u8 || c == 0x26u8 || c == 0x27u8 || c == 0x2Au8 || c == 0x2Bu8 ||
+			c == 0x2Du8 || c == 0x2Eu8 || c == 0x5Eu8 || c == 0x5Fu8 || c == 0x60u8 ||
+			c == 0x7Cu8 || c == 0x7Eu8
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun HasControlBytes(s: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s[i]
+		if c < 0x20u8 || c == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun HasIllegalLineBytes(s: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s[i]
+		if c < 0x20u8 || c >= 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun HasIllegalHeaderValueBytes(s: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s[i]
+		if (c < 0x20u8 && c != 0x09u8) || c == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun HasWhitespace(s: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s[i]
+		if c == 0x20u8 || c == 0x09u8 || c == 0x0Du8 || c == 0x0Au8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun TrimOws(s: Slice[U8]) -> Slice[U8] {
+	var start: I64 = 0
+	var end = s.Len()
+	for start < end && (s[start] == 0x20u8 || s[start] == 0x09u8) {
+		start += 1
+	}
+	for end > start && (s[end - 1] == 0x20u8 || s[end - 1] == 0x09u8) {
+		end -= 1
+	}
+	s[start..end]
+}

@@ -1,0 +1,132 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestNullAndBoundsGuards(t: ^testing.Test) {
+	let nullPtr = unsafe 0 as USize as *U8
+	let nullAddr = unsafe 0 as USize as *BreezeAddrView
+	let nullUdp = unsafe 0 as USize as *BreezeUdpHeader
+	let nullRoute = unsafe 0 as USize as *BreezeRouteResult
+	let nullSeal = unsafe 0 as USize as *BreezeUdpSealParams
+	let nullOpen = unsafe 0 as USize as *BreezeUdpOpenOutput
+
+	// Allocator oversized / zero / negative guards
+	t.Assert(BreezeAlloc(MAX_ALLOC_BYTES + 1) as USize == 0 as USize, "oversized alloc must return NULL")
+	t.Equal(BreezePeekProtocol(nullPtr, -1), BREEZE_ERR_INVALID_ARG)
+
+	// Target addr null / truncated / invalid atyp guards
+	var view = BreezeAddrView{
+		atyp: 0u8
+		_pad0: 0u8
+		port: 0u16
+		addrLen: 0u32
+		addrOffset: 0
+		consumed: 0
+		addrPtr: nullPtr
+		ipBytes: Array.Zero()
+	}
+	var shortV4: Array[U8, 4] = [0x01u8, 1u8, 2u8, 3u8]
+	var badAtyp: Array[U8, 4] = [0x99u8, 1u8, 2u8, 3u8]
+	unsafe {
+		t.Equal(BreezeParseTargetAddr(&shortV4[0], 4, nullAddr), BREEZE_ERR_INVALID_ARG)
+		t.Equal(BreezeParseTargetAddr(nullPtr, 4, &view), BREEZE_ERR_INVALID_ARG)
+		t.Equal(BreezeParseTargetAddr(&shortV4[0], 0, &view), BREEZE_ERR_TRUNCATED)
+		t.Equal(BreezeParseTargetAddr(&shortV4[0], 4, &view), BREEZE_ERR_TRUNCATED)
+		t.Equal(BreezeParseTargetAddr(&badAtyp[0], 4, &view), BREEZE_ERR_INVALID_DATA)
+	}
+
+	// Numeric IPv4 encoded as domain ATYP=0x03 normalizes to ATYP_IPV4
+	var ipDom: Array[U8, 13] = [
+		0x03u8, 9u8, 0x31u8, 0x32u8, 0x37u8, 0x2Eu8, 0x30u8, 0x2Eu8, 0x30u8, 0x2Eu8, 0x31u8, 0x00u8,
+		0x50u8,
+	]
+	unsafe {
+		t.Equal(BreezeParseTargetAddr(&ipDom[0], 13, &view), BREEZE_OK)
+	}
+	t.Equal(view.atyp, BREEZE_ATYP_IPV4)
+	t.Equal(view.port, 80u16)
+	t.Equal(view.ipBytes[0], 127u8)
+	t.Equal(view.ipBytes[3], 1u8)
+
+	// SOCKS5 UDP header null, truncated, oversized, and non-zero RSV/FRAG guards
+	var badUdp: Array[U8, 6] = [0x00u8, 0x00u8, 0x01u8, 0x01u8, 1u8, 2u8]
+	var udpHdr = BreezeUdpHeader{
+		addr: view
+		headerLen: 0
+		payloadOffset: 0
+		payloadLen: 0
+		payloadPtr: nullPtr
+	}
+	unsafe {
+		t.Equal(BreezeSocks5DecodeUdpHeader(&badUdp[0], 6, nullUdp), BREEZE_ERR_INVALID_ARG)
+		t.Equal(BreezeSocks5DecodeUdpHeader(&badUdp[0], 3, &udpHdr), BREEZE_ERR_TRUNCATED)
+		t.Equal(BreezeSocks5DecodeUdpHeader(&badUdp[0], MAX_UDP_PKT_LEN + 1, &udpHdr), BREEZE_ERR_CAPACITY)
+		t.Equal(BreezeSocks5DecodeUdpHeader(&badUdp[0], 6, &udpHdr), BREEZE_ERR_INVALID_DATA)
+	}
+
+	// Managed stateless codecs null / invalid args
+	var buf8: Array[U8, 8] = Array.Zero()
+	unsafe {
+		t.Equal(BreezeTrojanHashPassword(&buf8[0], 8, nullPtr), BREEZE_ERR_INVALID_ARG)
+		t.Equal(BreezeTrojanHashPassword(nullPtr, 8, &buf8[0]), BREEZE_ERR_INVALID_ARG)
+		t.Equal(
+			BreezeSs2022DeriveSessionKey(BREEZE_SS2022_AES_128_GCM, nullPtr, 16, &buf8[0], 8, &buf8[0], 8),
+			BREEZE_ERR_INVALID_ARG,
+		)
+		t.Equal(BreezeSsrfCheckIp(0, nullPtr, 7), BREEZE_ERR_INVALID_ARG)
+		t.Equal(BreezeSsrfCheckIp(0, &buf8[0], MAX_IP_STR_LEN + 1), BREEZE_ERR_INVALID_ARG)
+	}
+
+	// Stateful handles null output / invalid args
+	t.Equal(BreezeRouterNew(nullPtr, 4, BREEZE_ACTION_DIRECT, 0, 0), 0u64)
+	t.Equal(BreezeReplayNew(0, 30, 1700000000), 0u64)
+	t.Equal(BreezeSs2022UdpNew(BREEZE_SS2022_AES_128_GCM, nullPtr, 16, 0), 0u64)
+	unsafe {
+		t.Equal(BreezeRouterMatchDomain(0u64, &buf8[0], 4, 80u16, BREEZE_NET_TCP, nullRoute), BREEZE_ERR_INVALID_ARG)
+		t.Equal(BreezeRouterMatchIp(0u64, &buf8[0], 4, 80u16, BREEZE_NET_TCP, nullRoute), BREEZE_ERR_INVALID_ARG)
+		t.Equal(BreezeReplayCheckSalt(0u64, nullPtr, 16, 1700000000), BREEZE_ERR_INVALID_ARG)
+		t.Equal(BreezeSs2022UdpSeal(0u64, nullSeal, &buf8[0], 4, &buf8[0], 8), BREEZE_ERR_INVALID_ARG)
+		t.Equal(BreezeSs2022UdpOpen(0u64, &buf8[0], 8, 1700000000, nullOpen), BREEZE_ERR_INVALID_ARG)
+	}
+}
+
+@Test
+fun TestBufferTooSmallAndHandleGenerations(t: ^testing.Test) {
+	let baseline = ActiveHandleCount()
+
+	// Router tag buffer too small + generational slot reuse invalidates old handle
+	let rules = "DOMAIN,a.example,PROXY:long-upstream-tag\n"
+	let rBytes = rules.Bytes()
+	var rBuf: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < rBytes.Len() {
+		rBuf[i] = rBytes[i]
+		i += 1
+	}
+	let h1 = unsafe BreezeRouterNew(&rBuf[0], rBytes.Len(), BREEZE_ACTION_DIRECT, 0, 0)
+	t.Assert(h1 != 0u64, "h1 must be valid")
+
+	var dom: Array[U8, 9] = [0x61u8, 0x2Eu8, 0x65u8, 0x78u8, 0x61u8, 0x6Du8, 0x70u8, 0x6Cu8, 0x65u8]
+	var tinyTag: Array[U8, 4] = Array.Zero()
+	var rr = BreezeRouteResult{
+		action: 0
+		ruleIndex: 0
+		tagBuf: unsafe &tinyTag[0]
+		tagCap: 4
+		tagLen: 0
+	}
+	unsafe {
+		t.Equal(BreezeRouterMatchDomain(h1, &dom[0], 9, 443u16, BREEZE_NET_TCP, &rr), BREEZE_ERR_BUFFER_TOO_SMALL)
+	}
+	t.Equal(rr.tagLen, 17)
+
+	t.Equal(BreezeRouterFree(h1), BREEZE_OK)
+	let h2 = unsafe BreezeRouterNew(&rBuf[0], rBytes.Len(), BREEZE_ACTION_DIRECT, 0, 0)
+	t.Assert(h2 != 0u64 && h2 != h1, "reused slot must carry incremented generation")
+	unsafe {
+		t.Equal(BreezeRouterMatchDomain(h1, &dom[0], 9, 443u16, BREEZE_NET_TCP, &rr), BREEZE_ERR_INVALID_HANDLE)
+	}
+	t.Equal(BreezeRouterFree(h2), BREEZE_OK)
+	t.Equal(ActiveHandleCount(), baseline)
+}

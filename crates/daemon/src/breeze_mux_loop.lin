@@ -1,0 +1,413 @@
+// Breeze-Mux background frame demux loop, session close, and BreezeMuxStream I/O.
+
+import breeze_proto as bp
+import core.atomic
+import std.io
+import wire
+
+def BreezeMuxSession {
+	fun RunReadLoop(self, var rx: bp.AEADDirectionState) {
+		defer {
+			rx.Zero()
+			self.Close()
+		}
+		let plainScratch = List[U8].WithCapacity(16_416)
+		let payloadBuf = List[U8].WithCapacity(16_416)
+		var wireBuf = List[U8].WithCapacity(163_840)
+		var wireOff: I64 = 0
+		var compactBuf = List[U8].WithCapacity(163_840)
+		for !(*self.closed).Load() {
+			var eofReached = false
+			for wireBuf.Len() - wireOff < bp.RECORD_LEN_SIZE {
+				if wireOff >= wireBuf.Len() {
+					wireBuf = ResetBreezeScratch(wireBuf)
+					wireOff = 0
+				} else if wireOff >= 65_536 {
+					compactBuf.Clear()
+					compactBuf.AppendSlice(wireBuf.AsSlice()[wireOff..wireBuf.Len()])
+					let old = wireBuf
+					wireBuf = compactBuf
+					compactBuf = ResetBreezeScratch(old)
+					wireOff = 0
+				}
+				match self.transport.Read(wireBuf, 65_536) {
+					.Ok(n) => {
+						if n == 0 {
+							eofReached = true
+							break
+						}
+					}
+					.Err(_) => {
+						eofReached = true
+						break
+					}
+				}
+			}
+			if eofReached {
+				break
+			}
+			let recLen = bp.ReadU16BE(wireBuf.AsSlice(), wireOff) as I64
+			if recLen < bp.MIN_RECORD_LEN || recLen > bp.MAX_RECORD_LEN {
+				break
+			}
+			let totalRec = bp.RECORD_LEN_SIZE + recLen
+			for wireBuf.Len() - wireOff < totalRec {
+				if wireOff >= 65_536 {
+					compactBuf.Clear()
+					compactBuf.AppendSlice(wireBuf.AsSlice()[wireOff..wireBuf.Len()])
+					let old = wireBuf
+					wireBuf = compactBuf
+					compactBuf = ResetBreezeScratch(old)
+					wireOff = 0
+				}
+				match self.transport.Read(wireBuf, 65_536) {
+					.Ok(n) => {
+						if n == 0 {
+							eofReached = true
+							break
+						}
+					}
+					.Err(_) => {
+						eofReached = true
+						break
+					}
+				}
+			}
+			if eofReached {
+				break
+			}
+			let recStart = wireOff
+			wireOff += totalRec
+			payloadBuf.Clear()
+			let meta = match bp.OpenRecordInto(var rx, wireBuf.AsSlice()[recStart..recStart + totalRec], plainScratch, payloadBuf) {
+				.Ok(m) => m
+				.Err(_) => break
+			}
+			if wireOff >= wireBuf.Len() {
+				wireBuf = ResetBreezeScratch(wireBuf)
+				wireOff = 0
+			}
+			let hdr = meta.header
+			if hdr.frameType == bp.FRAME_SYN {
+				match self.flow.AcceptSYN(hdr, payloadBuf.AsSlice()) {
+					.Ok(syn) => {
+						let entry = BreezeStreamEntry{
+							streamID: hdr.streamID
+							network: syn.network
+							dst: syn.addr
+							recvMu: Mutex[BreezeStreamRecvQueue].New(BreezeStreamRecvQueue{
+								buf: []
+								off: 0
+								eof: false
+								rstCode: .None
+								closed: false
+							})
+							recvWake: Channel[Unit].New(4)
+							localFIN: box atomic.Bool.New(false)
+							closed: box atomic.Bool.New(false)
+						}
+						let inserted = self.regMu.With { r =>
+							if (*r).closed {
+								return false
+							}
+							(*r).streams.Set(hdr.streamID, entry)
+							true
+						}
+						if inserted {
+							let st = BreezeMuxStream{ sess: self; entry: entry }
+							match self.acceptCh.TrySend(st) {
+								.Ok => {}
+								_ => {
+									self.RemoveStream(hdr.streamID)
+									_ = self.flow.OnResetStream(hdr.streamID, bp.RST_PROTOCOL_ERROR)
+									self.SendRstAsync(hdr.streamID, bp.RST_PROTOCOL_ERROR)
+								}
+							}
+						}
+					}
+					.Err(_) => {
+						self.SendRstAsync(hdr.streamID, bp.RST_PROTOCOL_ERROR)
+					}
+				}
+			} else if hdr.frameType == bp.FRAME_DATA {
+				let finInline = (hdr.flags & bp.FLAG_DATA_FIN_INLINE) != 0u8
+				match self.flow.OnDataReceived(hdr.streamID, payloadBuf.Len(), finInline) {
+					.Ok(_) => {
+						match self.GetStreamEntry(hdr.streamID) {
+							.Some(entry) => {
+								entry.recvMu.With { q =>
+									if payloadBuf.Len() > 0 && !(*q).closed {
+										(*q).buf.AppendSlice(payloadBuf.AsSlice())
+									}
+									if finInline {
+										(*q).eof = true
+									}
+									.()
+								}
+								SignalBreezeChan(entry.recvWake)
+							}
+							.None => {
+								if payloadBuf.Len() > 0 {
+									let credits = self.flow.ConsumeData(hdr.streamID, payloadBuf.Len())
+									if credits.tunnelDelta > 0u32 {
+										self.SendStreamWindowUpdate(0u32, credits.tunnelDelta)
+									}
+								}
+							}
+						}
+					}
+					.Err(_) => {
+						_ = self.flow.OnResetStream(hdr.streamID, bp.RST_PROTOCOL_ERROR)
+						self.RemoveStream(hdr.streamID)
+						self.SendRstAsync(hdr.streamID, bp.RST_PROTOCOL_ERROR)
+					}
+				}
+			} else if hdr.frameType == bp.FRAME_FIN {
+				self.flow.OnRemoteFIN(hdr.streamID)
+				if let .Some(entry) = self.GetStreamEntry(hdr.streamID) {
+					entry.recvMu.With { q =>
+						(*q).eof = true
+						.()
+					}
+					SignalBreezeChan(entry.recvWake)
+				}
+			} else if hdr.frameType == bp.FRAME_RST {
+				let code = if payloadBuf.Len() >= 1 {
+					payloadBuf[0]
+				} else {
+					bp.RST_NORMAL
+				}
+				let tunnelDelta = self.flow.OnResetStream(hdr.streamID, code)
+				if let .Some(entry) = self.GetStreamEntry(hdr.streamID) {
+					(*entry.closed).Store(true)
+					entry.recvMu.With { q =>
+						(*q).rstCode = .Some(code)
+						(*q).eof = true
+						(*q).closed = true
+						.()
+					}
+					SignalBreezeChan(entry.recvWake)
+					self.RemoveStream(hdr.streamID)
+				}
+				if tunnelDelta > 0u32 {
+					self.SendStreamWindowUpdate(0u32, tunnelDelta)
+				}
+			} else if hdr.frameType == bp.FRAME_WINDOW_UPDATE {
+				if let .Ok(delta) = bp.DecodeWindowUpdatePayload(payloadBuf.AsSlice()) {
+					if let .Ok(_) = self.flow.ApplyWindowUpdate(hdr.streamID, delta) {
+						if hdr.streamID == 0u32 {
+							self.regMu.With { r =>
+								(*r).ready = true
+								.()
+							}
+							SignalBreezeChan(self.readyCh)
+						}
+						SignalBreezeChan(self.winWakeCh)
+					}
+				}
+			} else if hdr.frameType == bp.FRAME_PING_PONG {
+				if (hdr.flags & bp.FLAG_PONG) == 0u8 && payloadBuf.Len() == bp.PING_OPAQUE_LEN {
+					_ = self.WriteFrame(
+						bp.FrameHeader{
+							frameType: bp.FRAME_PING_PONG
+							flags: bp.FLAG_PONG
+							streamID: 0u32
+							payloadLen: 0u16
+							padLen: 0u16
+						},
+						payloadBuf.AsSlice(),
+					)
+				}
+			} else if hdr.frameType == bp.FRAME_ADMISSION_REJECT {
+				break
+			} else if hdr.frameType == bp.FRAME_GOAWAY {
+				if let .Ok(ga) = bp.DecodeGoAwayPayload(payloadBuf.AsSlice()) {
+					self.flow.OnGoAway(ga)
+				}
+			}
+		}
+	}
+
+	/// Closes the multiplexed session and wakes all waiting streams cleanly (idempotent).
+	pub fun Close(self) {
+		if (*self.closed).Swap(true) {
+			return
+		}
+		self.flow.Close()
+		self.writeMu.With { st =>
+			(*st).closed = true
+			(*st).tx.Zero()
+			(*st).wireScratch = []
+			(*st).plainScratch = []
+			.()
+		}
+		let drained: List[BreezeStreamEntry] = self.regMu.With { r =>
+			(*r).closed = true
+			let ents: List[BreezeStreamEntry] = []
+			let ks = (*r).streams.Keys()
+			for sid in ks {
+				if let .Some(e) = (*r).streams.Get(sid) {
+					ents.Push(e)
+				}
+			}
+			(*r).streams.Clear()
+			ents
+		}
+		for e in drained {
+			(*e.closed).Store(true)
+			e.recvMu.With { q =>
+				(*q).eof = true
+				(*q).closed = true
+				(*q).buf = []
+				.()
+			}
+			var wCh = e.recvWake
+			wCh.Close()
+		}
+		var rCh = self.readyCh
+		rCh.Close()
+		var wwCh = self.winWakeCh
+		wwCh.Close()
+		var aCh = self.acceptCh
+		aCh.Close()
+		self.transport.Close()
+	}
+}
+
+def BreezeMuxStream {
+	pub fun Destination(self) -> wire.TargetAddr {
+		BreezeAddrToWireTarget(self.entry.dst)
+	}
+
+	/// Appends up to `maxBytes` directly into `dst` with amortized O(1) queue compaction.
+	pub fun ReadInto(self, dst: List[U8], maxBytes: I64) -> I64 ! io.IoError {
+		if maxBytes <= 0 {
+			return .Ok(0)
+		}
+		for {
+			let res: ?(I64 ! io.IoError) = self.entry.recvMu.With { q =>
+				if (*q).off < (*q).buf.Len() {
+					let avail = (*q).buf.Len() - (*q).off
+					let take = if maxBytes < avail { maxBytes } else { avail }
+					dst.AppendSlice((*q).buf.AsSlice()[(*q).off..(*q).off + take])
+					(*q).off += take
+					if (*q).off >= (*q).buf.Len() {
+						if (*q).buf.Cap() > BREEZE_MUX_SCRATCH_MAX_RETAIN {
+							(*q).buf = []
+						} else {
+							(*q).buf.Clear()
+						}
+						(*q).off = 0
+					} else if (*q).off >= 65_536 && (*q).off * 2 >= (*q).buf.Len() {
+						(*q).buf = CompactBreezeQueue((*q).buf, (*q).off)
+						(*q).off = 0
+					}
+					return .Some(.Ok(take))
+				}
+				if let .Some(code) = (*q).rstCode {
+					return .Some(.Err(io.IoError.New(.ConnectionReset, "breeze-mux: stream reset code=" + (code as I64).ToString())))
+				}
+				if (*q).eof || (*q).closed {
+					return .Some(.Ok(0))
+				}
+				.None
+			}
+			match res {
+				.Some(.Ok(n)) => {
+					if n > 0 {
+						let credits = self.sess.flow.ConsumeData(self.entry.streamID, n)
+						if credits.streamDelta > 0u32 {
+							self.sess.SendStreamWindowUpdate(self.entry.streamID, credits.streamDelta)
+						}
+						if credits.tunnelDelta > 0u32 {
+							self.sess.SendStreamWindowUpdate(0u32, credits.tunnelDelta)
+						}
+					}
+					return .Ok(n)
+				}
+				.Some(.Err(e)) => return .Err(e)
+				.None => {
+					_ = <-self.entry.recvWake
+				}
+			}
+		}
+		.Ok(0)
+	}
+
+	/// Writes all bytes of `data`, coalescing up to 64 KiB (`4 × 16 KiB` frames) per outer write.
+	pub fun WriteAll(self, data: Slice[U8]) -> Unit ! io.IoError {
+		var off: I64 = 0
+		for off < data.Len() {
+			if (*self.entry.closed).Load() || (*self.entry.localFIN).Load() || self.sess.IsClosed() {
+				return .Err(io.IoError.New(.BrokenPipe, "breeze-mux: stream closed for writing"))
+			}
+			let rem = data.Len() - off
+			let want = if rem > 65_536 { 65_536 } else { rem }
+			let grant = match self.sess.flow.ReserveSendWindow(self.entry.streamID, want) {
+				.Ok(g) => g
+				.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if grant == 0 {
+				_ = <-self.sess.winWakeCh
+				continue
+			}
+			match self.sess.WriteDataBatch(self.entry.streamID, data[off..off + grant]) {
+				.Ok(_) => {
+					off += grant
+				}
+				.Err(e) => {
+					self.sess.flow.RefundSendWindow(self.entry.streamID, grant)
+					return .Err(e)
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	pub fun CloseWrite(self) {
+		if (*self.entry.localFIN).Swap(true) {
+			return
+		}
+		self.sess.flow.CloseStreamWrite(self.entry.streamID)
+		let empty: List[U8] = []
+		_ = self.sess.WriteFrame(
+			bp.FrameHeader{
+				frameType: bp.FRAME_FIN
+				flags: 0u8
+				streamID: self.entry.streamID
+				payloadLen: 0u16
+				padLen: 0u16
+			},
+			empty.AsSlice(),
+		)
+	}
+
+	pub fun Close(self) {
+		self.CloseWrite()
+		if !(*self.entry.closed).Swap(true) {
+			self.entry.recvMu.With { q =>
+				(*q).eof = true
+				(*q).closed = true
+				(*q).buf = []
+				.()
+			}
+			SignalBreezeChan(self.entry.recvWake)
+			self.sess.RemoveStream(self.entry.streamID)
+		}
+	}
+
+	/// Wraps this `BreezeMuxStream` as a first-class `RelayStream`.
+	pub fun IntoRelayStream(self) -> RelayStream {
+		let st = self
+		RelayStream.FromClosuresWithChunkSize(
+			(dst: List[U8], max: I64) => st.ReadInto(dst, max),
+			(data: Slice[U8]) => st.WriteAll(data),
+			(data: List[U8]) => st.WriteAll(data.AsSlice()),
+			=> st.CloseWrite(),
+			=> st.Close(),
+			(_ms: I64) => {},
+			(_ms: I64) => {},
+			65_536,
+		)
+	}
+}

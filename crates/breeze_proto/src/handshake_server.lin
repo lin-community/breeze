@@ -1,0 +1,336 @@
+//! Server-side 1-RTT & 0-RTT hybrid X25519 + ML-KEM-768 handshake completion
+//! and established `HandshakeResult` session state.
+
+import std.time
+import uuid
+
+/// Established 1-RTT Full PQ-PFS session keys (`KeyEpoch = 0x0001`) and negotiated capabilities.
+pub struct HandshakeResult {
+	pub userID: uuid.Uuid
+	pub priority: U8
+	pub carrierID: U8
+	pub cipherSuite: U8
+	pub used0RTT: Bool
+	pub directSpliceGranted: Bool
+	pub outerUnwrapGranted: Bool
+	pub quicDatagramEnabled: Bool
+	pub maxPrewarm: U8
+	pub tx: AEADDirectionState
+	pub rx: AEADDirectionState
+	pub newSessionTicket: List[U8]
+	pub resumePSK: Array[U8, 32]
+	pub initialTunnelWindow: U32
+	pub carrierHint: List[U8]
+}
+
+def HandshakeResult {
+	/// Scrubs `resumePSK` and ticket bytes after callers have persisted them.
+	pub fun Zero(var self) {
+		ZeroizeArr32(var self.resumePSK)
+		ZeroizeList(self.newSessionTicket)
+		self.newSessionTicket = []
+	}
+}
+
+/// Server-side handshake completion options (invoked strictly AFTER Pre-Auth passes).
+pub struct ServerHandshakeOptions {
+	pub nodePSK: Array[U8, 32]
+	pub steks: ?STEKSManager
+	pub allowedCiphers: List[U8]
+	pub allowDirectSplice: Bool
+	pub allowOuterUnwrap: Bool
+	pub allowQUICDatagram: Bool
+	pub maxPrewarm: U8
+	pub initialTunnelWindow: U32
+	pub carrierHint: List[U8]
+	pub mlkemEncapsCounter: ?AtomicCounter
+	pub paddingLen: I64
+}
+
+/// Output of `CompleteServerHandshake`.
+pub struct ServerHandshakeOutput {
+	pub serverAccept: ServerAccept
+	pub wireServerAccept: List[U8]
+	pub result: HandshakeResult
+}
+
+fun SelectCipher(requested: U8, allowed: List[U8]) -> U8 {
+	if allowed.Len() == 0 {
+		return requested
+	}
+	for cs in allowed {
+		if cs == requested {
+			return cs
+		}
+	}
+	allowed[0]
+}
+
+/// Executes server-side X25519 + ML-KEM-768 encapsulation, 5-label HKDF-SHA256 derivation,
+/// optional 0-RTT ticket verification, and `ServerAccept` construction at `nowSec`.
+pub fun CompleteServerHandshakeAt(
+	rawClientInit: Slice[U8],
+	pre: PreAuthCheckResult,
+	opts: ServerHandshakeOptions,
+	nowSec: I64,
+) -> ServerHandshakeOutput ! ProtoError {
+	if !pre.authenticated {
+		return .Err(ProtoError.New(.PreAuthFailed, "breeze-mux: pre-auth required before ML-KEM encapsulation"))
+	}
+	let selectedCipher = SelectCipher(pre.cipherSuite, opts.allowedCiphers)
+	if !IsValidCipher(selectedCipher) {
+		return .Err(ProtoError.New(.UnsupportedCipher, "breeze-mux: unsupported cipher suite"))
+	}
+	if rawClientInit.Len() < CLIENT_INIT_FIXED_PREFIX_LEN + pre.ticketLen {
+		return .Err(ProtoError.New(.InvalidHandshake, "breeze-mux: ClientInit shorter than transcript"))
+	}
+
+	let clientXPub = SliceToArr32(rawClientInit, 60)
+	match opts.mlkemEncapsCounter {
+		.Some(c) => {
+			_ = c.Add(1u64)
+		}
+		.None => {}
+	}
+	var encRes = try EncapsulateHybrid(clientXPub, rawClientInit[92..1276])
+	let srvNonce = match RandomArr16() {
+		.Ok(v) => v
+		.Err(e) => {
+			encRes.ZeroSecrets()
+			return .Err(e)
+		}
+	}
+
+	var srvFlags: U8 = 0u8
+	var used0RTT = false
+	if (pre.flags & FLAG_CLIENT_0RTT) != 0u8 && pre.ticketLen > 0 {
+		match opts.steks {
+			.Some(mgr) => {
+				let ticketSlice = rawClientInit[CLIENT_INIT_FIXED_PREFIX_LEN..CLIENT_INIT_FIXED_PREFIX_LEN + pre.ticketLen]
+				match mgr.OpenAt(ticketSlice, ComputeNodeKeyFingerprint(opts.nodePSK), pre.carrierID, nowSec) {
+					.Ok(tp) => {
+						var tPayload = tp
+						if tPayload.userID.Equals(pre.userID) {
+							used0RTT = true
+							srvFlags |= FLAG_SERVER_0RTT_ACCEPTED
+						}
+						tPayload.Zero()
+					}
+					.Err(_) => {}
+				}
+			}
+			.None => {}
+		}
+	}
+
+	let directSplice = opts.allowDirectSplice && pre.carrierID == CARRIER_TCP_REALITY &&
+		(pre.flags & FLAG_CLIENT_DIRECT_SPLICE) != 0u8
+	if directSplice {
+		srvFlags |= FLAG_SERVER_DIRECT_SPLICE
+	}
+	let outerUnwrap = directSplice && opts.allowOuterUnwrap && (pre.flags & FLAG_CLIENT_OUTER_UNWRAP) != 0u8
+	if outerUnwrap {
+		srvFlags |= FLAG_SERVER_OUTER_UNWRAP
+	}
+	let quicDgram = opts.allowQUICDatagram && pre.carrierID == CARRIER_UDP_QUIC &&
+		(pre.flags & FLAG_CLIENT_QUIC_DATAGRAM) != 0u8
+	if quicDgram {
+		srvFlags |= FLAG_SERVER_QUIC_DATAGRAM
+	}
+	let maxPrewarm: U8 = if opts.maxPrewarm > 1u8 {
+		1u8
+	} else {
+		opts.maxPrewarm
+	}
+
+	// Assemble exact 1140-byte ServerAccept pre-tag prefix.
+	let preTag = List[U8].WithCapacity(SERVER_ACCEPT_PRE_TAG_LEN)
+	preTag.Push(VERSION_V1)
+	preTag.Push(srvFlags)
+	preTag.Push(selectedCipher)
+	preTag.Push(maxPrewarm)
+	preTag.AppendSlice(srvNonce.AsSlice())
+	preTag.AppendSlice(encRes.serverX25519Pub.AsSlice())
+	preTag.AppendSlice(encRes.mlkemCT.AsSlice())
+
+	let transcriptEnd = CLIENT_INIT_FIXED_PREFIX_LEN + pre.ticketLen
+	let transcriptHash = ComputeTranscriptHash(rawClientInit[0..transcriptEnd], preTag.AsSlice())
+
+	var keys = match DeriveSessionKeys(encRes.x25519SS, encRes.mlkemSS, opts.nodePSK, pre.clientNonce, srvNonce, transcriptHash) {
+		.Ok(k) => k
+		.Err(e) => {
+			encRes.ZeroSecrets()
+			return .Err(e)
+		}
+	}
+	encRes.ZeroSecrets()
+
+	let srvAuthTag = ComputeServerAuthTag(keys.hsKey, transcriptHash)
+
+	var newTicket: List[U8] = []
+	match opts.steks {
+		.Some(mgr) => {
+			newTicket = match mgr.SealAt(
+				TicketPayload{
+					userID: pre.userID
+					issuedAt: 0u64
+					expiresAt: 0u64
+					allowedCarriersMask: ALL_CARRIERS_MASK
+					cipherSuite: selectedCipher
+					resumePSK: keys.resumePSK
+					nodeKeyFingerprint: ComputeNodeKeyFingerprint(opts.nodePSK)
+					extraTLV: []
+				},
+				nowSec,
+			) {
+				.Ok(t) => t
+				.Err(e) => {
+					keys.Zero()
+					return .Err(e)
+				}
+			}
+		}
+		.None => {}
+	}
+
+	let initWin = if opts.initialTunnelWindow == 0u32 {
+		DEFAULT_INITIAL_TUNNEL_WINDOW
+	} else {
+		opts.initialTunnelWindow
+	}
+	let extPlain = match EncodeServerExtensions(ServerExtensions{
+		newSessionTicket: CloneList(newTicket)
+		initialTunnelWindow: initWin
+		carrierHint: CloneList(opts.carrierHint)
+	}) {
+		.Ok(v) => v
+		.Err(e) => {
+			keys.Zero()
+			return .Err(e)
+		}
+	}
+
+	var encryptedExt: List[U8] = []
+	if extPlain.Len() > 0 {
+		let hsCipher = match AeadCipher.New(selectedCipher, keys.hsKey) {
+			.Ok(c) => c
+			.Err(e) => {
+				ZeroizeList(extPlain)
+				keys.Zero()
+				return .Err(e)
+			}
+		}
+		var extNonce = EncodeAEADNonce(keys.s2cBaseIV, KEY_EPOCH_1RTT, DIRECTION_S2C, CHANNEL_ENCRYPTED_EXT, 0u64)
+		let sealRes = hsCipher.Seal(extNonce.AsSlice(), extPlain.AsSlice(), transcriptHash.AsSlice())
+		ZeroizeArr12(var extNonce)
+		hsCipher.Zeroize()
+		ZeroizeList(extPlain)
+		encryptedExt = match sealRes {
+			.Ok(v) => v
+			.Err(e) => {
+				keys.Zero()
+				return .Err(e)
+			}
+		}
+	}
+
+	let padLen = if opts.paddingLen < 0 || opts.paddingLen > MAX_PADDING_LEN {
+		32
+	} else {
+		opts.paddingLen
+	}
+	let padding = if padLen > 0 {
+		match RandomBytesChecked(padLen) {
+			.Ok(v) => v
+			.Err(e) => {
+				keys.Zero()
+				return .Err(e)
+			}
+		}
+	} else {
+		List[U8].New()
+	}
+
+	let sa = ServerAccept{
+		version: VERSION_V1
+		flags: srvFlags
+		selectedCipher: selectedCipher
+		maxPrewarm: maxPrewarm
+		serverNonce: srvNonce
+		x25519Pub: encRes.serverX25519Pub
+		mlkem768CT: encRes.mlkemCT
+		serverAuthTag: srvAuthTag
+		encryptedExt: encryptedExt
+		padding: padding
+	}
+	let wireSA = match EncodeServerAccept(sa) {
+		.Ok(v) => v
+		.Err(e) => {
+			keys.Zero()
+			return .Err(e)
+		}
+	}
+
+	let txState = match AEADDirectionState.New(
+		selectedCipher,
+		keys.s2cKey,
+		keys.s2cBaseIV,
+		KEY_EPOCH_1RTT,
+		DIRECTION_S2C,
+		CHANNEL_FRAMED_MUX,
+	) {
+		.Ok(s) => s
+		.Err(e) => {
+			keys.Zero()
+			return .Err(e)
+		}
+	}
+	let rxState = match AEADDirectionState.New(
+		selectedCipher,
+		keys.c2sKey,
+		keys.c2sBaseIV,
+		KEY_EPOCH_1RTT,
+		DIRECTION_C2S,
+		CHANNEL_FRAMED_MUX,
+	) {
+		.Ok(s) => s
+		.Err(e) => {
+			var t = txState
+			t.Zero()
+			keys.Zero()
+			return .Err(e)
+		}
+	}
+	keys.Zero()
+
+	.Ok(ServerHandshakeOutput{
+		serverAccept: sa
+		wireServerAccept: wireSA
+		result: HandshakeResult{
+			userID: pre.userID
+			priority: pre.priority
+			carrierID: pre.carrierID
+			cipherSuite: selectedCipher
+			used0RTT: used0RTT
+			directSpliceGranted: directSplice
+			outerUnwrapGranted: outerUnwrap
+			quicDatagramEnabled: quicDgram
+			maxPrewarm: maxPrewarm
+			tx: txState
+			rx: rxState
+			newSessionTicket: newTicket
+			resumePSK: Array.Zero()
+			initialTunnelWindow: initWin
+			carrierHint: CloneList(opts.carrierHint)
+		}
+	})
+}
+
+/// Executes server-side handshake completion using the system UTC clock.
+pub fun CompleteServerHandshake(
+	rawClientInit: Slice[U8],
+	pre: PreAuthCheckResult,
+	opts: ServerHandshakeOptions,
+) -> ServerHandshakeOutput ! ProtoError {
+	CompleteServerHandshakeAt(rawClientInit, pre, opts, time.SystemTime.Now().UnixSeconds())
+}

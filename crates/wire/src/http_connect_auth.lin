@@ -1,0 +1,186 @@
+//! Strict RFC 4648 Base64 codec and HTTP Basic Proxy-Authorization helpers.
+
+import std.crypto as scrypto
+
+const B64_STD_ALPHA: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Encodes raw bytes using standard RFC 4648 Base64 with `=` padding.
+pub fun Base64StdEncode(data: Slice[U8]) -> String {
+	let alpha = B64_STD_ALPHA.Bytes()
+	let n = data.Len()
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i + 3 <= n {
+		let v = ((data[i] as U32) << 16u32) | ((data[i + 1] as U32) << 8u32) | (data[i + 2] as U32)
+		sb.AppendByte(alpha[((v >> 18u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[((v >> 12u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[((v >> 6u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[(v & 0x3Fu32) as I64])
+		i += 3
+	}
+	let rem = n - i
+	if rem == 1 {
+		let v = (data[i] as U32) << 16u32
+		sb.AppendByte(alpha[((v >> 18u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[((v >> 12u32) & 0x3Fu32) as I64])
+		sb.AppendByte(0x3Du8)
+		sb.AppendByte(0x3Du8)
+	} else if rem == 2 {
+		let v = ((data[i] as U32) << 16u32) | ((data[i + 1] as U32) << 8u32)
+		sb.AppendByte(alpha[((v >> 18u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[((v >> 12u32) & 0x3Fu32) as I64])
+		sb.AppendByte(alpha[((v >> 6u32) & 0x3Fu32) as I64])
+		sb.AppendByte(0x3Du8)
+	}
+	sb.Build()
+}
+
+fun Base64CharVal(c: U8) -> I64 {
+	if c >= 0x41u8 && c <= 0x5Au8 {
+		return (c - 0x41u8) as I64
+	}
+	if c >= 0x61u8 && c <= 0x7Au8 {
+		return (c - 0x61u8) as I64 + 26
+	}
+	if c >= 0x30u8 && c <= 0x39u8 {
+		return (c - 0x30u8) as I64 + 52
+	}
+	if c == 0x2Bu8 {
+		return 62
+	}
+	if c == 0x2Fu8 {
+		return 63
+	}
+	-1
+}
+
+/// Strictly decodes RFC 4648 standard Base64 (rejecting whitespace, invalid padding, and non-zero pad bits).
+pub fun Base64StdDecode(encoded: String) -> List[U8] ! WireError {
+	let b = encoded.Bytes()
+	let n = b.Len()
+	if n == 0 {
+		return .Ok([])
+	}
+	if n % 4 != 0 {
+		return .Err(WireError.New(.InvalidAuth, "http: invalid base64 length"))
+	}
+	let out = List[U8].WithCapacity(n / 4 * 3)
+	var i: I64 = 0
+	for i < n {
+		let c0 = b[i]
+		let c1 = b[i + 1]
+		let c2 = b[i + 2]
+		let c3 = b[i + 3]
+		let isLast = i + 4 == n
+
+		let v0 = Base64CharVal(c0)
+		let v1 = Base64CharVal(c1)
+		if v0 < 0 || v1 < 0 {
+			return .Err(WireError.New(.InvalidAuth, "http: invalid base64 character"))
+		}
+
+		if c2 == 0x3Du8 {
+			if !isLast || c3 != 0x3Du8 {
+				return .Err(WireError.New(.InvalidAuth, "http: invalid base64 padding"))
+			}
+			if (v1 & 0x0F) != 0 {
+				return .Err(WireError.New(.InvalidAuth, "http: non-zero base64 padding bits"))
+			}
+			out.Push((((v0 << 2) | (v1 >> 4)) & 0xFF) as U8)
+		} else if c3 == 0x3Du8 {
+			if !isLast {
+				return .Err(WireError.New(.InvalidAuth, "http: invalid base64 padding"))
+			}
+			let v2 = Base64CharVal(c2)
+			if v2 < 0 {
+				return .Err(WireError.New(.InvalidAuth, "http: invalid base64 character"))
+			}
+			if (v2 & 0x03) != 0 {
+				return .Err(WireError.New(.InvalidAuth, "http: non-zero base64 padding bits"))
+			}
+			out.Push((((v0 << 2) | (v1 >> 4)) & 0xFF) as U8)
+			out.Push((((v1 << 4) | (v2 >> 2)) & 0xFF) as U8)
+		} else {
+			let v2 = Base64CharVal(c2)
+			let v3 = Base64CharVal(c3)
+			if v2 < 0 || v3 < 0 {
+				return .Err(WireError.New(.InvalidAuth, "http: invalid base64 character"))
+			}
+			out.Push((((v0 << 2) | (v1 >> 4)) & 0xFF) as U8)
+			out.Push((((v1 << 4) | (v2 >> 2)) & 0xFF) as U8)
+			out.Push((((v2 << 6) | v3) & 0xFF) as U8)
+		}
+		i += 4
+	}
+	.Ok(out)
+}
+
+/// Encodes `username` and `password` into a `Basic <base64>` `Proxy-Authorization` header value.
+/// Rejects empty username, `:` in username, or control/CR/LF bytes in either field.
+pub fun EncodeBasicAuthHeader(username: String, password: String) -> String ! WireError {
+	let ub = username.Bytes()
+	let pb = password.Bytes()
+	if ub.Len() == 0 {
+		return .Err(WireError.New(.InvalidAuth, "http: basic auth username cannot be empty"))
+	}
+	if HasControlBytes(ub) || HasControlBytes(pb) {
+		return .Err(WireError.New(.HeaderInjection, "http: control bytes in basic auth credentials"))
+	}
+	var i: I64 = 0
+	for i < ub.Len() {
+		if ub[i] == 0x3Au8 {
+			return .Err(WireError.New(.InvalidAuth, "http: basic auth username cannot contain colon"))
+		}
+		i += 1
+	}
+	let raw = List[U8].WithCapacity(ub.Len() + 1 + pb.Len())
+	raw.AppendSlice(ub)
+	raw.Push(0x3Au8)
+	raw.AppendSlice(pb)
+	let b64 = Base64StdEncode(raw.AsSlice())
+	scrypto.Zeroize(raw.AsSlice())
+	let sb = StringBuilder.New()
+	sb.Append("Basic ")
+	sb.Append(b64)
+	.Ok(sb.Build())
+}
+
+/// Decodes a `Proxy-Authorization: Basic <base64>` header value into `BasicCredentials`.
+pub fun DecodeBasicAuthHeader(headerValue: String) -> BasicCredentials ! WireError {
+	let b = headerValue.Bytes()
+	if b.Len() <= 6 {
+		return .Err(WireError.New(.InvalidAuth, "http: malformed Basic Proxy-Authorization header"))
+	}
+	if !AsciiEqualsIgnoreCase(b[0..5], "basic".Bytes()) || b[5] != 0x20u8 {
+		return .Err(WireError.New(.InvalidAuth, "http: expected Basic Proxy-Authorization scheme"))
+	}
+	let tokenSlice = b[6..b.Len()]
+	if tokenSlice.Len() == 0 {
+		return .Err(WireError.New(.InvalidAuth, "http: empty Basic credentials token"))
+	}
+	let decoded = try Base64StdDecode(AsciiSliceToString(tokenSlice))
+	let ds = decoded.AsSlice()
+	var colonIdx: I64 = -1
+	var i: I64 = 0
+	for i < ds.Len() {
+		if ds[i] == 0x3Au8 {
+			colonIdx = i
+			break
+		}
+		i += 1
+	}
+	if colonIdx <= 0 {
+		scrypto.Zeroize(decoded.AsSlice())
+		return .Err(WireError.New(.InvalidAuth, "http: Basic credentials missing username or colon"))
+	}
+	let userSlice = ds[0..colonIdx]
+	let passSlice = ds[colonIdx + 1..ds.Len()]
+	if HasControlBytes(userSlice) || HasControlBytes(passSlice) {
+		scrypto.Zeroize(decoded.AsSlice())
+		return .Err(WireError.New(.HeaderInjection, "http: control bytes in decoded Basic credentials"))
+	}
+	let user = AsciiSliceToString(userSlice)
+	let pass = AsciiSliceToString(passSlice)
+	scrypto.Zeroize(decoded.AsSlice())
+	.Ok(BasicCredentials{ username: user; password: pass })
+}

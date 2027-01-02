@@ -4,27 +4,8 @@ version = 1
 [[package]]
 name = "blake3"
 git = "https://github.com/lin-community/blake3.git"
-requested = "version:>=0.1.3"
-rev = "25ea140dfdb7c927083ab265b84a7e4eeb18aae9"
+requested = "version:>=0.1.8"
+rev = "ed4b439c8b39598cb290b0a1d0a480f61879ab05"
 pkg = "lin-community/blake3"
-version = "0.1.3"
-registry = "https://linlang-dev.github.io/packages"
-
-[[package]]
-name = "crypto"
-git = "https://github.com/lin-community/crypto.git"
-requested = "version:>=0.3.1"
-rev = "9f1171da9d1f082b5379c1f684bb2880fab052a9"
-pkg = "lin-community/crypto"
-version = "0.3.1"
-registry = "https://linlang-dev.github.io/packages"
-deps = ["hmac"]
-
-[[package]]
-name = "hmac"
-git = "https://github.com/lin-community/hmac.git"
-requested = "version:>=0.2.2"
-rev = "8b1f55bd551be1f286e7af632acb28d8c2181e96"
-pkg = "lin-community/hmac"
-version = "0.2.2"
+version = "0.1.8"
 registry = "https://linlang-dev.github.io/packages"

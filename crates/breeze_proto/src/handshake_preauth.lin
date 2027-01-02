@@ -1,0 +1,308 @@
+//! Constant-work `UserStore` (with `DummyPreAuthKey` anti-enumeration defense)
+//! and symmetric Pre-Auth gate executed strictly before ML-KEM-768 encapsulation.
+
+import std.time
+import uuid
+
+/// Authorized user record with strictly separated UUIDv7 `userID` and UUIDv4 `proxyUUID`.
+pub struct User {
+	pub userID: uuid.Uuid
+	pub proxyUUID: uuid.Uuid
+	pub priority: U8
+	pub name: String
+}
+
+struct UserEntry {
+	userID: uuid.Uuid
+	priority: U8
+	name: String
+	proxyRaw: Array[U8, 16]
+	preAuthKey: Array[U8, 32]
+}
+
+struct UserStoreState {
+	nodePSK: Array[U8, 32]
+	dummyKey: Array[U8, 32]
+	byProxy: Map[String, UserEntry]
+	byID: Map[String, UserEntry]
+	closed: Bool
+}
+
+/// Result of `UserStore.Lookup`. Always carries a 32-byte key (`preAuthKey` or `dummyKey`)
+/// so callers execute identical cryptographic work for known and unknown users.
+pub struct UserLookupResult {
+	pub preAuthKey: Array[U8, 32]
+	pub userID: uuid.Uuid
+	pub priority: U8
+	pub found: Bool
+}
+
+fun Raw16Key(raw: Array[U8, 16]) -> String {
+	uuid.Uuid{ bytes: raw }.ToString()
+}
+
+fun WipeUserMap(m: Map[String, UserEntry]) {
+	let ks = m.Keys()
+	for k in ks {
+		match m.Get(k) {
+			.Some(e) => {
+				var ent = e
+				ZeroizeArr16(var ent.proxyRaw)
+				ZeroizeArr32(var ent.preAuthKey)
+			}
+			.None => {}
+		}
+	}
+	m.Clear()
+}
+
+struct UserMaps {
+	byProxy: Map[String, UserEntry]
+	byID: Map[String, UserEntry]
+}
+
+fun BuildUserMaps(nodePSK: Array[U8, 32], users: List[User]) -> UserMaps ! ProtoError {
+	if users.Len() == 0 {
+		return .Err(ProtoError.New(.EmptyUsers, "breeze-mux: inbound requires at least one user"))
+	}
+	let byProxy = Map[String, UserEntry].WithCapacity(users.Len())
+	let byID = Map[String, UserEntry].WithCapacity(users.Len())
+	for u in users {
+		if u.userID.IsNil() || u.proxyUUID.IsNil() {
+			WipeUserMap(byProxy)
+			WipeUserMap(byID)
+			return .Err(ProtoError.New(.InvalidUser, "breeze-mux: user has zero id or credential"))
+		}
+		let pKey = Raw16Key(u.proxyUUID.bytes)
+		if byProxy.Has(pKey) {
+			WipeUserMap(byProxy)
+			WipeUserMap(byID)
+			return .Err(ProtoError.New(.DuplicateUser, "breeze-mux: duplicate user credential"))
+		}
+		let preKey = match DerivePreAuthKey(nodePSK, u.proxyUUID.bytes) {
+			.Ok(k) => k
+			.Err(e) => {
+				WipeUserMap(byProxy)
+				WipeUserMap(byID)
+				return .Err(e)
+			}
+		}
+		let entry = UserEntry{
+			userID: u.userID
+			priority: u.priority
+			name: u.name
+			proxyRaw: u.proxyUUID.bytes
+			preAuthKey: preKey
+		}
+		byProxy.Set(pKey, entry)
+		byID.Set(u.userID.ToString(), entry)
+	}
+	.Ok(UserMaps{ byProxy: byProxy; byID: byID })
+}
+
+/// Thread-safe authorized user store with O(1) lookup, CSPRNG `DummyPreAuthKey`
+/// fallback for constant-work unknown-user defense, and scrubbing on Update/Close.
+pub struct UserStore {
+	mu: Mutex[UserStoreState]
+}
+
+def UserStore {
+	pub fun New(nodePSK: Array[U8, 32], users: List[User]) -> UserStore ! ProtoError {
+		if IsAllZero(nodePSK.AsSlice()) {
+			return .Err(ProtoError.New(.InvalidNodePSK, "breeze-mux: node_psk must be a non-zero 32-byte secret"))
+		}
+		let maps = try BuildUserMaps(nodePSK, users)
+		let dummyKey = match RandomArr32() {
+			.Ok(k) => k
+			.Err(e) => {
+				WipeUserMap(maps.byProxy)
+				WipeUserMap(maps.byID)
+				return .Err(e)
+			}
+		}
+		.Ok(UserStore{
+			mu: Mutex[UserStoreState].New(UserStoreState{
+				nodePSK: nodePSK
+				dummyKey: dummyKey
+				byProxy: maps.byProxy
+				byID: maps.byID
+				closed: false
+			})
+		})
+	}
+
+	/// Atomically replaces the user snapshot, scrubs retired keys, and returns removed UserIDs.
+	pub fun Update(self, users: List[User]) -> List[uuid.Uuid] ! ProtoError {
+		let nodePSK = self.mu.With(st => st.nodePSK)
+		if IsAllZero(nodePSK.AsSlice()) {
+			return .Err(ProtoError.New(.Closed, "breeze-mux: user store closed"))
+		}
+		let nextMaps = try BuildUserMaps(nodePSK, users)
+		let removed: List[uuid.Uuid] = self.mu.With { st =>
+			let rem: List[uuid.Uuid] = []
+			let prevKeys = st.byID.Keys()
+			for k in prevKeys {
+				if !nextMaps.byID.Has(k) {
+					match st.byID.Get(k) {
+						.Some(e) => rem.Push(e.userID)
+						.None => {}
+					}
+				}
+			}
+			WipeUserMap(st.byProxy)
+			WipeUserMap(st.byID)
+			st.byProxy = nextMaps.byProxy
+			st.byID = nextMaps.byID
+			rem
+		}
+		.Ok(removed)
+	}
+
+	/// Resolves a candidate unmasked 16-byte ProxyUUID. When not found, returns
+	/// `dummyKey` with `found == false` so callers run identical HMAC work.
+	pub fun Lookup(self, candidateUUID: Array[U8, 16]) -> UserLookupResult {
+		let k = Raw16Key(candidateUUID)
+		self.mu.With { st =>
+			if !st.closed {
+				match st.byProxy.Get(k) {
+					.Some(e) => return UserLookupResult{
+						preAuthKey: e.preAuthKey
+						userID: e.userID
+						priority: e.priority
+						found: true
+					}
+					.None => {}
+				}
+			}
+			UserLookupResult{
+				preAuthKey: st.dummyKey
+				userID: uuid.Nil()
+				priority: 0u8
+				found: false
+			}
+		}
+	}
+
+	pub fun Count(self) -> I64 {
+		self.mu.With(st => st.byProxy.Len())
+	}
+
+	pub fun Close(self) {
+		self.mu.With { st =>
+			st.closed = true
+			WipeUserMap(st.byProxy)
+			WipeUserMap(st.byID)
+			ZeroizeArr32(var st.nodePSK)
+			ZeroizeArr32(var st.dummyKey)
+			.()
+		}
+	}
+}
+
+/// Outcome of symmetric Pre-Auth verification executed STRICTLY BEFORE ML-KEM-768.
+pub struct PreAuthCheckResult {
+	pub authenticated: Bool
+	pub userID: uuid.Uuid
+	pub priority: U8
+	pub flags: U8
+	pub carrierID: U8
+	pub cipherSuite: U8
+	pub timestamp: U64
+	pub clientNonce: Array[U8, 16]
+	pub ticketLen: I64
+	pub rejectReason: String
+}
+
+/// Executes the fail-closed symmetric Pre-Auth gate at explicit `nowNs` with 0 ML-KEM-768 calls:
+/// 1. Structural bounds & version 0x01 check
+/// 2. +-30s clock skew + 64-shard dual-bucket anti-replay check (when `replay` is `.Some`)
+/// 3. HintMask unmask + `UserStore.Lookup` (`DummyPreAuthKey` equal-work for unknown users)
+/// 4. Constant-time 16B AuthTag HMAC-SHA256 verification
+pub fun VerifyClientInitPreAuthAt(
+	raw: Slice[U8],
+	nodePSK: Array[U8, 32],
+	users: UserStore,
+	replay: ?ReplayFilter,
+	nowNs: I64,
+) -> PreAuthCheckResult ! ProtoError {
+	if raw.Len() < CLIENT_INIT_MIN_LEN {
+		return .Err(ProtoError.New(.PreAuthFailed, "breeze-mux: pre-auth failed (short_or_nil)"))
+	}
+	if !ClientInitPrefixPlausible(raw[0..4]) {
+		return .Err(ProtoError.New(.PreAuthFailed, "breeze-mux: pre-auth failed (bad_prefix)"))
+	}
+	let ticketLen = ReadU16BE(raw, 1276) as I64
+	if ticketLen > MAX_TICKET_LEN || ((raw[1] & FLAG_CLIENT_0RTT) == 0u8 && ticketLen != 0) {
+		return .Err(ProtoError.New(.PreAuthFailed, "breeze-mux: pre-auth failed (bad_ticket_len)"))
+	}
+	let padOff = CLIENT_INIT_FIXED_PREFIX_LEN + ticketLen
+	if raw.Len() < padOff + 2 {
+		return .Err(ProtoError.New(.PreAuthFailed, "breeze-mux: pre-auth failed (truncated)"))
+	}
+	let padLen = ReadU16BE(raw, padOff) as I64
+	if padLen > MAX_PADDING_LEN || padOff + 2 + padLen > MAX_CLIENT_INIT || raw.Len() < padOff + 2 + padLen {
+		return .Err(ProtoError.New(.PreAuthFailed, "breeze-mux: pre-auth failed (bad_pad_len)"))
+	}
+
+	let ts = ReadU64BE(raw, 4)
+	let clientNonce = SliceToArr16(raw, 12)
+	match replay {
+		.Some(rf) => {
+			try rf.CheckAndRecordAt(ts, clientNonce, nowNs)
+		}
+		.None => {}
+	}
+
+	let masked = SliceToArr16(raw, 28)
+	let recvTag = SliceToArr16(raw, 44)
+
+	var hintMask = ComputeHintMask(nodePSK, ts, clientNonce)
+	var candidateUUID = Xor16(masked, hintMask)
+	ZeroizeArr16(var hintMask)
+
+	let lookup = users.Lookup(candidateUUID)
+	ZeroizeArr16(var candidateUUID)
+	var preAuthKey = lookup.preAuthKey
+
+	// Always run full SHA256(KeyShare) + SHA256(Ticket) + HMAC even when user is unknown
+	// (using DummyPreAuthKey) to eliminate user-enumeration timing side channels.
+	let xPub = SliceToArr32(raw, 60)
+	let ksDigest = match ComputeKeyShareDigest(xPub, raw[92..1276]) {
+		.Ok(d) => d
+		.Err(e) => {
+			ZeroizeArr32(var preAuthKey)
+			return .Err(e)
+		}
+	}
+	let tDigest = ComputeTicketDigest(raw[CLIENT_INIT_FIXED_PREFIX_LEN..padOff])
+	let preInput = BuildPreAuthInput(raw[0], raw[1], raw[2], raw[3], ts, clientNonce, masked, ksDigest, tDigest)
+	let tagOK = VerifyPreAuthTag(preAuthKey, preInput, recvTag)
+	ZeroizeArr32(var preAuthKey)
+
+	if !lookup.found || !tagOK {
+		return .Err(ProtoError.New(.PreAuthFailed, "breeze-mux: pre-authentication verification failed"))
+	}
+
+	.Ok(PreAuthCheckResult{
+		authenticated: true
+		userID: lookup.userID
+		priority: lookup.priority
+		flags: raw[1]
+		carrierID: raw[2]
+		cipherSuite: raw[3]
+		timestamp: ts
+		clientNonce: clientNonce
+		ticketLen: ticketLen
+		rejectReason: ""
+	})
+}
+
+/// Executes symmetric Pre-Auth gate using the system wall clock.
+pub fun VerifyClientInitPreAuth(
+	raw: Slice[U8],
+	nodePSK: Array[U8, 32],
+	users: UserStore,
+	replay: ?ReplayFilter,
+) -> PreAuthCheckResult ! ProtoError {
+	VerifyClientInitPreAuthAt(raw, nodePSK, users, replay, time.SystemTime.Now().UnixNanos())
+}

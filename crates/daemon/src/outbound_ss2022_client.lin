@@ -1,0 +1,378 @@
+// SIP022 SS2022 client-side encrypted TCP stream adapter.
+
+import std.crypto as scrypto
+import std.io
+import std.time
+import wire
+
+// SIP022 SS2022 Encrypted TCP Stream Adapters (Buffered Read-Ahead + 64 KiB Coalescing)
+// ============================================================================
+
+struct Ss2022WireReader {
+	wireBuf: List[U8]
+	wireOff: I64
+	compactBuf: List[U8]
+}
+
+fun Ss2022WireEnsure(
+	wr: ^Ss2022WireReader,
+	transport: RelayStream,
+	need: I64,
+	allowCleanEofAtZero: Bool,
+) -> Bool ! io.IoError {
+	for (*wr).wireBuf.Len() - (*wr).wireOff < need {
+		let avail = (*wr).wireBuf.Len() - (*wr).wireOff
+		if avail <= 0 {
+			(*wr).wireBuf = ResetScratchBuf((*wr).wireBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+			(*wr).wireOff = 0
+		} else if (*wr).wireOff >= 32_768 || (*wr).wireBuf.Cap() - (*wr).wireBuf.Len() < need - avail {
+			(*wr).compactBuf.Clear()
+			(*wr).compactBuf.AppendSlice((*wr).wireBuf.AsSlice()[(*wr).wireOff..(*wr).wireBuf.Len()])
+			let oldWire = (*wr).wireBuf
+			(*wr).wireBuf = (*wr).compactBuf
+			(*wr).compactBuf = ResetScratchBuf(oldWire, STREAM_SCRATCH_MAX_RETAIN_CAP)
+			(*wr).wireOff = 0
+		}
+		let missing = need - ((*wr).wireBuf.Len() - (*wr).wireOff)
+		let readSize = if missing > 65_600 { missing } else { 65_600 }
+		let got = match transport.Read((*wr).wireBuf, readSize) {
+			.Ok(k) => k
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(e)
+			}
+		}
+		if got == 0 {
+			if allowCleanEofAtZero && (*wr).wireBuf.Len() == (*wr).wireOff {
+				return .Ok(false)
+			}
+			return .Err(io.IoError.New(.UnexpectedEof, "ss2022: unexpected EOF"))
+		}
+	}
+	.Ok(true)
+}
+
+fun Ss2022WireConsume(wr: ^Ss2022WireReader, n: I64) {
+	(*wr).wireOff += n
+	if (*wr).wireOff >= (*wr).wireBuf.Len() {
+		(*wr).wireBuf = ResetScratchBuf((*wr).wireBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+		(*wr).wireOff = 0
+	}
+}
+
+struct Ss2022ClientReadState {
+	method: wire.Ss2022Method
+	psk: List[U8]
+	reqSalt: List[U8]
+	headerDone: Bool
+	aead: ?wire.Ss2022Aead
+	nonce: wire.NonceCounter
+	lenPlainBuf: List[U8]
+	wr: ^Ss2022WireReader
+	plainBuf: List[U8]
+	plainOff: I64
+	eof: Bool
+}
+
+struct Ss2022WriteState {
+	aead: wire.Ss2022Aead
+	nonce: wire.NonceCounter
+	encBuf: List[U8]
+}
+
+/// Wraps an underlying `RelayStream` with SIP022 client-side AEAD chunk encryption & decryption
+/// using hardware-accelerated `std.crypto` AES-GCM/ChaCha20-Poly1305, 64 KiB read-ahead buffering,
+/// and 65,520-byte chunk coalescing.
+pub fun NewSs2022ClientStream(
+	transport: RelayStream,
+	method: wire.Ss2022Method,
+	psk: List[U8],
+	reqSalt: List[U8],
+	writeAead: wire.Ss2022Aead,
+	writeNonce: wire.NonceCounter,
+) -> RelayStream {
+	let readMu = Mutex[Ss2022ClientReadState].New(Ss2022ClientReadState{
+		method: method
+		psk: CloneListU8(psk)
+		reqSalt: CloneListU8(reqSalt)
+		headerDone: false
+		aead: .None
+		nonce: wire.NonceCounter.New()
+		lenPlainBuf: List[U8].WithCapacity(2)
+		wr: box Ss2022WireReader{
+			wireBuf: List[U8].WithCapacity(163_840)
+			wireOff: 0
+			compactBuf: List[U8].WithCapacity(163_840)
+		}
+		plainBuf: []
+		plainOff: 0
+		eof: false
+	})
+	let writeMu = Mutex[Ss2022WriteState].New(Ss2022WriteState{
+		aead: writeAead
+		nonce: writeNonce
+		encBuf: List[U8].WithCapacity(65_600)
+	})
+	let closed = box atomic.Bool.New(false)
+
+	RelayStream.FromClosuresWithChunkSize(
+		(dst: List[U8], max: I64) => {
+			if max <= 0 {
+				return .Ok(0)
+			}
+			readMu.With(st => Ss2022ClientRead(st, transport, dst, max))
+		},
+		(data: Slice[U8]) => {
+			if (*closed).Load() {
+				return .Err(io.IoError.New(.BrokenPipe, "ss2022: stream closed"))
+			}
+			let copy = CloneSliceU8(data)
+			writeMu.With(st => Ss2022WriteChunks(st, transport, copy.AsSlice()))
+		},
+		(data: List[U8]) => {
+			if (*closed).Load() {
+				return .Err(io.IoError.New(.BrokenPipe, "ss2022: stream closed"))
+			}
+			writeMu.With(st => Ss2022WriteChunks(st, transport, data.AsSlice()))
+		},
+		=> transport.CloseWrite(),
+		=> {
+			if !(*closed).Swap(true) {
+				transport.Close()
+				writeMu.With { st =>
+					(*st).aead.Zeroize()
+					(*st).nonce.Zeroize()
+					(*st).encBuf = []
+				}
+				readMu.With { st =>
+					if let .Some(a) = (*st).aead {
+						var am = a
+						am.Zeroize()
+						(*st).aead = .None
+					}
+					(*st).nonce.Zeroize()
+					scrypto.Zeroize((*st).psk.AsSlice())
+					(*(*st).wr).wireBuf = []
+					(*(*st).wr).compactBuf = []
+					(*st).plainBuf = []
+				}
+			}
+		},
+		(ms: I64) => transport.SetReadTimeoutMs(ms),
+		(ms: I64) => transport.SetWriteTimeoutMs(ms),
+		SS2022_RELAY_CHUNK_SIZE,
+	)
+}
+
+fun Ss2022ClientRead(st: ^Ss2022ClientReadState, transport: RelayStream, dst: List[U8], max: I64) -> I64 ! io.IoError {
+	for (*st).plainOff >= (*st).plainBuf.Len() {
+		if (*st).eof {
+			return .Ok(0)
+		}
+		if !(*st).headerDone {
+			let saltLen = (*st).method.SaltLen()
+			let fixedWireLen = 1 + 8 + saltLen + 2 + wire.SS2022_AEAD_TAG_LEN
+			let hdrTotal = saltLen + fixedWireLen
+			let wr = (*st).wr
+			let hasHdr = try Ss2022WireEnsure(wr, transport, hdrTotal, true)
+			if !hasHdr {
+				(*st).eof = true
+				return .Ok(0)
+			}
+
+			let start0 = (*wr).wireOff
+			let respSalt = (*wr).wireBuf.AsSlice()[start0..start0 + saltLen]
+			let subkey = match wire.DeriveSs2022SessionSubkey((*st).psk.AsSlice(), respSalt) {
+				.Ok(k) => k
+				.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			let aead = match wire.Ss2022Aead.New((*st).method, subkey.AsSlice()) {
+				.Ok(a) => a
+				.Err(e) => {
+					scrypto.Zeroize(subkey.AsSlice())
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+			}
+			scrypto.Zeroize(subkey.AsSlice())
+
+			var nonce = wire.NonceCounter.New()
+			(*st).plainBuf.Clear()
+			if let .Err(e) = aead.OpenInto(
+				(*st).plainBuf,
+				nonce.nonce.AsSlice(),
+				(*wr).wireBuf.AsSlice()[start0 + saltLen..start0 + hdrTotal],
+			) {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if let .Err(e) = nonce.Increment() {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			Ss2022WireConsume(wr, hdrTotal)
+
+			let fixedHdr = match wire.DecodeSs2022ResponseFixedHeader((*st).plainBuf.AsSlice(), (*st).reqSalt.AsSlice(), NowUnixSeconds()) {
+				.Ok(h) => h
+				.Err(e) => return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			let firstPayLen = fixedHdr.firstPayloadLen as I64
+			let payWireLen = firstPayLen + wire.SS2022_AEAD_TAG_LEN
+			_ = try Ss2022WireEnsure(wr, transport, payWireLen, false)
+
+			let pStart = (*wr).wireOff
+			if firstPayLen <= max {
+				if let .Err(e) = aead.OpenInto(dst, nonce.nonce.AsSlice(), (*wr).wireBuf.AsSlice()[pStart..pStart + payWireLen]) {
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+				if let .Err(e) = nonce.Increment() {
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+				Ss2022WireConsume(wr, payWireLen)
+				(*st).headerDone = true
+				(*st).aead = .Some(aead)
+				(*st).nonce = nonce
+				(*st).plainBuf.Clear()
+				(*st).plainOff = 0
+				return .Ok(firstPayLen)
+			}
+
+			(*st).plainBuf.Clear()
+			if let .Err(e) = aead.OpenInto((*st).plainBuf, nonce.nonce.AsSlice(), (*wr).wireBuf.AsSlice()[pStart..pStart + payWireLen]) {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if let .Err(e) = nonce.Increment() {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			Ss2022WireConsume(wr, payWireLen)
+
+			(*st).headerDone = true
+			(*st).aead = .Some(aead)
+			(*st).nonce = nonce
+			(*st).plainOff = 0
+			if (*st).plainBuf.Len() == 0 {
+				continue
+			}
+			break
+		}
+
+		// Subsequent encrypted chunks: [u16be len + tag(16)][payload + tag(16)] from buffered read-ahead wireBuf.
+		let aead = match (*st).aead {
+			.Some(a) => a
+			.None => return .Err(io.IoError.New(.Other, "ss2022: missing read AEAD"))
+		}
+		let wr = (*st).wr
+		let lenFrameSize = 2 + wire.SS2022_AEAD_TAG_LEN
+		var totalApp: I64 = 0
+		for {
+			if totalApp > 0 {
+				let availWire = (*wr).wireBuf.Len() - (*wr).wireOff
+				if availWire < lenFrameSize || max - totalApp < SS2022_RELAY_CHUNK_SIZE {
+					return .Ok(totalApp)
+				}
+			} else {
+				let hasLen = try Ss2022WireEnsure(wr, transport, lenFrameSize, true)
+				if !hasLen {
+					(*st).eof = true
+					return .Ok(0)
+				}
+			}
+			var nonce = (*st).nonce
+			let lStart = (*wr).wireOff
+			(*st).lenPlainBuf.Clear()
+			if let .Err(e) = aead.OpenInto(
+				(*st).lenPlainBuf,
+				nonce.nonce.AsSlice(),
+				(*wr).wireBuf.AsSlice()[lStart..lStart + lenFrameSize],
+			) {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if let .Err(e) = nonce.Increment() {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			Ss2022WireConsume(wr, lenFrameSize)
+			let chunkLen = (((*st).lenPlainBuf[0] as I64) << 8) | ((*st).lenPlainBuf[1] as I64)
+			if chunkLen == 0 || chunkLen > wire.SS2022_MAX_CHUNK_LEN {
+				return .Err(io.IoError.New(.Other, "ss2022: invalid chunk length"))
+			}
+			let bodyWireLen = chunkLen + wire.SS2022_AEAD_TAG_LEN
+			_ = try Ss2022WireEnsure(wr, transport, bodyWireLen, false)
+			let bStart = (*wr).wireOff
+			if chunkLen <= max - totalApp {
+				if let .Err(e) = aead.OpenInto(dst, nonce.nonce.AsSlice(), (*wr).wireBuf.AsSlice()[bStart..bStart + bodyWireLen]) {
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+				if let .Err(e) = nonce.Increment() {
+					return .Err(io.IoError.New(.Other, e.ToString()))
+				}
+				(*st).nonce = nonce
+				Ss2022WireConsume(wr, bodyWireLen)
+				totalApp += chunkLen
+				if totalApp >= max {
+					return .Ok(totalApp)
+				}
+				continue
+			}
+			(*st).plainBuf.Clear()
+			if let .Err(e) = aead.OpenInto((*st).plainBuf, nonce.nonce.AsSlice(), (*wr).wireBuf.AsSlice()[bStart..bStart + bodyWireLen]) {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			if let .Err(e) = nonce.Increment() {
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+			(*st).nonce = nonce
+			Ss2022WireConsume(wr, bodyWireLen)
+			(*st).plainOff = 0
+			if totalApp > 0 {
+				let remRoom = max - totalApp
+				let take = if remRoom < (*st).plainBuf.Len() {
+					remRoom
+				} else {
+					(*st).plainBuf.Len()
+				}
+				dst.AppendSlice((*st).plainBuf.AsSlice()[0..take])
+				(*st).plainOff = take
+				if (*st).plainOff >= (*st).plainBuf.Len() {
+					(*st).plainBuf = ResetScratchBuf((*st).plainBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+					(*st).plainOff = 0
+				}
+				return .Ok(totalApp + take)
+			}
+			break
+		}
+		break
+	}
+
+	let avail = (*st).plainBuf.Len() - (*st).plainOff
+	let take = if max < avail { max } else { avail }
+	dst.AppendSlice((*st).plainBuf.AsSlice()[(*st).plainOff..(*st).plainOff + take])
+	(*st).plainOff += take
+	if (*st).plainOff >= (*st).plainBuf.Len() {
+		(*st).plainBuf = ResetScratchBuf((*st).plainBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+		(*st).plainOff = 0
+	}
+	.Ok(take)
+}
+
+fun Ss2022WriteChunks(st: ^Ss2022WriteState, transport: RelayStream, data: Slice[U8]) -> Unit ! io.IoError {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		let rem = total - off
+		let take = if rem <= wire.SS2022_MAX_CHUNK_LEN {
+			rem
+		} else {
+			SS2022_RELAY_CHUNK_SIZE
+		}
+		(*st).encBuf.Clear()
+		var nonce = (*st).nonce
+		if let .Err(e) = wire.EncodeSs2022Chunk((*st).encBuf, (*st).aead, var nonce, data[off..off + take]) {
+			(*st).nonce = nonce
+			return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+		(*st).nonce = nonce
+		try transport.WriteAllList((*st).encBuf)
+		off += take
+	}
+	(*st).encBuf = ResetScratchBuf((*st).encBuf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+	.Ok(.())
+}

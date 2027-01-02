@@ -1,0 +1,348 @@
+//! C ABI exports for thread-safe generational `Ss2022UdpCodec` handles.
+
+import core.atomic
+import std.crypto as scrypto
+import std.rand
+import wire
+
+// ---------------------------------------------------------------------------
+// Stateful Handle: Ss2022UdpCodec
+// ---------------------------------------------------------------------------
+
+struct Ss2022UdpState {
+	pub method: wire.Ss2022Method
+	pub psk: List[U8]
+	pub isServer: Bool
+	pub closed: Bool
+}
+
+struct Ss2022UdpTable {
+	pub slots: List[?Mutex[Ss2022UdpState]]
+	pub gens: List[U32]
+	pub free: List[I64]
+}
+
+let gSs2022UdpTable: Mutex[?^Ss2022UdpTable] = Mutex[?^Ss2022UdpTable].New(.None)
+let gSs2022UdpActive: atomic.I64 = atomic.I64.New(0)
+
+fun Ss2022UdpInsert(st: Ss2022UdpState) -> U64 {
+	let wrapped = Mutex[Ss2022UdpState].New(st)
+	gSs2022UdpTable.With { optPtr =>
+		let tbl = match *optPtr {
+			.Some(t) => t
+			.None => {
+				let nt = box Ss2022UdpTable{ slots: []; gens: []; free: [] }
+				*optPtr = .Some(nt)
+				nt
+			}
+		}
+		var idx: I64 = 0
+		var gen: U32 = 1u32
+		if !tbl.free.IsEmpty() {
+			idx = tbl.free[tbl.free.Len() - 1]
+			_ = tbl.free.Pop()
+			tbl.slots.Set(idx, .Some(wrapped))
+			gen = tbl.gens[idx]
+		} else {
+			idx = tbl.slots.Len()
+			if idx < 0 || idx >= 0x7FFFFFFF {
+				return 0u64
+			}
+			tbl.slots.Push(.Some(wrapped))
+			tbl.gens.Push(1u32)
+			gen = 1u32
+		}
+		_ = gSs2022UdpActive.FetchAdd(1)
+		EncodeHandle(HANDLE_TAG_SS2022_UDP, gen, idx)
+	}
+}
+
+fun Ss2022UdpLookup(handle: U64) -> ?Mutex[Ss2022UdpState] {
+	let dec = DecodeHandle(HANDLE_TAG_SS2022_UDP, handle)
+	if !dec.valid {
+		return .None
+	}
+	gSs2022UdpTable.With { optPtr =>
+		let tbl = match *optPtr {
+			.Some(t) => t
+			.None => return .None
+		}
+		if dec.idx < 0 || dec.idx >= tbl.slots.Len() || tbl.gens[dec.idx] != dec.gen {
+			return .None
+		}
+		tbl.slots[dec.idx]
+	}
+}
+
+fun Ss2022UdpRemove(handle: U64) -> ?Mutex[Ss2022UdpState] {
+	let dec = DecodeHandle(HANDLE_TAG_SS2022_UDP, handle)
+	if !dec.valid {
+		return .None
+	}
+	gSs2022UdpTable.With { optPtr =>
+		let tbl = match *optPtr {
+			.Some(t) => t
+			.None => return .None
+		}
+		if dec.idx < 0 || dec.idx >= tbl.slots.Len() || tbl.gens[dec.idx] != dec.gen {
+			return .None
+		}
+		let existing = tbl.slots[dec.idx]
+		if let .Some(_) = existing {
+			tbl.slots.Set(dec.idx, .None)
+			tbl.gens.Set(dec.idx, NextHandleGen(dec.gen))
+			tbl.free.Push(dec.idx)
+			_ = gSs2022UdpActive.FetchSub(1)
+			return existing
+		}
+		.None
+	}
+}
+
+/// Creates a SIP022 UDP packet codec handle for `method` (`1`=AES-128-GCM, `2`=AES-256-GCM, `3`=ChaCha20-Poly1305).
+/// Returns `0` on invalid method, null PSK, or key length mismatch.
+@Export("breeze_ss2022_udp_new")
+pub fun BreezeSs2022UdpNew(method: I32, psk: *U8, pskLen: I64, isServer: I32) -> U64 {
+	if psk as USize == 0 as USize || pskLen <= 0 {
+		return 0u64
+	}
+	let m = match MethodFromCode(method) {
+		.Some(v) => v
+		.None => return 0u64
+	}
+	if pskLen != m.KeyLen() {
+		return 0u64
+	}
+	let res = recover {
+		let pskCopy = CopyRawToList(psk, pskLen)
+		Ss2022UdpInsert(Ss2022UdpState{
+			method: m
+			psk: pskCopy
+			isServer: isServer != 0
+			closed: false
+		})
+	}
+	match res {
+		.Ok(h) => h
+		.Err(_) => 0u64
+	}
+}
+
+fun Ss2022UdpSealImpl(
+	handle: U64,
+	params: *BreezeUdpSealParams,
+	payload: *U8,
+	payloadLen: I64,
+	outPacket: *U8,
+	outCap: I64,
+) -> I32 {
+	if params as USize == 0 as USize {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	// SAFETY: `params` is verified non-null and points to a caller-aligned `BreezeUdpSealParams` valid for this call.
+	let p = unsafe *params
+	if p.targetWire as USize == 0 as USize || p.targetWireLen <= 0 {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	if p.paddingLen < 0 || (p.paddingLen > 0 && p.padding as USize == 0 as USize) {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	if p.nonce24Len < 0 || (p.nonce24Len > 0 && p.nonce24 as USize == 0 as USize) {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	let mu = match Ss2022UdpLookup(handle) {
+		.Some(m) => m
+		.None => return BREEZE_ERR_INVALID_HANDLE
+	}
+	let targetRaw = CopyRawToList(p.targetWire, p.targetWireLen)
+	let decTarget = match wire.DecodeTargetAddr(targetRaw.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => return MapWireError(e)
+	}
+	if decTarget.consumed != targetRaw.Len() {
+		return BREEZE_ERR_INVALID_DATA
+	}
+	let padBuf = CopyRawToList(p.padding, p.paddingLen)
+	let payBuf = CopyRawToList(payload, payloadLen)
+	var nonceBuf: List[U8] = []
+	if p.nonce24Len > 0 {
+		nonceBuf = CopyRawToList(p.nonce24, p.nonce24Len)
+	}
+
+	let encRes = mu.With { st =>
+		if (*st).closed {
+			return .Err(wire.WireError.New(.InvalidHeader, "codec closed"))
+		}
+		var effectiveNonce = nonceBuf
+		if let .ChaCha20Poly1305 = (*st).method {
+			if effectiveNonce.Len() == 0 {
+				match rand.Bytes(wire.SS2022_XCHACHA_NONCE_LEN) {
+					.Ok(rn) => {
+						effectiveNonce = rn
+					}
+					.Err(e) => return .Err(wire.WireError.New(.CryptoFailed, e.ToString()))
+				}
+			}
+		}
+		wire.EncodeSs2022UdpPacket(
+			(*st).method,
+			(*st).psk.AsSlice(),
+			(*st).isServer,
+			p.sessionId,
+			p.packetId,
+			p.clientSessionId,
+			p.timestamp,
+			padBuf.AsSlice(),
+			decTarget.addr,
+			payBuf.AsSlice(),
+			effectiveNonce.AsSlice(),
+		)
+	}
+	match encRes {
+		.Ok(pkt) => {
+			if pkt.Len() > outCap {
+				return BREEZE_ERR_BUFFER_TOO_SMALL
+			}
+			CopySliceToRaw(outPacket, pkt.AsSlice())
+			pkt.Len() as I32
+		}
+		.Err(e) => MapWireError(e)
+	}
+}
+
+/// Seals a SIP022 UDP packet into `outPacket[0..outCap]`.
+/// Returns positive encoded packet length on success, or a negative error code.
+@Export("breeze_ss2022_udp_seal")
+pub fun BreezeSs2022UdpSeal(
+	handle: U64,
+	params: *BreezeUdpSealParams,
+	payload: *U8,
+	payloadLen: I64,
+	outPacket: *U8,
+	outCap: I64,
+) -> I32 {
+	if params as USize == 0 as USize || outPacket as USize == 0 as USize || payloadLen < 0 || outCap <= 0 {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	if payloadLen > 0 && payload as USize == 0 as USize {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	let res = recover {
+		Ss2022UdpSealImpl(handle, params, payload, payloadLen, outPacket, outCap)
+	}
+	match res {
+		.Ok(v) => v
+		.Err(_) => BREEZE_ERR_INTERNAL
+	}
+}
+
+fun Ss2022UdpOpenImpl(handle: U64, packet: *U8, packetLen: I64, nowUnixSec: I64, out: *BreezeUdpOpenOutput) -> I32 {
+	if out as USize == 0 as USize {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	let mu = match Ss2022UdpLookup(handle) {
+		.Some(m) => m
+		.None => return BREEZE_ERR_INVALID_HANDLE
+	}
+	let pktBuf = CopyRawToList(packet, packetLen)
+	let decRes = mu.With { st =>
+		if (*st).closed {
+			return .Err(wire.WireError.New(.InvalidHeader, "codec closed"))
+		}
+		wire.DecodeSs2022UdpPacket((*st).method, (*st).psk.AsSlice(), (*st).isServer, pktBuf.AsSlice(), nowUnixSec)
+	}
+	let dec = match decRes {
+		.Ok(d) => d
+		.Err(e) => return MapWireError(e)
+	}
+	let targetBytes = match wire.TargetAddrToBytes(dec.target) {
+		.Ok(b) => b
+		.Err(e) => {
+			scrypto.Zeroize(dec.payload.AsSlice())
+			return MapWireError(e)
+		}
+	}
+	let targetAtyp = match dec.target.host {
+		.Ipv4(_) => BREEZE_ATYP_IPV4
+		.Ipv6(_) => BREEZE_ATYP_IPV6
+		.Domain(_) => BREEZE_ATYP_DOMAIN
+	}
+	let tLen = targetBytes.Len()
+	let pLen = dec.payload.Len()
+	// SAFETY: `out` is verified non-null and caller-aligned; `targetWireBuf` and `payloadBuf` are written only when non-null with capacity `>= tLen` / `>= pLen`.
+	unsafe {
+		(*out).sessionId = dec.sessionId
+		(*out).packetId = dec.packetId
+		(*out).clientSessionId = dec.clientSessionId
+		(*out).timestamp = dec.timestamp
+		(*out).paddingLen = dec.paddingLen
+		(*out).targetPort = dec.target.port
+		(*out).targetAtyp = targetAtyp
+		(*out)._pad0 = 0u8
+		(*out)._pad1 = 0u16
+		(*out).targetWireLen = tLen
+		(*out).payloadLen = pLen
+
+		let tBuf = (*out).targetWireBuf
+		if tBuf as USize != 0 as USize {
+			if (*out).targetWireCap < tLen {
+				scrypto.Zeroize(dec.payload.AsSlice())
+				return BREEZE_ERR_BUFFER_TOO_SMALL
+			}
+			CopySliceToRaw(tBuf, targetBytes.AsSlice())
+		}
+		let pBuf = (*out).payloadBuf
+		if pBuf as USize != 0 as USize && pLen > 0 {
+			if (*out).payloadCap < pLen {
+				scrypto.Zeroize(dec.payload.AsSlice())
+				return BREEZE_ERR_BUFFER_TOO_SMALL
+			}
+			CopySliceToRaw(pBuf, dec.payload.AsSlice())
+		}
+	}
+	scrypto.Zeroize(dec.payload.AsSlice())
+	pLen as I32
+}
+
+/// Opens and authenticates a SIP022 UDP packet, writing metadata and optional target/payload buffers to `out`.
+/// Returns non-negative decrypted payload length on success, or a negative error code.
+@Export("breeze_ss2022_udp_open")
+pub fun BreezeSs2022UdpOpen(
+	handle: U64,
+	packet: *U8,
+	packetLen: I64,
+	nowUnixSec: I64,
+	out: *BreezeUdpOpenOutput,
+) -> I32 {
+	if packet as USize == 0 as USize || packetLen <= 0 || out as USize == 0 as USize {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	let res = recover {
+		Ss2022UdpOpenImpl(handle, packet, packetLen, nowUnixSec, out)
+	}
+	match res {
+		.Ok(v) => v
+		.Err(_) => BREEZE_ERR_INTERNAL
+	}
+}
+
+/// Deterministically releases an `Ss2022UdpCodec` handle and zeroizes its PSK (double-free safe).
+@Export("breeze_ss2022_udp_free")
+pub fun BreezeSs2022UdpFree(handle: U64) -> I32 {
+	let res = recover {
+		match Ss2022UdpRemove(handle) {
+			.Some(mu) => {
+				mu.With { st =>
+					scrypto.Zeroize((*st).psk.AsSlice())
+					(*st).closed = true
+				}
+				BREEZE_OK
+			}
+			.None => BREEZE_ERR_INVALID_HANDLE
+		}
+	}
+	match res {
+		.Ok(v) => v
+		.Err(_) => BREEZE_ERR_INTERNAL
+	}
+}

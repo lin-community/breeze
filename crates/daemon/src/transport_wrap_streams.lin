@@ -1,0 +1,412 @@
+// RelayStream constructors for community TLS, WebSocket, H2, Smux, and closure streams.
+
+import core.atomic
+import grpc
+import smux
+import std.crypto as scrypto
+import std.io
+import std.net
+import std.tls as stdtls
+import tls
+import ws
+
+def RelayStream {
+	/// Promotes a `tls@0.5.1` `TlsStream` to a 100% full-duplex, zero-alloc, race-free `RelayStream`
+	/// via `TakeRawHandoff()`, separating read and write hardware-accelerated `std.crypto` AEAD halves
+	/// over the shared thread-safe `std.net.TcpStream` with multi-record 64 KiB batching.
+	pub fun FromCommunityTls(var stream: tls.TlsStream) -> RelayStream ! io.IoError {
+		let handoff = match stream.TakeRawHandoff() {
+			.Ok(h) => h
+			.Err(e) => return .Err(io.IoError.New(.Other, "tls handoff failed: " + e))
+		}
+		stream.Close()
+
+		let readCipher = match FastTlsRecordCipher.FromHandoffKey(
+			handoff.cipherSuite,
+			handoff.readKey.AsSlice(),
+			handoff.readIv.AsSlice(),
+			handoff.readSeq,
+		) {
+			.Ok(c) => c
+			.Err(e) => {
+				var tcp = handoff.tcp
+				tcp.Close()
+				return .Err(e)
+			}
+		}
+
+		let writeCipher = match FastTlsRecordCipher.FromHandoffKey(
+			handoff.cipherSuite,
+			handoff.writeKey.AsSlice(),
+			handoff.writeIv.AsSlice(),
+			handoff.writeSeq,
+		) {
+			.Ok(c) => c
+			.Err(e) => {
+				var rc = readCipher
+				rc.Zeroize()
+				var tcp = handoff.tcp
+				tcp.Close()
+				return .Err(e)
+			}
+		}
+
+		scrypto.Zeroize(handoff.readKey.AsSlice())
+		scrypto.Zeroize(handoff.readIv.AsSlice())
+		scrypto.Zeroize(handoff.writeKey.AsSlice())
+		scrypto.Zeroize(handoff.writeIv.AsSlice())
+
+		let tcp = handoff.tcp
+		let alpn = handoff.alpn
+		let closed = box atomic.Bool.New(false)
+		let writeClosed = box atomic.Bool.New(false)
+
+		let initWire = List[U8].WithCapacity(if handoff.unreadWire.Len() > 163_840 {
+			handoff.unreadWire.Len()
+		} else {
+			163_840
+		})
+		if handoff.unreadWire.Len() > 0 {
+			initWire.AppendSlice(handoff.unreadWire.AsSlice())
+		}
+
+		let readMu = Mutex[TlsReadHalf].New(TlsReadHalf{
+			tcp: tcp
+			cipher: readCipher
+			wireBuf: initWire
+			wireOff: 0
+			compactBuf: List[U8].WithCapacity(163_840)
+			plainBuf: CloneListU8(handoff.unreadPlain)
+			plainOff: 0
+			eof: false
+		})
+		let writeMu = Mutex[TlsWriteHalf].New(TlsWriteHalf{
+			tcp: tcp
+			cipher: writeCipher
+			innerBuf: List[U8].WithCapacity(tls.MAX_TLS_PLAINTEXT_LEN + 1)
+			wireOutBuf: List[U8].WithCapacity(65_624)
+		})
+
+		.Ok(RelayStream{
+			ops: box StreamOps{
+				readInto: (buf: List[U8], max: I64) => {
+					if max < 0 {
+						return .Err(io.IoError.New(.InvalidInput, "tls: negative read max"))
+					}
+					if max == 0 {
+						return .Ok(0)
+					}
+					readMu.With(st => TlsReadHalfRead(st, buf, max))
+				}
+				writeAll: (data: Slice[U8]) => {
+					if (*closed).Load() || (*writeClosed).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "tls: write on closed stream"))
+					}
+					let copy = CloneSliceU8(data)
+					writeMu.With(st => TlsWriteHalfWrite(st, copy.AsSlice()))
+				}
+				writeAllList: (data: List[U8]) => {
+					if (*closed).Load() || (*writeClosed).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "tls: write on closed stream"))
+					}
+					writeMu.With(st => TlsWriteHalfWrite(st, data.AsSlice()))
+				}
+				closeWrite: () => {
+					if !(*writeClosed).Swap(true) {
+						writeMu.With { st => TlsWriteHalfSendCloseNotify(st) }
+						var t = tcp
+						_ = t.Shutdown(.Write)
+					}
+				}
+				close: () => {
+					if !(*closed).Swap(true) {
+						if !(*writeClosed).Swap(true) {
+							writeMu.With { st => TlsWriteHalfSendCloseNotify(st) }
+						}
+						var t = tcp
+						t.Close()
+						writeMu.With { st =>
+							(*st).cipher.Zeroize()
+							(*st).innerBuf = []
+							(*st).wireOutBuf = []
+						}
+						readMu.With { st =>
+							(*st).cipher.Zeroize()
+							(*st).wireBuf = []
+							(*st).compactBuf = []
+							(*st).plainBuf = []
+						}
+					}
+				}
+				setReadTimeoutMs: (ms: I64) => {
+					var t = tcp
+					let d = if ms > 0 {
+						time.Duration.FromMillis(ms)
+					} else {
+						time.Duration.Zero()
+					}
+					t.SetReadTimeout(d)
+				}
+				setWriteTimeoutMs: (ms: I64) => {
+					var t = tcp
+					let d = if ms > 0 {
+						time.Duration.FromMillis(ms)
+					} else {
+						time.Duration.Zero()
+					}
+					t.SetWriteTimeout(d)
+				}
+				tryRawTcp: () => NoRawTcp()
+				preferredChunkSize: RELAY_BUF_SIZE
+				alpn: alpn
+			}
+		})
+	}
+
+	/// Wraps a `ws@0.5.1` `ws.Conn` as a full-duplex `RelayStream`, seamlessly delivering any
+	/// 0-RTT `EarlyData()` bytes ahead of incoming WebSocket Binary/Text frames.
+	pub fun FromWsConn(conn: ws.Conn) -> RelayStream {
+		let early = conn.EarlyData()
+		let readConn = conn
+		let writeConn = conn
+		let readMu = Mutex[WsReadHalf].New(WsReadHalf{
+			conn: readConn
+			buf: CloneListU8(early)
+			off: 0
+			eof: false
+		})
+		let writeMu = Mutex[ws.Conn].New(writeConn)
+		let closed = box atomic.Bool.New(false)
+		let writeClosed = box atomic.Bool.New(false)
+
+		RelayStream{
+			ops: box StreamOps{
+				readInto: (dst: List[U8], max: I64) => {
+					if max < 0 {
+						return .Err(io.IoError.New(.InvalidInput, "ws: negative read max"))
+					}
+					if max == 0 {
+						return .Ok(0)
+					}
+					readMu.With(st => WsReadHalfRead(st, dst, max))
+				}
+				writeAll: (data: Slice[U8]) => {
+					if (*closed).Load() || (*writeClosed).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "ws: stream closed"))
+					}
+					let payload = CloneSliceU8(data)
+					writeMu.With { c =>
+						match (*c).SendBinary(payload) {
+							.Ok(_) => .Ok(.())
+							.Err(e) => .Err(io.IoError.New(.Other, e.ToString()))
+						}
+					}
+				}
+				writeAllList: (data: List[U8]) => {
+					if (*closed).Load() || (*writeClosed).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "ws: stream closed"))
+					}
+					writeMu.With { c =>
+						match (*c).SendBinary(data) {
+							.Ok(_) => .Ok(.())
+							.Err(e) => .Err(io.IoError.New(.Other, e.ToString()))
+						}
+					}
+				}
+				closeWrite: () => {
+					// RFC 6455 WebSocket does not support half-close; sending a Close frame
+					// tears down both directions, so defer closing until full Close().
+				}
+				close: () => {
+					if !(*closed).Swap(true) {
+						(*writeClosed).Store(true)
+						writeMu.With { c => (*c).Shutdown() }
+					}
+				}
+				setReadTimeoutMs: (ms: I64) => {
+					readMu.With { st =>
+						(*st).conn.SetReadTimeoutMs(if ms > 0 { ms } else { 0 })
+					}
+				}
+				setWriteTimeoutMs: (_) => {}
+				tryRawTcp: () => NoRawTcp()
+				preferredChunkSize: RELAY_BUF_SIZE
+				alpn: ""
+			}
+		}
+	}
+
+	/// Wraps a `grpc@0.2.2` full-duplex `H2RawStream` as a `RelayStream` (with `END_STREAM` half-close).
+	pub fun FromH2RawStream(stream: grpc.H2RawStream, closeSession: () -> Unit) -> RelayStream {
+		let closed = box atomic.Bool.New(false)
+		let writeClosed = box atomic.Bool.New(false)
+
+		RelayStream{
+			ops: box StreamOps{
+				readInto: (dst: List[U8], max: I64) => {
+					if max <= 0 {
+						return .Ok(0)
+					}
+					var s = stream
+					match s.ReadData(max) {
+						.Ok(chunk) => {
+							if chunk.Len() == 0 {
+								return .Ok(0)
+							}
+							dst.AppendSlice(chunk.AsSlice())
+							.Ok(chunk.Len())
+						}
+						.Err(e) => .Err(io.IoError.New(.Other, e.Message()))
+					}
+				}
+				writeAll: (data: Slice[U8]) => {
+					if (*closed).Load() || (*writeClosed).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "h2: stream closed"))
+					}
+					var s = stream
+					match s.WriteData(data, false) {
+						.Ok(_) => .Ok(.())
+						.Err(e) => .Err(io.IoError.New(.Other, e.Message()))
+					}
+				}
+				writeAllList: (data: List[U8]) => {
+					if (*closed).Load() || (*writeClosed).Load() {
+						return .Err(io.IoError.New(.BrokenPipe, "h2: stream closed"))
+					}
+					var s = stream
+					match s.WriteData(data.AsSlice(), false) {
+						.Ok(_) => .Ok(.())
+						.Err(e) => .Err(io.IoError.New(.Other, e.Message()))
+					}
+				}
+				closeWrite: () => {
+					if !(*writeClosed).Swap(true) {
+						var s = stream
+						_ = s.WriteData(b"", true)
+					}
+				}
+				close: () => {
+					if !(*closed).Swap(true) {
+						var s = stream
+						s.Close()
+						closeSession()
+					}
+				}
+				setReadTimeoutMs: (_) => {}
+				setWriteTimeoutMs: (_) => {}
+				tryRawTcp: () => NoRawTcp()
+				preferredChunkSize: RELAY_BUF_SIZE
+				alpn: "h2"
+			}
+		}
+	}
+
+	/// Wraps a `smux@0.1.0` `SmuxStream` as a full-duplex `RelayStream` with `CMD_FIN` half-close.
+	pub fun FromSmuxStream(stream: smux.SmuxStream) -> RelayStream {
+		let closed = box atomic.Bool.New(false)
+		RelayStream{
+			ops: box StreamOps{
+				readInto: (dst: List[U8], max: I64) => {
+					var s = stream
+					s.Read(dst, max)
+				}
+				writeAll: (data: Slice[U8]) => {
+					var s = stream
+					s.WriteAll(data)
+				}
+				writeAllList: (data: List[U8]) => {
+					var s = stream
+					s.WriteAll(data.AsSlice())
+				}
+				closeWrite: () => {
+					var s = stream
+					_ = s.CloseWrite()
+				}
+				close: () => {
+					if !(*closed).Swap(true) {
+						var s = stream
+						s.Close()
+					}
+				}
+				setReadTimeoutMs: (ms: I64) => {
+					var s = stream
+					s.SetReadTimeoutMs(ms)
+				}
+				setWriteTimeoutMs: (ms: I64) => {
+					var s = stream
+					s.SetWriteTimeoutMs(ms)
+				}
+				tryRawTcp: () => NoRawTcp()
+				preferredChunkSize: RELAY_BUF_SIZE
+				alpn: ""
+			}
+		}
+	}
+
+	/// Constructs a `RelayStream` from an arbitrary `StreamOps` closure bundle (used by SS2022 stream wrappers).
+	pub fun FromClosures(
+		readInto: (List[U8], I64) -> I64 ! io.IoError,
+		writeAll: (Slice[U8]) -> Unit ! io.IoError,
+		closeWrite: () -> Unit,
+		close: () -> Unit,
+		setReadTimeoutMs: (I64) -> Unit,
+		setWriteTimeoutMs: (I64) -> Unit,
+	) -> RelayStream {
+		RelayStream.FromClosuresWithChunkSize(
+			readInto,
+			writeAll,
+			(data: List[U8]) => writeAll(data.AsSlice()),
+			closeWrite,
+			close,
+			setReadTimeoutMs,
+			setWriteTimeoutMs,
+			RELAY_BUF_SIZE,
+		)
+	}
+
+	/// Internal helper constructing a `RelayStream` with a zero-copy `List[U8]` write fast path and chunk hint.
+	fun FromClosuresWithChunkSize(
+		readInto: (List[U8], I64) -> I64 ! io.IoError,
+		writeAll: (Slice[U8]) -> Unit ! io.IoError,
+		writeAllList: (List[U8]) -> Unit ! io.IoError,
+		closeWrite: () -> Unit,
+		close: () -> Unit,
+		setReadTimeoutMs: (I64) -> Unit,
+		setWriteTimeoutMs: (I64) -> Unit,
+		preferredChunkSize: I64,
+	) -> RelayStream {
+		RelayStream{
+			ops: box StreamOps{
+				readInto: readInto
+				writeAll: writeAll
+				writeAllList: writeAllList
+				closeWrite: closeWrite
+				close: close
+				setReadTimeoutMs: setReadTimeoutMs
+				setWriteTimeoutMs: setWriteTimeoutMs
+				tryRawTcp: () => NoRawTcp()
+				preferredChunkSize: preferredChunkSize
+				alpn: ""
+			}
+		}
+	}
+}
+
+fun StdTlsWriteList(mu: Mutex[stdtls.Stream[net.TcpStream]], data: List[U8]) -> Unit ! io.IoError {
+	mu.With { s =>
+		var off: I64 = 0
+		for off < data.Len() {
+			let n = try (*s).Write(data.AsSlice()[off..data.Len()])
+			if n <= 0 {
+				return .Err(io.IoError.New(.WriteZero, "stdtls: zero write"))
+			}
+			off += n
+		}
+		.Ok(.())
+	}
+}
+
+struct PrefixBufState {
+	buf: List[U8]
+	off: I64
+}

@@ -1,6 +1,5 @@
 //! Trojan protocol wire codecs (TCP/UDP-associate request header, UDP packet framing, constant-time auth lookup).
 
-import hmac
 import std.crypto as scrypto
 
 /// Fixed 56-byte lowercase ASCII hex SHA-224 password hash length.
@@ -133,15 +132,7 @@ pub fun TrojanHashPassword(password: String) -> Array[U8, 56] {
 
 /// Computes the canonical 56-byte lowercase ASCII hex SHA-224 Trojan hash of raw bytes.
 pub fun TrojanHashPasswordBytes(password: Slice[U8]) -> Array[U8, 56] {
-	let hexStr = hmac.Sha224Hex(SliceToList(password))
-	let hb = hexStr.Bytes()
-	var out: Array[U8, 56] = Array.Zero()
-	var i: I64 = 0
-	for i < TROJAN_HASH_LEN && i < hb.Len() {
-		out[i] = hb[i]
-		i += 1
-	}
-	out
+	Sha224Hex56(password)
 }
 
 /// Reports whether `b` is non-empty and every byte is a lowercase ASCII hex digit (`0-9`, `a-f`).

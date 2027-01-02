@@ -1,0 +1,344 @@
+//! C ABI FFI SDK for `breeze` (`@Export`, `@ReprC`, `@NoGC`).
+//!
+//! Exposes stateless zero-GC protocol codecs, memory allocation helpers built on
+//! `core.alloc.Allocator`, and thread-safe mutex-backed generational handles for
+//! `Router`, `ReplayCache`, and `Ss2022UdpCodec`.
+
+import core.alloc
+import core.ffi
+import core.mem
+import wire
+
+/// Semantic ABI version encoded as `(major << 16) | (minor << 8) | patch` (`1.0.0`).
+pub const BREEZE_ABI_VERSION: U32 = 0x00010000u32
+
+/// Status and error codes returned across the C ABI.
+pub const BREEZE_OK: I32 = 0
+pub const BREEZE_ERR_INVALID_ARG: I32 = -1
+pub const BREEZE_ERR_TRUNCATED: I32 = -2
+pub const BREEZE_ERR_BUFFER_TOO_SMALL: I32 = -3
+pub const BREEZE_ERR_INVALID_DATA: I32 = -4
+pub const BREEZE_ERR_CRYPTO: I32 = -5
+pub const BREEZE_ERR_INVALID_HANDLE: I32 = -6
+pub const BREEZE_ERR_CAPACITY: I32 = -7
+pub const BREEZE_ERR_INTERNAL: I32 = -8
+
+/// Protocol classification codes returned by `breeze_peek_protocol`.
+pub const BREEZE_PROTO_UNKNOWN: I32 = 0
+pub const BREEZE_PROTO_SOCKS5: I32 = 1
+pub const BREEZE_PROTO_HTTP: I32 = 2
+
+/// Address type constants matching RFC 1928 / SIP022 / Trojan.
+pub const BREEZE_ATYP_IPV4: U8 = 0x01u8
+pub const BREEZE_ATYP_DOMAIN: U8 = 0x03u8
+pub const BREEZE_ATYP_IPV6: U8 = 0x04u8
+
+/// SIP022 Shadowsocks 2022 cipher method identifiers.
+pub const BREEZE_SS2022_AES_128_GCM: I32 = 1
+pub const BREEZE_SS2022_AES_256_GCM: I32 = 2
+pub const BREEZE_SS2022_CHACHA20_POLY1305: I32 = 3
+
+/// SSRF check return values from `breeze_ssrf_check_ip`.
+pub const BREEZE_SSRF_ALLOWED: I32 = 0
+pub const BREEZE_SSRF_BLOCKED: I32 = 1
+
+/// Route action identifiers.
+pub const BREEZE_ACTION_DIRECT: I32 = 0
+pub const BREEZE_ACTION_PROXY: I32 = 1
+pub const BREEZE_ACTION_BLOCK: I32 = 2
+
+/// Transport network filter/query identifiers.
+pub const BREEZE_NET_ANY: I32 = 0
+pub const BREEZE_NET_TCP: I32 = 1
+pub const BREEZE_NET_UDP: I32 = 2
+
+/// Replay check return values from `breeze_replay_check_salt`.
+pub const BREEZE_REPLAY_DUPLICATE: I32 = 0
+pub const BREEZE_REPLAY_FRESH: I32 = 1
+
+const HANDLE_TAG_ROUTER: U64 = 0x52u64
+const HANDLE_TAG_REPLAY: U64 = 0x50u64
+const HANDLE_TAG_SS2022_UDP: U64 = 0x55u64
+const MAX_ALLOC_BYTES: I64 = 64 * 1024 * 1024
+const MAX_IP_STR_LEN: I64 = 64
+const MAX_DOMAIN_STR_LEN: I64 = 255
+const MAX_UDP_PKT_LEN: I64 = 65507
+
+// ---------------------------------------------------------------------------
+// Unmanaged Global Allocator (`core.alloc.Allocator` over runtime raw hooks)
+// ---------------------------------------------------------------------------
+
+// SAFETY: Extern runtime hook `lin_raw_alloc`; callers must pass `0 < bytes <= MAX_ALLOC_BYTES`.
+@Extern("lin_raw_alloc")
+unsafe fun rt_raw_alloc(bytes: I64) -> ?*ffi.CVoid
+
+// SAFETY: Extern runtime hook `lin_raw_free`; callers must pass only non-null pointers from `lin_raw_alloc` at most once.
+@Extern("lin_raw_free")
+unsafe fun rt_raw_free(ptr: *ffi.CVoid)
+
+/// Zero-GC unmanaged heap allocator implementing `core.alloc.Allocator`.
+pub struct RawGlobalAllocator {}
+
+def RawGlobalAllocator {
+	@NoGC
+	pub fun New() -> RawGlobalAllocator {
+		RawGlobalAllocator{}
+	}
+}
+
+def RawGlobalAllocator: alloc.Allocator {
+	// SAFETY: Implements `core.alloc.Allocator.Alloc`; validates `1 <= size <= MAX_ALLOC_BYTES` and power-of-two `align`.
+	@NoGC
+	pub unsafe fun Alloc(var self, size: I64, align: I64) -> ?*ffi.CVoid {
+		if size <= 0 || size > MAX_ALLOC_BYTES || !mem.IsPowerOfTwo(align) {
+			return .None
+		}
+		// SAFETY: `size` is validated in `1..=MAX_ALLOC_BYTES` and `align` is a positive power of two.
+		unsafe rt_raw_alloc(size)
+	}
+
+	// SAFETY: Implements `core.alloc.Allocator.Free`; caller must pass null or an unfreed pointer returned by `Alloc`.
+	@NoGC
+	pub unsafe fun Free(var self, ptr: *ffi.CVoid, size: I64, align: I64) {
+		_ = size
+		_ = align
+		if ptr as USize != 0 as USize {
+			// SAFETY: `ptr` is non-null and caller guarantees it came from `Alloc` and is not double-freed.
+			unsafe rt_raw_free(ptr)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// C ABI `@ReprC` Structures (`SEM042`-safe: primitives, raw pointers, fixed arrays)
+// ---------------------------------------------------------------------------
+
+/// Decoded zero-copy view of a SOCKS5/SS2022/Trojan `[ATYP][ADDR][PORT]` wire tuple.
+@ReprC
+pub struct BreezeAddrView {
+	pub atyp: U8
+	pub _pad0: U8
+	pub port: U16
+	pub addrLen: U32
+	pub addrOffset: I64
+	pub consumed: I64
+	pub addrPtr: *U8
+	pub ipBytes: Array[U8, 16]
+}
+
+/// Decoded zero-copy view of an RFC 1928 §7 SOCKS5 UDP datagram header.
+@ReprC
+pub struct BreezeUdpHeader {
+	pub addr: BreezeAddrView
+	pub headerLen: I64
+	pub payloadOffset: I64
+	pub payloadLen: I64
+	pub payloadPtr: *U8
+}
+
+/// Routing decision written by `breeze_router_match_domain` and `breeze_router_match_ip`.
+@ReprC
+pub struct BreezeRouteResult {
+	pub action: I32
+	pub ruleIndex: I32
+	pub tagBuf: *U8
+	pub tagCap: I64
+	pub tagLen: I64
+}
+
+/// Input parameters for `breeze_ss2022_udp_seal`.
+@ReprC
+pub struct BreezeUdpSealParams {
+	pub sessionId: U64
+	pub packetId: U64
+	pub clientSessionId: U64
+	pub timestamp: U64
+	pub targetWire: *U8
+	pub targetWireLen: I64
+	pub padding: *U8
+	pub paddingLen: I64
+	pub nonce24: *U8
+	pub nonce24Len: I64
+}
+
+/// Decoded metadata and caller output buffers for `breeze_ss2022_udp_open`.
+@ReprC
+pub struct BreezeUdpOpenOutput {
+	pub sessionId: U64
+	pub packetId: U64
+	pub clientSessionId: U64
+	pub timestamp: U64
+	pub paddingLen: U16
+	pub targetPort: U16
+	pub targetAtyp: U8
+	pub _pad0: U8
+	pub _pad1: U16
+	pub targetWireBuf: *U8
+	pub targetWireCap: I64
+	pub targetWireLen: I64
+	pub payloadBuf: *U8
+	pub payloadCap: I64
+	pub payloadLen: I64
+}
+
+// ---------------------------------------------------------------------------
+// ABI Version & Memory Allocation Exports (`@NoGC`)
+// ---------------------------------------------------------------------------
+
+@NoGC
+fun NullU8Ptr() -> *U8 {
+	// SAFETY: Constructing a typed null pointer (`0 as USize as *U8`) never dereferences memory.
+	unsafe 0 as USize as *U8
+}
+
+/// Returns the C ABI version constant (`BREEZE_ABI_VERSION`).
+@NoGC
+@Export("breeze_abi_version")
+pub fun BreezeAbiVersion() -> U32 {
+	BREEZE_ABI_VERSION
+}
+
+/// Allocates `size` zero-initialized unmanaged bytes via `core.alloc.Allocator`.
+/// Returns `NULL` if `size <= 0`, exceeds `MAX_ALLOC_BYTES`, or allocation fails.
+@NoGC
+@Export("breeze_alloc")
+pub fun BreezeAlloc(size: I64) -> *U8 {
+	if size <= 0 || size > MAX_ALLOC_BYTES {
+		return NullU8Ptr()
+	}
+	var a = RawGlobalAllocator.New()
+	// SAFETY: `size` is validated in `1..=MAX_ALLOC_BYTES` and alignment `8` is a positive power of two.
+	let allocated = unsafe a.Alloc(size, 8)
+	match allocated {
+		.Some(p) => {
+			// SAFETY: `p` is a non-null allocation returned by `a.Alloc` and `*U8` has 1-byte alignment.
+			unsafe p as *U8
+		}
+		.None => NullU8Ptr()
+	}
+}
+
+/// Releases unmanaged memory previously returned by `breeze_alloc`. Safe on `NULL`.
+@NoGC
+@Export("breeze_free")
+pub fun BreezeFree(ptr: *U8, size: I64) {
+	if ptr as USize == 0 as USize {
+		return
+	}
+	var a = RawGlobalAllocator.New()
+	// SAFETY: `ptr` is non-null above; caller guarantees it came from `breeze_alloc` and is freed at most once.
+	unsafe a.Free(ptr as *ffi.CVoid, size, 8)
+}
+
+// ---------------------------------------------------------------------------
+// Shared Raw Buffer, Wire Error, and Generational Handle Helpers
+// ---------------------------------------------------------------------------
+
+fun CopyRawToList(ptr: *U8, len: I64) -> List[U8] {
+	if len <= 0 || ptr as USize == 0 as USize {
+		return []
+	}
+	let out = List[U8].WithCapacity(len)
+	// SAFETY: `ptr` is non-null, `len > 0`, and callers guarantee `ptr[0..len]` is readable for the call duration.
+	unsafe {
+		var i: I64 = 0
+		for i < len {
+			out.Push(ptr[i])
+			i += 1
+		}
+	}
+	out
+}
+
+fun CopySliceToRaw(dst: *U8, src: Slice[U8]) {
+	let n = src.Len()
+	if n <= 0 || dst as USize == 0 as USize {
+		return
+	}
+	// SAFETY: `dst` is non-null, `n > 0`, and callers verify `dst` has writable capacity `>= n`.
+	unsafe {
+		var i: I64 = 0
+		for i < n {
+			dst[i] = src[i]
+			i += 1
+		}
+	}
+}
+
+fun CopyRawToString(ptr: *U8, len: I64) -> String {
+	if len <= 0 || ptr as USize == 0 as USize {
+		return ""
+	}
+	let list = CopyRawToList(ptr, len)
+	String.FromBytes(list.AsSlice())
+}
+
+fun MethodFromCode(code: I32) -> ?wire.Ss2022Method {
+	if code == BREEZE_SS2022_AES_128_GCM {
+		return .Some(.Aes128Gcm)
+	}
+	if code == BREEZE_SS2022_AES_256_GCM {
+		return .Some(.Aes256Gcm)
+	}
+	if code == BREEZE_SS2022_CHACHA20_POLY1305 {
+		return .Some(.ChaCha20Poly1305)
+	}
+	.None
+}
+
+fun MapWireError(err: wire.WireError) -> I32 {
+	match err.kind {
+		.Truncated => BREEZE_ERR_TRUNCATED
+		.Oversized => BREEZE_ERR_CAPACITY
+		.CapacityExceeded => BREEZE_ERR_CAPACITY
+		.CryptoFailed => BREEZE_ERR_CRYPTO
+		.InvalidKeyLength => BREEZE_ERR_INVALID_ARG
+		.InvalidNonceLength => BREEZE_ERR_INVALID_ARG
+		.UnsupportedMethod => BREEZE_ERR_INVALID_ARG
+		.NonceExhausted => BREEZE_ERR_CRYPTO
+		.UnknownUser => BREEZE_ERR_CRYPTO
+		_ => BREEZE_ERR_INVALID_DATA
+	}
+}
+
+fun EncodeHandle(tag: U64, gen: U32, idx: I64) -> U64 {
+	((tag & 0xFFu64) << 56u64) | (((gen as U64) & 0x00FFFFFFu64) << 32u64) | ((idx + 1) as U64)
+}
+
+fun NextHandleGen(cur: U32) -> U32 {
+	var next = cur + 1u32 & 0x00FFFFFFu32
+	if next == 0u32 {
+		next = 1u32
+	}
+	next
+}
+
+struct DecodedHandle {
+	pub valid: Bool
+	pub idx: I64
+	pub gen: U32
+}
+
+fun DecodeHandle(expectedTag: U64, raw: U64) -> DecodedHandle {
+	if raw == 0u64 {
+		return DecodedHandle{ valid: false; idx: -1; gen: 0u32 }
+	}
+	let tag = (raw >> 56u64) & 0xFFu64
+	if tag != expectedTag {
+		return DecodedHandle{ valid: false; idx: -1; gen: 0u32 }
+	}
+	let slotPlusOne = raw & 0xFFFFFFFFu64
+	if slotPlusOne == 0u64 {
+		return DecodedHandle{ valid: false; idx: -1; gen: 0u32 }
+	}
+	let gen = ((raw >> 32u64) & 0x00FFFFFFu64) as U32
+	if gen == 0u32 {
+		return DecodedHandle{ valid: false; idx: -1; gen: 0u32 }
+	}
+	DecodedHandle{ valid: true; idx: (slotPlusOne - 1u64) as I64; gen: gen }
+}
+
+/// Returns active opaque handle counts (used internally by unit & leak tests).
+pub fun ActiveHandleCount() -> I64 {
+	gRouterActive.Load() + gReplayActive.Load() + gSs2022UdpActive.Load()
+}

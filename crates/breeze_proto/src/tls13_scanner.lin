@@ -1,0 +1,268 @@
+//! Incremental inner TLS 1.3 record scanner strictly validating `supported_versions == 0x0304`.
+
+/// Exact TLS 1.3 record scanner constants.
+pub const TLS13_RECORD_HEADER_LEN: I64 = 5
+pub const TLS13_MAX_RECORD_PAYLOAD: I64 = 16640 // 16384 + 256
+pub const TLS13_REC_CHANGE_CIPHER_SPEC: U8 = 0x14u8
+pub const TLS13_REC_ALERT: U8 = 0x15u8
+pub const TLS13_REC_HANDSHAKE: U8 = 0x16u8
+pub const TLS13_REC_APPLICATION_DATA: U8 = 0x17u8
+pub const TLS13_HANDSHAKE_CLIENT: U8 = 0x01u8
+pub const TLS13_HANDSHAKE_SERVER: U8 = 0x02u8
+pub const TLS13_EXT_SUPPORTED_VER: U16 = 0x002bu16
+pub const TLS13_VERSION_WIRE: U16 = 0x0304u16
+
+pub const MAX_TLS13_INSPECT_RECORDS: I64 = 8
+pub const MAX_TLS13_HELLO_INSPECT: I64 = 8192
+
+/// Strictly parses a TLS Handshake record body and returns `true` ONLY for
+/// ClientHello (`0x01`) or ServerHello (`0x02`) carrying the `supported_versions` (`0x002b`)
+/// extension with TLS 1.3 (`0x0304`). Rejects TLS 1.2 downgrades and all other handshake types.
+pub fun ParseInnerHelloHasTLS13(hs: Slice[U8]) -> Bool {
+	if hs.Len() < 4 + 2 + 32 + 1 {
+		return false
+	}
+	let hsType = hs[0]
+	if hsType != TLS13_HANDSHAKE_CLIENT && hsType != TLS13_HANDSHAKE_SERVER {
+		return false
+	}
+	let msgLen = ((hs[1] as I64) << 16) | ((hs[2] as I64) << 8) | (hs[3] as I64)
+	let availBody = hs.Len() - 4
+	let bodyEnd = if availBody > msgLen {
+		4 + msgLen
+	} else {
+		hs.Len()
+	}
+	let body = hs[4..bodyEnd]
+	if body.Len() < 2 + 32 + 1 {
+		return false
+	}
+	var pos: I64 = 2 + 32 // legacy_version (2) + random (32)
+	let sidLen = body[pos] as I64
+	pos += 1
+	if body.Len() - pos < sidLen {
+		return false
+	}
+	pos += sidLen
+
+	if hsType == TLS13_HANDSHAKE_CLIENT {
+		if body.Len() - pos < 2 {
+			return false
+		}
+		let csLen = ReadU16BE(body, pos) as I64
+		pos += 2
+		if csLen == 0 || csLen % 2 != 0 || body.Len() - pos < csLen + 1 {
+			return false
+		}
+		pos += csLen
+		let compLen = body[pos] as I64
+		pos += 1
+		if compLen == 0 || body.Len() - pos < compLen {
+			return false
+		}
+		pos += compLen
+	} else {
+		if body.Len() - pos < 3 {
+			return false
+		}
+		pos += 3 // cipher_suite (2) + compression_method (1)
+	}
+
+	if body.Len() - pos < 2 {
+		return false
+	}
+	var extTotal = ReadU16BE(body, pos) as I64
+	pos += 2
+	if extTotal > body.Len() - pos {
+		extTotal = body.Len() - pos
+	}
+	let extEnd = pos + extTotal
+
+	for extEnd - pos >= 4 {
+		let extType = ReadU16BE(body, pos)
+		let extLen = ReadU16BE(body, pos + 2) as I64
+		pos += 4
+		if extLen > extEnd - pos {
+			return false
+		}
+		let extStart = pos
+		pos += extLen
+		if extType != TLS13_EXT_SUPPORTED_VER {
+			continue
+		}
+		if hsType == TLS13_HANDSHAKE_SERVER {
+			return extLen == 2 && ReadU16BE(body, extStart) == TLS13_VERSION_WIRE
+		}
+		if extLen < 3 {
+			return false
+		}
+		let listLen = body[extStart] as I64
+		if listLen < 2 || listLen % 2 != 0 || 1 + listLen > extLen {
+			return false
+		}
+		var j: I64 = 1
+		for j + 1 < 1 + listLen {
+			if ReadU16BE(body, extStart + j) == TLS13_VERSION_WIRE {
+				return true
+			}
+			j += 2
+		}
+		return false
+	}
+	false
+}
+
+/// Result returned by `TLS13RecordScanner.Feed`.
+pub struct TLS13ScanResult {
+	pub switchReady: Bool
+	pub splitAt: I64
+	pub isNotTLS: Bool
+}
+
+/// Incrementally parses inner TLS 1.3 record boundaries across arbitrarily fragmented writes
+/// and strictly verifies `supported_versions == 0x0304` before permitting Direct-Splice switchover.
+/// Non-TLS-1.3 traffic (TLS 1.2, HTTP, SSH, binary) fails closed with `isNotTLS == true`.
+pub struct TLS13RecordScanner {
+	hdr: Array[U8, 5]
+	hdrGot: I64
+	recType: U8
+	recRem: I64
+	recordsSeen: I64
+	sawTLS13: Bool
+	helloBuf: List[U8]
+	notTLS: Bool
+	switched: Bool
+}
+
+def TLS13RecordScanner {
+	pub fun New() -> TLS13RecordScanner {
+		TLS13RecordScanner{
+			hdr: Array.Zero()
+			hdrGot: 0
+			recType: 0u8
+			recRem: 0
+			recordsSeen: 0
+			sawTLS13: false
+			helloBuf: []
+			notTLS: false
+			switched: false
+		}
+	}
+
+	pub fun IsNotTLS(self) -> Bool {
+		self.notTLS
+	}
+
+	pub fun IsSwitched(self) -> Bool {
+		self.switched
+	}
+
+	pub fun SawTLS13(self) -> Bool {
+		self.sawTLS13
+	}
+
+	fun MarkNotTLS(var self) -> TLS13ScanResult {
+		if self.helloBuf.Len() > 0 {
+			ZeroizeList(self.helloBuf)
+			self.helloBuf = []
+		}
+		self.notTLS = true
+		TLS13ScanResult{ switchReady: false; splitAt: 0; isNotTLS: true }
+	}
+
+	/// Inspects `chunk` and reports whether a verified TLS 1.3 ApplicationData (`0x17 0x03 0x03`)
+	/// record boundary completed at `splitAt`. Bytes in `chunk[splitAt..]` flow raw without double encryption.
+	pub fun Feed(var self, chunk: Slice[U8]) -> TLS13ScanResult {
+		if self.switched || self.notTLS {
+			return TLS13ScanResult{ switchReady: false; splitAt: 0; isNotTLS: self.notTLS }
+		}
+		var i: I64 = 0
+		for i < chunk.Len() {
+			if self.recRem == 0 {
+				let b = chunk[i]
+				self.hdr[self.hdrGot] = b
+				self.hdrGot += 1
+				i += 1
+
+				if self.hdrGot == 1 {
+					if self.recordsSeen == 0 && b != TLS13_REC_HANDSHAKE {
+						return self.MarkNotTLS()
+					}
+					if b != TLS13_REC_HANDSHAKE && b != TLS13_REC_CHANGE_CIPHER_SPEC &&
+							b != TLS13_REC_APPLICATION_DATA {
+						return self.MarkNotTLS()
+					}
+				} else if self.hdrGot == 2 {
+					if b != 0x03u8 {
+						return self.MarkNotTLS()
+					}
+				} else if self.hdrGot == 3 {
+					if b < 0x01u8 || b > 0x04u8 {
+						return self.MarkNotTLS()
+					}
+					if self.hdr[0] == TLS13_REC_APPLICATION_DATA && b != 0x03u8 {
+						return self.MarkNotTLS()
+					}
+				} else if self.hdrGot == TLS13_RECORD_HEADER_LEN {
+					let recLen = (((self.hdr[3] as U16) << 8u16) | (self.hdr[4] as U16)) as I64
+					if recLen == 0 || recLen > TLS13_MAX_RECORD_PAYLOAD {
+						return self.MarkNotTLS()
+					}
+					self.recType = self.hdr[0]
+					self.recRem = recLen
+					self.hdrGot = 0
+					self.recordsSeen += 1
+				}
+				continue
+			}
+
+			let remainChunk = chunk.Len() - i
+			let take = if self.recRem < remainChunk {
+				self.recRem
+			} else {
+				remainChunk
+			}
+			let part = chunk[i..i + take]
+			i += take
+			self.recRem -= take
+
+			if self.recType == TLS13_REC_HANDSHAKE {
+				if self.helloBuf.Len() == 0 && self.recRem == 0 {
+					if !ParseInnerHelloHasTLS13(part) {
+						return self.MarkNotTLS()
+					}
+					self.sawTLS13 = true
+				} else {
+					let avail = MAX_TLS13_HELLO_INSPECT - self.helloBuf.Len()
+					if avail > 0 {
+						let copyN = if take < avail { take } else { avail }
+						self.helloBuf.AppendSlice(part[0..copyN])
+					}
+					if self.recRem == 0 {
+						let ok = ParseInnerHelloHasTLS13(self.helloBuf.AsSlice())
+						ZeroizeList(self.helloBuf)
+						self.helloBuf = []
+						if !ok {
+							return self.MarkNotTLS()
+						}
+						self.sawTLS13 = true
+					}
+				}
+			}
+
+			if self.recRem == 0 {
+				if self.recType == TLS13_REC_APPLICATION_DATA {
+					if self.sawTLS13 {
+						self.switched = true
+						return TLS13ScanResult{ switchReady: true; splitAt: i; isNotTLS: false }
+					}
+					return self.MarkNotTLS()
+				}
+				if self.recordsSeen >= MAX_TLS13_INSPECT_RECORDS {
+					return self.MarkNotTLS()
+				}
+			}
+		}
+		TLS13ScanResult{ switchReady: false; splitAt: 0; isNotTLS: false }
+	}
+}

@@ -1,0 +1,419 @@
+//! C ABI exports for thread-safe generational `Router` handles.
+
+import core.atomic
+import router
+import std.strings
+
+// ---------------------------------------------------------------------------
+// Stateful Handle: Router
+// ---------------------------------------------------------------------------
+
+struct RouterTable {
+	pub slots: List[?Mutex[router.Router]]
+	pub gens: List[U32]
+	pub free: List[I64]
+}
+
+let gRouterTable: Mutex[?^RouterTable] = Mutex[?^RouterTable].New(.None)
+let gRouterActive: atomic.I64 = atomic.I64.New(0)
+
+fun RouterInsert(r: router.Router) -> U64 {
+	let wrapped = Mutex[router.Router].New(r)
+	gRouterTable.With { optPtr =>
+		let tbl = match *optPtr {
+			.Some(t) => t
+			.None => {
+				let nt = box RouterTable{ slots: []; gens: []; free: [] }
+				*optPtr = .Some(nt)
+				nt
+			}
+		}
+		var idx: I64 = 0
+		var gen: U32 = 1u32
+		if !tbl.free.IsEmpty() {
+			idx = tbl.free[tbl.free.Len() - 1]
+			_ = tbl.free.Pop()
+			tbl.slots.Set(idx, .Some(wrapped))
+			gen = tbl.gens[idx]
+		} else {
+			idx = tbl.slots.Len()
+			if idx < 0 || idx >= 0x7FFFFFFF {
+				return 0u64
+			}
+			tbl.slots.Push(.Some(wrapped))
+			tbl.gens.Push(1u32)
+			gen = 1u32
+		}
+		_ = gRouterActive.FetchAdd(1)
+		EncodeHandle(HANDLE_TAG_ROUTER, gen, idx)
+	}
+}
+
+fun RouterLookup(handle: U64) -> ?Mutex[router.Router] {
+	let dec = DecodeHandle(HANDLE_TAG_ROUTER, handle)
+	if !dec.valid {
+		return .None
+	}
+	gRouterTable.With { optPtr =>
+		let tbl = match *optPtr {
+			.Some(t) => t
+			.None => return .None
+		}
+		if dec.idx < 0 || dec.idx >= tbl.slots.Len() || tbl.gens[dec.idx] != dec.gen {
+			return .None
+		}
+		tbl.slots[dec.idx]
+	}
+}
+
+fun RouterRemove(handle: U64) -> Bool {
+	let dec = DecodeHandle(HANDLE_TAG_ROUTER, handle)
+	if !dec.valid {
+		return false
+	}
+	gRouterTable.With { optPtr =>
+		let tbl = match *optPtr {
+			.Some(t) => t
+			.None => return false
+		}
+		if dec.idx < 0 || dec.idx >= tbl.slots.Len() || tbl.gens[dec.idx] != dec.gen {
+			return false
+		}
+		if let .Some(_) = tbl.slots[dec.idx] {
+			tbl.slots.Set(dec.idx, .None)
+			tbl.gens.Set(dec.idx, NextHandleGen(dec.gen))
+			tbl.free.Push(dec.idx)
+			_ = gRouterActive.FetchSub(1)
+			return true
+		}
+		false
+	}
+}
+
+fun ActionFromCode(code: I32) -> ?router.RouteAction {
+	if code == BREEZE_ACTION_DIRECT {
+		return .Some(.Direct)
+	}
+	if code == BREEZE_ACTION_PROXY {
+		return .Some(.Proxy("proxy"))
+	}
+	if code == BREEZE_ACTION_BLOCK {
+		return .Some(.Block)
+	}
+	.None
+}
+
+fun NetworkFromCode(code: I32) -> ?router.Network {
+	if code == BREEZE_NET_ANY {
+		return .Some(.Any)
+	}
+	if code == BREEZE_NET_TCP {
+		return .Some(.Tcp)
+	}
+	if code == BREEZE_NET_UDP {
+		return .Some(.Udp)
+	}
+	.None
+}
+
+fun ParseActionText(raw: String) -> ?router.RouteAction {
+	let trimmed = raw.Trim()
+	let upper = trimmed.ToAsciiUpper()
+	if upper == "DIRECT" {
+		return .Some(.Direct)
+	}
+	if upper == "BLOCK" || upper == "REJECT" {
+		return .Some(.Block)
+	}
+	if upper == "PROXY" {
+		return .Some(.Proxy("proxy"))
+	}
+	if upper.StartsWith("PROXY:") {
+		let tag = trimmed.Slice(6, trimmed.Len()).Trim()
+		if tag.Len() == 0 {
+			return .None
+		}
+		return .Some(.Proxy(tag))
+	}
+	.None
+}
+
+fun ParsePortRangeText(raw: String) -> ?router.PortRange {
+	let s = raw.Trim()
+	let parts = s.Split("-")
+	if parts.Len() == 1 {
+		let p = match I64.Parse(parts[0].Trim()) {
+			.Some(v) => v
+			.None => return .None
+		}
+		if p < 1 || p > 65535 {
+			return .None
+		}
+		return match router.PortRange.Single(p as U16) {
+			.Ok(pr) => .Some(pr)
+			.Err(_) => .None
+		}
+	}
+	if parts.Len() == 2 {
+		let a = match I64.Parse(parts[0].Trim()) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let b = match I64.Parse(parts[1].Trim()) {
+			.Some(v) => v
+			.None => return .None
+		}
+		if a < 1 || a > 65535 || b < 1 || b > 65535 || a > b {
+			return .None
+		}
+		return match router.PortRange.New(a as U16, b as U16) {
+			.Ok(pr) => .Some(pr)
+			.Err(_) => .None
+		}
+	}
+	.None
+}
+
+fun ApplyRuleLines(var r: router.Router, rulesText: String) -> Bool {
+	if rulesText.Len() == 0 {
+		return true
+	}
+	let lines = rulesText.Split("\n")
+	var i: I64 = 0
+	for i < lines.Len() {
+		let line = lines[i].Trim()
+		i += 1
+		if line.Len() == 0 || line.StartsWith("#") {
+			continue
+		}
+		let cols = line.Split(",")
+		if cols.Len() != 3 {
+			return false
+		}
+		let kind = cols[0].Trim().ToAsciiUpper()
+		let pattern = cols[1].Trim()
+		let act = match ParseActionText(cols[2]) {
+			.Some(a) => a
+			.None => return false
+		}
+		if kind == "DOMAIN" {
+			match r.AddDomainExact(pattern, act) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+		} else if kind == "DOMAIN-SUFFIX" {
+			match r.AddDomainSuffix(pattern, act) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+		} else if kind == "DOMAIN-KEYWORD" {
+			match r.AddDomainKeyword(pattern, act) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+		} else if kind == "IP-CIDR" || kind == "IP-CIDR6" {
+			match r.AddCidr(pattern, act) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+		} else if kind == "PORT" {
+			let pr = match ParsePortRangeText(pattern) {
+				.Some(v) => v
+				.None => return false
+			}
+			r.AddPortRule(pr, .Any, act)
+		} else if kind == "NETWORK" {
+			let netUpper = pattern.ToAsciiUpper()
+			if netUpper == "TCP" {
+				r.AddNetworkRule(.Tcp, act)
+			} else if netUpper == "UDP" {
+				r.AddNetworkRule(.Udp, act)
+			} else if netUpper == "ANY" {
+				r.AddNetworkRule(.Any, act)
+			} else {
+				return false
+			}
+		} else {
+			return false
+		}
+	}
+	true
+}
+
+fun WriteRouteDecision(dec: router.RouteDecision, out: *BreezeRouteResult) -> I32 {
+	if out as USize == 0 as USize {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	var actionCode: I32 = BREEZE_ACTION_DIRECT
+	var tag = ""
+	match dec.action {
+		.Direct => {
+			actionCode = BREEZE_ACTION_DIRECT
+		}
+		.Proxy(t) => {
+			actionCode = BREEZE_ACTION_PROXY
+			tag = t
+		}
+		.Block => {
+			actionCode = BREEZE_ACTION_BLOCK
+		}
+	}
+	let tagBytes = tag.Bytes()
+	let tagLen = tagBytes.Len()
+	// SAFETY: `out` is verified non-null and caller-aligned; `tagBuf` is written only when non-null with `tagCap >= tagLen`.
+	unsafe {
+		(*out).action = actionCode
+		(*out).ruleIndex = dec.ruleIndex as I32
+		(*out).tagLen = tagLen
+		let buf = (*out).tagBuf
+		let cap = (*out).tagCap
+		if buf as USize != 0 as USize && tagLen > 0 {
+			if cap < tagLen {
+				return BREEZE_ERR_BUFFER_TOO_SMALL
+			}
+			CopySliceToRaw(buf, tagBytes)
+		}
+	}
+	BREEZE_OK
+}
+
+fun RouterNewImpl(rulesUtf8: *U8, rulesLen: I64, defAct: router.RouteAction, enableSsrf: I32, allowLan: I32) -> U64 {
+	var r = router.Router.New(defAct)
+	if enableSsrf != 0 {
+		r.SetSsrfGuard(router.SsrfGuard.New(allowLan != 0))
+	}
+	if rulesLen > 0 {
+		let text = CopyRawToString(rulesUtf8, rulesLen)
+		if !ApplyRuleLines(var r, text) {
+			return 0u64
+		}
+	}
+	RouterInsert(r)
+}
+
+/// Creates a new opaque `Router` handle from newline-delimited `KIND,PATTERN,ACTION` rules.
+/// Returns `0` on invalid arguments or malformed rules.
+@Export("breeze_router_new")
+pub fun BreezeRouterNew(rulesUtf8: *U8, rulesLen: I64, defaultAction: I32, enableSsrf: I32, allowLan: I32) -> U64 {
+	if rulesLen < 0 || (rulesLen > 0 && rulesUtf8 as USize == 0 as USize) {
+		return 0u64
+	}
+	let defAct = match ActionFromCode(defaultAction) {
+		.Some(a) => a
+		.None => return 0u64
+	}
+	let res = recover {
+		RouterNewImpl(rulesUtf8, rulesLen, defAct, enableSsrf, allowLan)
+	}
+	match res {
+		.Ok(h) => h
+		.Err(_) => 0u64
+	}
+}
+
+fun RouterMatchDomainImpl(
+	handle: U64,
+	domainUtf8: *U8,
+	domainLen: I64,
+	port: U16,
+	net: router.Network,
+	out: *BreezeRouteResult,
+) -> I32 {
+	let mu = match RouterLookup(handle) {
+		.Some(m) => m
+		.None => return BREEZE_ERR_INVALID_HANDLE
+	}
+	let domStr = CopyRawToString(domainUtf8, domainLen)
+	let decRes = mu.With(r => (*r).RouteTarget(.Some(domStr), .None, port, net))
+	match decRes {
+		.Ok(dec) => WriteRouteDecision(dec, out)
+		.Err(_) => BREEZE_ERR_INVALID_DATA
+	}
+}
+
+/// Routes a UTF-8 domain name with `port` and `network` against `handle`, writing `out`.
+@Export("breeze_router_match_domain")
+pub fun BreezeRouterMatchDomain(
+	handle: U64,
+	domainUtf8: *U8,
+	domainLen: I64,
+	port: U16,
+	network: I32,
+	out: *BreezeRouteResult,
+) -> I32 {
+	if out as USize == 0 as USize || domainUtf8 as USize == 0 as USize || domainLen <= 0 ||
+			domainLen > MAX_DOMAIN_STR_LEN {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	let net = match NetworkFromCode(network) {
+		.Some(n) => n
+		.None => return BREEZE_ERR_INVALID_ARG
+	}
+	let res = recover {
+		RouterMatchDomainImpl(handle, domainUtf8, domainLen, port, net, out)
+	}
+	match res {
+		.Ok(v) => v
+		.Err(_) => BREEZE_ERR_INTERNAL
+	}
+}
+
+fun RouterMatchIpImpl(
+	handle: U64,
+	ipUtf8: *U8,
+	ipLen: I64,
+	port: U16,
+	net: router.Network,
+	out: *BreezeRouteResult,
+) -> I32 {
+	let mu = match RouterLookup(handle) {
+		.Some(m) => m
+		.None => return BREEZE_ERR_INVALID_HANDLE
+	}
+	let ipStr = CopyRawToString(ipUtf8, ipLen)
+	let decRes = mu.With(r => (*r).RouteTarget(.None, .Some(ipStr), port, net))
+	match decRes {
+		.Ok(dec) => WriteRouteDecision(dec, out)
+		.Err(_) => BREEZE_ERR_INVALID_DATA
+	}
+}
+
+/// Routes a UTF-8 IPv4/IPv6 literal with `port` and `network` against `handle`, writing `out`.
+@Export("breeze_router_match_ip")
+pub fun BreezeRouterMatchIp(
+	handle: U64,
+	ipUtf8: *U8,
+	ipLen: I64,
+	port: U16,
+	network: I32,
+	out: *BreezeRouteResult,
+) -> I32 {
+	if out as USize == 0 as USize || ipUtf8 as USize == 0 as USize || ipLen <= 0 || ipLen > MAX_IP_STR_LEN {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	let net = match NetworkFromCode(network) {
+		.Some(n) => n
+		.None => return BREEZE_ERR_INVALID_ARG
+	}
+	let res = recover { RouterMatchIpImpl(handle, ipUtf8, ipLen, port, net, out) }
+	match res {
+		.Ok(v) => v
+		.Err(_) => BREEZE_ERR_INTERNAL
+	}
+}
+
+/// Deterministically releases a `Router` handle (double-free safe).
+@Export("breeze_router_free")
+pub fun BreezeRouterFree(handle: U64) -> I32 {
+	let res = recover {
+		if RouterRemove(handle) {
+			BREEZE_OK
+		} else {
+			BREEZE_ERR_INVALID_HANDLE
+		}
+	}
+	match res {
+		.Ok(v) => v
+		.Err(_) => BREEZE_ERR_INTERNAL
+	}
+}

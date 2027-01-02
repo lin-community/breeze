@@ -1,0 +1,159 @@
+//! 5-label HKDF-SHA256 1-RTT session key schedule and isolated 0-RTT early-data key derivation.
+
+import std.crypto
+
+/// Holds the 5 domain-separated HKDF-SHA256 derived session secrets.
+pub struct SessionKeys {
+	pub hsKey: Array[U8, 32]
+	pub c2sKey: Array[U8, 32]
+	pub s2cKey: Array[U8, 32]
+	pub c2sBaseIV: Array[U8, 12]
+	pub s2cBaseIV: Array[U8, 12]
+	pub resumePSK: Array[U8, 32]
+}
+
+def SessionKeys {
+	pub fun Zero(var self) {
+		ZeroizeArr32(var self.hsKey)
+		ZeroizeArr32(var self.c2sKey)
+		ZeroizeArr32(var self.s2cKey)
+		ZeroizeArr12(var self.c2sBaseIV)
+		ZeroizeArr12(var self.s2cBaseIV)
+		ZeroizeArr32(var self.resumePSK)
+	}
+}
+
+fun ExpandLabel(prk: Slice[U8], label: String, ctxBytes: Slice[U8], outLen: I64) -> List[U8] ! ProtoError {
+	let info = List[U8].WithCapacity(label.Len() + ctxBytes.Len())
+	AppendStringBytes(info, label)
+	info.AppendSlice(ctxBytes)
+	let out = match crypto.HkdfExpandSha256(prk, info.AsSlice(), outLen) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(info)
+			return .Err(ProtoError.New(.CryptoFailure, "breeze-mux: hkdf expand ${label}: ${e.ToString()}"))
+		}
+	}
+	ZeroizeList(info)
+	.Ok(out)
+}
+
+/// Runs the exact 5-label HKDF-SHA256 key schedule and scrubs intermediates.
+pub fun DeriveSessionKeys(
+	x25519SS: Array[U8, 32],
+	mlkemSS: Array[U8, 32],
+	nodePSK: Array[U8, 32],
+	clientNonce: Array[U8, 16],
+	serverNonce: Array[U8, 16],
+	transcriptHash: Array[U8, 32],
+) -> SessionKeys ! ProtoError {
+	let ikm = List[U8].WithCapacity(X25519_SHARED_LEN + MLKEM768_SHARED_LEN + NODE_PSK_LEN)
+	ikm.AppendSlice(x25519SS.AsSlice())
+	ikm.AppendSlice(mlkemSS.AsSlice())
+	ikm.AppendSlice(nodePSK.AsSlice())
+
+	let saltIn = List[U8].WithCapacity(LABEL_SALT_PREFIX.Len() + CLIENT_NONCE_LEN + SERVER_NONCE_LEN)
+	AppendStringBytes(saltIn, LABEL_SALT_PREFIX)
+	saltIn.AppendSlice(clientNonce.AsSlice())
+	saltIn.AppendSlice(serverNonce.AsSlice())
+	var salt = crypto.Sha256(saltIn.AsSlice())
+	ZeroizeList(saltIn)
+
+	var prk = crypto.HkdfExtractSha256(salt.AsSlice(), ikm.AsSlice())
+	ZeroizeList(ikm)
+	ZeroizeArr32(var salt)
+
+	let hsBuf = match ExpandLabel(prk.AsSlice(), LABEL_HS_KEY, transcriptHash.AsSlice(), AEAD_KEY_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeArr32(var prk)
+			return .Err(e)
+		}
+	}
+	let c2sBuf = match ExpandLabel(prk.AsSlice(), LABEL_C2S_KEY, transcriptHash.AsSlice(), AEAD_KEY_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(hsBuf)
+			ZeroizeArr32(var prk)
+			return .Err(e)
+		}
+	}
+	let s2cBuf = match ExpandLabel(prk.AsSlice(), LABEL_S2C_KEY, transcriptHash.AsSlice(), AEAD_KEY_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(hsBuf)
+			ZeroizeList(c2sBuf)
+			ZeroizeArr32(var prk)
+			return .Err(e)
+		}
+	}
+	let ivBuf = match ExpandLabel(prk.AsSlice(), LABEL_BASE_IV, transcriptHash.AsSlice(), 2 * AEAD_NONCE_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(hsBuf)
+			ZeroizeList(c2sBuf)
+			ZeroizeList(s2cBuf)
+			ZeroizeArr32(var prk)
+			return .Err(e)
+		}
+	}
+	let resumeBuf = match ExpandLabel(prk.AsSlice(), LABEL_RESUME_PSK, transcriptHash.AsSlice(), AEAD_KEY_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(hsBuf)
+			ZeroizeList(c2sBuf)
+			ZeroizeList(s2cBuf)
+			ZeroizeList(ivBuf)
+			ZeroizeArr32(var prk)
+			return .Err(e)
+		}
+	}
+	ZeroizeArr32(var prk)
+
+	let keys = SessionKeys{
+		hsKey: SliceToArr32(hsBuf.AsSlice(), 0)
+		c2sKey: SliceToArr32(c2sBuf.AsSlice(), 0)
+		s2cKey: SliceToArr32(s2cBuf.AsSlice(), 0)
+		c2sBaseIV: SliceToArr12(ivBuf.AsSlice(), 0)
+		s2cBaseIV: SliceToArr12(ivBuf.AsSlice(), AEAD_NONCE_LEN)
+		resumePSK: SliceToArr32(resumeBuf.AsSlice(), 0)
+	}
+	ZeroizeList(hsBuf)
+	ZeroizeList(c2sBuf)
+	ZeroizeList(s2cBuf)
+	ZeroizeList(ivBuf)
+	ZeroizeList(resumeBuf)
+	.Ok(keys)
+}
+
+/// Isolated 0-RTT early-data keys (`KeyEpoch = 0x0000`).
+pub struct EarlyKeys {
+	pub c2sKey: Array[U8, 32]
+	pub baseIV: Array[U8, 12]
+}
+
+def EarlyKeys {
+	pub fun Zero(var self) {
+		ZeroizeArr32(var self.c2sKey)
+		ZeroizeArr12(var self.baseIV)
+	}
+}
+
+/// Derives isolated 0-RTT client->server early-data keys from `resumePSK` and `clientNonce`.
+pub fun DeriveEarlyKeys(resumePSK: Array[U8, 32], clientNonce: Array[U8, 16]) -> EarlyKeys ! ProtoError {
+	let keyBuf = try ExpandLabel(resumePSK.AsSlice(), LABEL_EARLY_C2S_KEY, clientNonce.AsSlice(), AEAD_KEY_LEN)
+	let ivBuf = match ExpandLabel(resumePSK.AsSlice(), LABEL_EARLY_BASE_IV, clientNonce.AsSlice(), AEAD_NONCE_LEN) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeList(keyBuf)
+			return .Err(e)
+		}
+	}
+	let ek = EarlyKeys{
+		c2sKey: SliceToArr32(keyBuf.AsSlice(), 0)
+		baseIV: SliceToArr12(ivBuf.AsSlice(), 0)
+	}
+	ZeroizeList(keyBuf)
+	ZeroizeList(ivBuf)
+	.Ok(ek)
+}

@@ -1,0 +1,249 @@
+//! Per-stream and session-level send/receive window accounting and FIN/RST transitions
+//! for `MuxFlowController`.
+
+def MuxFlowController {
+	/// Reserves up to `want` bytes against BOTH per-stream and session-level send windows.
+	/// Returns `0` when flow-controlled (caller waits for `WINDOW_UPDATE`).
+	pub fun ReserveSendWindow(self, streamID: U32, want: I64) -> I64 ! ProtoError {
+		if want <= 0 {
+			return .Ok(0)
+		}
+		self.mu.With { st =>
+			if st.closed {
+				return .Err(ProtoError.New(.Closed, "breeze-mux: mux session closed"))
+			}
+			let s = match st.streams.Get(streamID) {
+				.Some(v) => v
+				.None => return .Err(ProtoError.New(.Closed, "breeze-mux: unknown or closed stream"))
+			}
+			if s.closed || s.localFIN {
+				return .Err(ProtoError.New(.Closed, "breeze-mux: stream closed for writing"))
+			}
+			if s.sendWindow <= 0 || st.tunnelSendWin <= 0 {
+				return .Ok(0)
+			}
+			var grant = want
+			if s.sendWindow < grant {
+				grant = s.sendWindow
+			}
+			if st.tunnelSendWin < grant {
+				grant = st.tunnelSendWin
+			}
+			var updated = s
+			updated.sendWindow -= grant
+			st.streams.Set(streamID, updated)
+			st.tunnelSendWin -= grant
+			.Ok(grant)
+		}
+	}
+
+	/// Refunds previously reserved send-window credit (e.g., on failed write).
+	pub fun RefundSendWindow(self, streamID: U32, n: I64) {
+		if n <= 0 {
+			return
+		}
+		self.mu.With { st =>
+			match st.streams.Get(streamID) {
+				.Some(s) => {
+					var updated = s
+					updated.sendWindow += n
+					st.streams.Set(streamID, updated)
+				}
+				.None => {}
+			}
+			st.tunnelSendWin += n
+			.()
+		}
+	}
+
+	/// Applies a peer `0x05 WINDOW_UPDATE` (`streamID == 0` for tunnel, `> 0` for stream),
+	/// strictly rejecting zero delta or `> 2^31 - 1` overflow.
+	pub fun ApplyWindowUpdate(self, streamID: U32, delta: U32) -> Unit ! ProtoError {
+		if delta == 0u32 {
+			return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: zero WINDOW_UPDATE delta"))
+		}
+		let deltaI64 = delta as I64
+		self.mu.With { st =>
+			if streamID == 0u32 {
+				let next = st.tunnelSendWin + deltaI64
+				if next > MAX_FLOW_CONTROL_WINDOW {
+					return .Err(ProtoError.New(.FlowControlOverflow, "breeze-mux: tunnel send window overflow"))
+				}
+				st.tunnelSendWin = next
+				return .Ok(.())
+			}
+			match st.streams.Get(streamID) {
+				.Some(s) => {
+					let next = s.sendWindow + deltaI64
+					if next > MAX_FLOW_CONTROL_WINDOW {
+						return .Err(ProtoError.New(.FlowControlOverflow, "breeze-mux: stream send window overflow"))
+					}
+					var updated = s
+					updated.sendWindow = next
+					st.streams.Set(streamID, updated)
+					.Ok(.())
+				}
+				.None => .Ok(.())
+			}
+		}
+	}
+
+	/// Accounts for received `0x02 DATA` payload bytes on `streamID`, enforcing `maxBuf`.
+	pub fun OnDataReceived(self, streamID: U32, dataLen: I64, finInline: Bool) -> Unit ! ProtoError {
+		if dataLen < 0 {
+			return .Err(ProtoError.New(.InvalidFrame, "breeze-mux: negative DATA length"))
+		}
+		self.mu.With { st =>
+			let s = match st.streams.Get(streamID) {
+				.Some(v) => v
+				.None => return .Ok(.())
+			}
+			if s.closed || s.remoteFIN {
+				return .Ok(.())
+			}
+			if s.recvBuffered + dataLen > s.maxBuf {
+				return .Err(ProtoError.New(.FrameTooLarge, "breeze-mux: stream receive buffer overflow"))
+			}
+			var updated = s
+			updated.recvBuffered += dataLen
+			if finInline {
+				updated.remoteFIN = true
+			}
+			if updated.localFIN && updated.remoteFIN && updated.recvBuffered == 0 {
+				_ = st.streams.Delete(streamID)
+			} else {
+				st.streams.Set(streamID, updated)
+			}
+			.Ok(.())
+		}
+	}
+
+	/// Marks `n` received bytes as consumed by the application, emitting quarter-window
+	/// `WINDOW_UPDATE` credits for the stream and/or tunnel when thresholds are crossed.
+	pub fun ConsumeData(self, streamID: U32, n: I64) -> FlowCredits {
+		if n <= 0 {
+			return FlowCredits{ streamDelta: 0u32; tunnelDelta: 0u32 }
+		}
+		self.mu.With { st =>
+			var streamDelta: U32 = 0u32
+			var tunnelDelta: U32 = 0u32
+			let streamThresh: U32 = if st.streamWinInit / 4u32 > 0u32 {
+				st.streamWinInit / 4u32
+			} else {
+				1u32
+			}
+			let tunnelThresh: I64 = if st.tunnelWinInit as I64 / 4 > 0 {
+				st.tunnelWinInit as I64 / 4
+			} else {
+				1
+			}
+			match st.streams.Get(streamID) {
+				.Some(s) => {
+					var updated = s
+					let taken = if n > updated.recvBuffered {
+						updated.recvBuffered
+					} else {
+						n
+					}
+					updated.recvBuffered -= taken
+					updated.consumedSince += taken as U32
+					if updated.consumedSince >= streamThresh && !updated.remoteFIN && !updated.closed {
+						streamDelta = updated.consumedSince
+						updated.consumedSince = 0u32
+					}
+					if updated.localFIN && updated.remoteFIN && updated.recvBuffered == 0 {
+						_ = st.streams.Delete(streamID)
+					} else {
+						st.streams.Set(streamID, updated)
+					}
+				}
+				.None => {}
+			}
+			if !st.closed {
+				st.tunnelConsumed += n
+				if st.tunnelConsumed >= tunnelThresh {
+					let step = if st.tunnelConsumed > MAX_FLOW_CONTROL_WINDOW {
+						MAX_FLOW_CONTROL_WINDOW
+					} else {
+						st.tunnelConsumed
+					}
+					tunnelDelta = step as U32
+					st.tunnelConsumed -= step
+				}
+			}
+			FlowCredits{ streamDelta: streamDelta; tunnelDelta: tunnelDelta }
+		}
+	}
+
+	/// Marks local write half-close (`0x03 FIN` sent).
+	pub fun CloseStreamWrite(self, streamID: U32) {
+		self.mu.With { st =>
+			match st.streams.Get(streamID) {
+				.Some(s) => {
+					var updated = s
+					updated.localFIN = true
+					if updated.remoteFIN && updated.recvBuffered == 0 {
+						_ = st.streams.Delete(streamID)
+					} else {
+						st.streams.Set(streamID, updated)
+					}
+				}
+				.None => {}
+			}
+			.()
+		}
+	}
+
+	/// Marks remote write half-close (`0x03 FIN` received).
+	pub fun OnRemoteFIN(self, streamID: U32) {
+		self.mu.With { st =>
+			match st.streams.Get(streamID) {
+				.Some(s) => {
+					var updated = s
+					updated.remoteFIN = true
+					if updated.localFIN && updated.recvBuffered == 0 {
+						_ = st.streams.Delete(streamID)
+					} else {
+						st.streams.Set(streamID, updated)
+					}
+				}
+				.None => {}
+			}
+			.()
+		}
+	}
+
+	/// Aborts a stream on `0x04 RST`, crediting any unread bytes back to tunnel flow control.
+	pub fun OnResetStream(self, streamID: U32, code: U8) -> U32 {
+		self.mu.With { st =>
+			var unread: I64 = 0
+			match st.streams.Get(streamID) {
+				.Some(s) => {
+					unread = s.recvBuffered
+					_ = st.streams.Delete(streamID)
+				}
+				.None => {}
+			}
+			_ = code
+			if unread <= 0 || st.closed {
+				return 0u32
+			}
+			let tunnelThresh: I64 = if st.tunnelWinInit as I64 / 4 > 0 {
+				st.tunnelWinInit as I64 / 4
+			} else {
+				1
+			}
+			st.tunnelConsumed += unread
+			if st.tunnelConsumed >= tunnelThresh {
+				let step = if st.tunnelConsumed > MAX_FLOW_CONTROL_WINDOW {
+					MAX_FLOW_CONTROL_WINDOW
+				} else {
+					st.tunnelConsumed
+				}
+				st.tunnelConsumed -= step
+				return step as U32
+			}
+			0u32
+		}
+	}
+}

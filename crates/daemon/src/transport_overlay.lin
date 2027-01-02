@@ -1,0 +1,241 @@
+// WebSocket reader, custom transport adapters, and TLS client/server config builders.
+
+import grpc
+import smux
+import std.fs
+import std.io
+import tls
+import ws
+
+struct WsReadHalf {
+	conn: ws.Conn
+	buf: List[U8]
+	off: I64
+	eof: Bool
+}
+
+fun WsReadHalfRead(st: ^WsReadHalf, dst: List[U8], max: I64) -> I64 ! io.IoError {
+	for (*st).off >= (*st).buf.Len() {
+		if (*st).eof {
+			return .Ok(0)
+		}
+		var c = (*st).conn
+		let evRes = c.ReadEvent()
+		(*st).conn = c
+		match evRes {
+			.Ok(.Binary(b)) => {
+				if b.Len() == 0 {
+					continue
+				}
+				if b.Len() <= max {
+					dst.AppendSlice(b.AsSlice())
+					return .Ok(b.Len())
+				}
+				(*st).buf = b
+				(*st).off = 0
+				break
+			}
+			.Ok(.Text(s)) => {
+				if s.Len() == 0 {
+					continue
+				}
+				let sb = s.Bytes()
+				if sb.Len() <= max {
+					dst.AppendSlice(sb)
+					return .Ok(sb.Len())
+				}
+				(*st).buf.Clear()
+				(*st).buf.AppendSlice(sb)
+				(*st).off = 0
+				break
+			}
+			.Ok(.Ping(_)) => continue
+			.Ok(.Pong(_)) => continue
+			.Ok(.Close(_, _)) => {
+				(*st).eof = true
+				return .Ok(0)
+			}
+			.Err(e) => {
+				if e.kind == .Closed {
+					(*st).eof = true
+					return .Ok(0)
+				}
+				if e.kind == .Timeout {
+					return .Err(io.IoError.New(.TimedOut, e.ToString()))
+				}
+				return .Err(io.IoError.New(.Other, e.ToString()))
+			}
+		}
+	}
+	let avail = (*st).buf.Len() - (*st).off
+	let take = if max < avail { max } else { avail }
+	dst.AppendSlice((*st).buf.AsSlice()[(*st).off..(*st).off + take])
+	(*st).off += take
+	if (*st).off >= (*st).buf.Len() {
+		(*st).buf = ResetScratchBuf((*st).buf, STREAM_SCRATCH_MAX_RETAIN_CAP)
+		(*st).off = 0
+	}
+	.Ok(take)
+}
+
+/// Wraps any `RelayStream` as a `ws@0.5.1` `WsCustomTransport`.
+pub fun WrapRelayStreamAsWsCustom(s: RelayStream) -> ws.WsCustomTransport {
+	ws.WsCustomTransport{
+		readInto: (buf: List[U8], max: I64) => s.Read(buf, max)
+		writeAll: (data: Slice[U8]) => s.WriteAll(data)
+		setReadTimeoutMs: (ms: I64) => s.SetReadTimeoutMs(ms)
+		close: () => s.Close()
+	}
+}
+
+/// Wraps any `RelayStream` as a `grpc@0.2.2` `H2CustomTransport`.
+pub fun WrapRelayStreamAsH2Custom(s: RelayStream, alpn: String) -> grpc.H2CustomTransport {
+	let effAlpn = if alpn.Len() > 0 { alpn } else { s.Alpn() }
+	grpc.H2CustomTransport{
+		readInto: (buf: List[U8], max: I64) => s.Read(buf, max)
+		writeAll: (data: Slice[U8]) => s.WriteAll(data)
+		setReadTimeoutMs: (ms: I64) => s.SetReadTimeoutMs(ms)
+		setWriteTimeoutMs: (ms: I64) => s.SetWriteTimeoutMs(ms)
+		negotiatedAlpn: () => effAlpn
+		close: () => s.Close()
+	}
+}
+
+/// Wraps any `RelayStream` as a `smux@0.1.0` `SmuxCustomTransport`.
+pub fun WrapRelayStreamAsSmuxCustom(s: RelayStream) -> smux.SmuxCustomTransport {
+	smux.SmuxCustomTransport{
+		readInto: (buf: List[U8], max: I64) => s.Read(buf, max)
+		writeAll: (data: Slice[U8]) => s.WriteAll(data)
+		setReadTimeoutMs: (ms: I64) => s.SetReadTimeoutMs(ms)
+		setWriteTimeoutMs: (ms: I64) => s.SetWriteTimeoutMs(ms)
+		close: () => s.Close()
+	}
+}
+
+/// Builds a `tls@0.4.0` `TlsClientConfig` from `TlsOutboundConfig` (including `ClientHelloProfile`).
+pub fun BuildTlsClientConfig(
+	cfg: TlsOutboundConfig,
+	defaultSni: String,
+	timeoutMs: I64,
+) -> tls.TlsClientConfig ! String {
+	var tcfg = tls.TlsClientConfig.Default()
+	tcfg.serverName = if cfg.serverName.Len() > 0 {
+		cfg.serverName
+	} else {
+		defaultSni
+	}
+	tcfg.insecureSkipVerify = cfg.insecureSkipVerify
+	tcfg.enablePostQuantum = cfg.enablePq
+	tcfg.readTimeoutMs = timeoutMs
+	tcfg.writeTimeoutMs = timeoutMs
+	if cfg.alpn.Len() > 0 {
+		tcfg.alpnProtocols = cfg.alpn
+	}
+
+	if cfg.caPem.Len() > 0 {
+		try tcfg.AddRootCaPem(cfg.caPem)
+	}
+	if cfg.caPath.Len() > 0 {
+		let pem = match fs.ReadText(cfg.caPath) {
+			.Ok(s) => s
+			.Err(e) => return .Err("tls: failed to read ca_path: " + e.ToString())
+		}
+		try tcfg.AddRootCaPem(pem)
+	}
+
+	if cfg.clientHelloProfile.enabled {
+		let pc = cfg.clientHelloProfile
+		var sidBytes: List[U8] = []
+		if pc.sessionIdHex.Len() > 0 {
+			sidBytes = match DecodeHexBytes(pc.sessionIdHex) {
+				.Ok(b) => b
+				.Err(e) => return .Err("tls: invalid client_hello_profile.session_id_hex: " + e.ToString())
+			}
+		}
+		let prof = tls.ClientHelloProfile{
+			extensionOrder: pc.extensionOrder
+			grease: pc.grease
+			sessionId: sidBytes
+			alpnProtocols: pc.alpn
+		}
+		tcfg.clientHelloProfile = .Some(prof)
+	}
+	.Ok(tcfg)
+}
+
+/// Builds a `tls@0.5.1` `TlsServerConfig` from `TlsInboundConfig` (Ed25519/ECDSA-P256 PEM or self-signed Ed25519).
+pub fun BuildTlsServerConfig(cfg: TlsInboundConfig, timeoutMs: I64) -> tls.TlsServerConfig ! String {
+	var srvCfg = if cfg.certPem.Len() > 0 && cfg.keyPem.Len() > 0 {
+		try tls.TlsServerConfig.FromPem(cfg.certPem, cfg.keyPem)
+	} else if cfg.certPath.Len() > 0 && cfg.keyPath.Len() > 0 {
+		let cPem = match fs.ReadText(cfg.certPath) {
+			.Ok(s) => s
+			.Err(e) => return .Err("tls: failed to read cert_path: " + e.ToString())
+		}
+		let kPem = match fs.ReadText(cfg.keyPath) {
+			.Ok(s) => s
+			.Err(e) => return .Err("tls: failed to read key_path: " + e.ToString())
+		}
+		try tls.TlsServerConfig.FromPem(cPem, kPem)
+	} else {
+		let cn = if cfg.selfSignedCn.Len() > 0 {
+			cfg.selfSignedCn
+		} else {
+			"localhost"
+		}
+		try tls.TlsServerConfig.SelfSignedEd25519(cn, [cn, "localhost"], ["127.0.0.1"])
+	}
+
+	if cfg.alpn.Len() > 0 {
+		srvCfg.alpnProtocols = cfg.alpn
+	}
+	srvCfg.enablePostQuantum = cfg.enablePq
+	srvCfg.readTimeoutMs = timeoutMs
+	srvCfg.writeTimeoutMs = timeoutMs
+	.Ok(srvCfg)
+}
+
+/// Result of accepting an inbound TLS 1.3 connection with optional `.Fallback` inspection.
+pub enum TlsServerAcceptResult {
+	Accepted(RelayStream)
+	Fallback(List[U8], net.TcpStream)
+}
+
+/// Accepts a TLS 1.3 inbound connection using `tls@0.4.0` (`AcceptWithInspector` when fallback rules are set),
+/// promoting accepted connections via `TakeRawHandoff()` into a full-duplex `RelayStream`.
+pub fun AcceptTlsInbound(
+	tcp: net.TcpStream,
+	cfg: TlsInboundConfig,
+	srvCfg: tls.TlsServerConfig,
+) -> TlsServerAcceptResult ! String {
+	if cfg.fallbackAddr.Len() > 0 && cfg.fallbackSniAllow.Len() > 0 {
+		let allowList = cfg.fallbackSniAllow
+		let inspector: tls.ClientHelloInspector = (ch, rawWire, fbTcp) => {
+			if StringListContainsIgnoreCase(allowList, ch.sniHost) {
+				return .Accept
+			}
+			.Fallback(rawWire, fbTcp)
+		}
+		match tls.TlsServer.AcceptWithInspector(tcp, srvCfg, .Some(inspector)) {
+			.Ok(.Accepted(ts)) => {
+				var tsMut = ts
+				match RelayStream.FromCommunityTls(var tsMut) {
+					.Ok(rs) => .Ok(.Accepted(rs))
+					.Err(e) => .Err(e.ToString())
+				}
+			}
+			.Ok(.Fallback(rawWire, fbTcp)) => .Ok(.Fallback(rawWire, fbTcp))
+			.Err(e) => .Err(e)
+		}
+	} else {
+		let ts = try tls.TlsServer.Accept(tcp, srvCfg)
+		var tsMut = ts
+		match RelayStream.FromCommunityTls(var tsMut) {
+			.Ok(rs) => .Ok(.Accepted(rs))
+			.Err(e) => .Err(e.ToString())
+		}
+	}
+}
+
+/// Establishes a client transport overlay (`raw`, `ws` w/ custom Upgrade headers & 0-RTT Early-Data,
+/// or `h2` via `grpc.H2RawStream`) over `base`.

@@ -2,15 +2,15 @@
 
 [中文文档](README.zh-CN.md)
 
-A modular, pure-Lin (`>= 0.22.0-rc.1`) multi-protocol proxy & relay suite from the Forest Universe (`Lin` → `grove` → `arbor` → `acorn` → **`breeze`**) — featuring compact native binaries (`5.42–6.12 MiB` Linux ARM64 stripped, `6.03–6.82 MiB` macOS ARM64 stripped), hardware-accelerated `std.crypto` AEAD (`17–21 Gbps`), kernel zero-copy `SpliceTo` & vectored/batched I/O, built-in post-quantum **`breeze-mux`** Framed-Mux transport, opt-in post-quantum TLS 1.3, bounded RSS (`LIN_MEMLIMIT`), native `SIGINT`/`SIGTERM` graceful drain, and a C99 FFI SDK (`@Export` + `@ReprC` + `@NoGC`) for embedding into C/C++, Go, Android, iOS, and HarmonyOS applications.
+A modular, pure-Lin (`>= 0.22.0`) multi-protocol proxy & relay suite from the Forest Universe (`Lin` → `grove` → `arbor` → `acorn` → **`breeze`**) — featuring compact native binaries (`5.42–6.12 MiB` Linux ARM64 stripped, `5.7 MiB` Linux x86_64 `--no-libc` static ELF64, `6.03–7.32 MiB` macOS ARM64 stripped), hardware-accelerated `std.crypto` AEAD (`17–21 Gbps`), kernel zero-copy `SpliceTo` & vectored/batched I/O, built-in post-quantum **`breeze-mux`** Framed-Mux transport, opt-in post-quantum TLS 1.3, bounded RSS (`LIN_MEMLIMIT`), native `SIGINT`/`SIGTERM` graceful drain, and a C99 FFI SDK (`@Export` + `@ReprC` + `@NoGC`) for embedding into C/C++, Go, Android, iOS, and HarmonyOS applications.
 
 ## Workspace Layout
 
 | Crate | Description | Pure-Lin |
 | :--- | :--- | :---: |
-| [`crates/wire/`](crates/wire/) | Zero-OS proxy wire codecs: SOCKS5 (TCP/UDP, RFC 1928/1929), HTTP CONNECT, Shadowsocks 2022 (`2022-blake3-*` TCP/UDP + SIP023 EIH, `blake3@0.1.3` NEON), Trojan (TCP/UDP), anti-replay cache | Yes |
-| [`crates/router/`](crates/router/) | Rule-based routing engine: zero-alloc compressed reversed-byte radix `DomainByteTree` (`exact`/`suffix`) + `keyword`/`regex`, CIDR LPM (`ip-trie@0.1.2`), GeoIP MMDB (`mmdb@0.1.3`), dual-stack SSRF private-network guard | Yes |
-| [`crates/breeze_proto/`](crates/breeze_proto/) | Breeze native post-quantum Framed-Mux protocol kernel (`breeze-mux` v1): hybrid `X25519 + ML-KEM-768` PQ-PFS handshake (`pqc@0.2.2`), 0-RTT STEKS session tickets, 64-shard replay filter, zero-alloc `SealRecordInto`/`OpenRecordInto`, 10-byte Framed-Mux flow control, and Direct-Splice TLS 1.3 record scanner | Yes |
+| [`crates/wire/`](crates/wire/) | Zero-OS proxy wire codecs: SOCKS5 (TCP/UDP, RFC 1928/1929), HTTP CONNECT, Shadowsocks 2022 (`2022-blake3-*` TCP/UDP + SIP023 EIH, `blake3@0.1.8` NEON + `std.crypto`), Trojan (TCP/UDP), anti-replay cache | Yes |
+| [`crates/router/`](crates/router/) | Rule-based routing engine: zero-alloc compressed reversed-byte radix `DomainByteTree` (`exact`/`suffix`) + `keyword`/`regex`, CIDR LPM (`ip-trie@0.1.4`), GeoIP MMDB (`mmdb@0.1.5`), dual-stack SSRF private-network guard | Yes |
+| [`crates/breeze_proto/`](crates/breeze_proto/) | Breeze native post-quantum Framed-Mux protocol kernel (`breeze-mux` v1): hybrid `X25519 + ML-KEM-768` PQ-PFS handshake (`pqc@0.2.6`), 0-RTT STEKS session tickets, 64-shard replay filter, zero-alloc `SealRecordInto`/`OpenRecordInto`, 10-byte Framed-Mux flow control, and Direct-Splice TLS 1.3 record scanner | Yes |
 | [`crates/daemon/`](crates/daemon/) | Unified multi-protocol proxy daemon (`breeze`: `serve` / `client` / `inspect` / `version`) with `LIN_MEMLIMIT` soft cap, native `SIGINT`/`SIGTERM` graceful drain, and JSON/TOML/YAML configs | Yes |
 | [`crates/ffi_sdk/`](crates/ffi_sdk/) | C99 ABI SDK (`include/breeze.h`) exposing codecs, SSRF guard, router, replay cache, and SS2022 UDP via thread-safe generational handles | C ABI (`@Export`) |
 | [`tools/`](tools/) | Zero-dependency repository hygiene and release policy gate CLI (`oss_gate`) | Yes |
@@ -20,17 +20,17 @@ A modular, pure-Lin (`>= 0.22.0-rc.1`) multi-protocol proxy & relay suite from t
 - **Inbounds**:
   - **SOCKS5**: TCP `CONNECT` + UDP `ASSOCIATE` (no-auth & RFC 1929 username/password)
   - **HTTP CONNECT**: no-auth & HTTP Basic authentication
-  - **Mixed**: single-port protocol auto-detection (`SOCKS5` + `HTTP CONNECT`) via `smart-socket@0.2.5`
+  - **Mixed**: single-port protocol auto-detection (`SOCKS5` + `HTTP CONNECT`) via `smart-socket@0.2.9`
   - **Shadowsocks 2022**: `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` (TCP with hardware `std.crypto` `AesGcm.SealInto`/`OpenInto` + 65,520 B aligned chunks, UDP with `RecvFromBatch`/`SendToBatch`, and SIP023 EIH)
   - **Trojan**: TCP + UDP over TLS 1.3 with precomputed SHA-224 auth table, cached TLS configs, and optional SNI fallback inspection
   - **`breeze-mux`**: Breeze's native post-quantum Framed-Mux protocol — hybrid `X25519 + ML-KEM-768` PQ-PFS key exchange, 0-RTT STEKS ticket resumption, 64-shard anti-replay protection, pooled multiplexed streams with sub-millisecond TTFB, 64 KiB coalesced AEAD frame batching, and O(1) receive queues
 - **Outbounds**: `direct`, `block`, `socks5`, `http`, `ss2022`, `trojan`, `breeze-mux`
 - **Transport Overlays**:
   - **Raw TCP** with kernel zero-copy `TcpStream.SpliceTo`, scatter-gather `WriteAllVectored`, pooled 64 KiB zero-churn buffers, and graceful half-close (`CloseWrite`)
-  - **TLS 1.3** (`tls@0.5.2`): `TakeRawHandoff()` split full-duplex hardware `std.crypto` AEAD halves (zero per-record heap allocs, 4×16 KiB record coalescing), ECDSA P-256 + Ed25519 certs, opt-in post-quantum `X25519MLKEM768` (`enable_pq: false` by default for fast `X25519` handshakes), `ClientHelloProfile` customization, SNI `.Fallback`
-  - **WebSocket** (`ws@0.5.3`): custom Upgrade headers + 0-RTT Early-Data over raw or TLS streams
-  - **Full-Duplex HTTP/2** (`grpc@0.2.5` `H2RawStream`): true concurrent bidirectional streaming over RFC 9113 HTTP/2 (`DATA` frames + connection/stream `WINDOW_UPDATE` flow control + `END_STREAM` half-close)
-  - **Smux v1/v2** (`smux@0.1.2`): multiplexed bidirectional streams over a single underlying transport
+  - **TLS 1.3** (`tls@0.5.4`): `TakeRawHandoff()` split full-duplex hardware `std.crypto` AEAD halves (zero per-record heap allocs, 4×16 KiB record coalescing), ECDSA P-256 + Ed25519 certs, opt-in post-quantum `X25519MLKEM768` (`enable_pq: false` by default for fast `X25519` handshakes), `ClientHelloProfile` customization, SNI `.Fallback`
+  - **WebSocket** (`ws@0.5.6`): custom Upgrade headers + 0-RTT Early-Data over raw or TLS streams
+  - **Full-Duplex HTTP/2** (`grpc@0.2.10` `H2RawStream`): true concurrent bidirectional streaming over RFC 9113 HTTP/2 (`DATA` frames + connection/stream `WINDOW_UPDATE` flow control + `END_STREAM` half-close)
+  - **Smux v1/v2** (`smux@0.1.4`): multiplexed bidirectional streams over a single underlying transport
 - **Runtime Hardening**:
   - **Bounded Memory**: `std.runtime.SetMemoryLimit` (`LIN_MEMLIMIT` env override, `limits.memory_limit_mb` config field, or `64 MiB` default soft cap) + per-connection scratch buffer high-water shrink/release on close
   - **Graceful Shutdown**: native `SIGINT`/`SIGTERM` handling via `std.os.ShutdownSignal()` with configurable `limits.drain_timeout_ms` active-connection drain
@@ -39,7 +39,7 @@ A modular, pure-Lin (`>= 0.22.0-rc.1`) multi-protocol proxy & relay suite from t
 
 ### Prerequisites
 
-Install **Lin `0.22.0-rc.1`** or newer:
+Install **Lin `0.22.0`** or newer:
 
 ```sh
 curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
@@ -65,22 +65,35 @@ lin build . --opt speed --strip -o breeze
 cd crates/daemon
 lin build . --target aarch64-linux --opt speed --strip --cpu armv8.2-a-crypto -o breeze
 
+# Static zero-libc Linux x86_64 ELF64 binary (5.7 MiB on Lin 0.22.0 GA)
+lin build . --target x86_64-linux --no-libc --opt speed -o breeze-linux-x64
+
 # Or build the multi-stage container image directly:
 docker build --platform linux/arm64 -t breeze:local .
 docker run --rm breeze:local version
 ```
 
-> **Note on `--no-libc`**: On `Lin 0.22.0-rc.1`, the Linux runtime (`native_linux_sys.lin`) already implements and `@Export`s `pipe2`/`splice`/`sendfile`/`sendmmsg`/`recvmmsg`, pending upstream compiler `BE003` allowlist registration ([`linlang-dev/lin#165`](https://github.com/linlang-dev/lin/issues/165)). Once resolved in `Lin 0.22.0` GA, `--no-libc` + `FROM scratch` restores zero-`libc` static ELF64 builds directly.
+> **Note on `--no-libc`**: Verified on `Lin 0.22.0` GA (`lin build --target x86_64-linux --no-libc --opt speed` produces a `5.7 MiB` static zero-`libc` ELF64 binary).
 
-### Run Tests & OSS Policy Gate
+### Run Tests, Sanitizers & OSS Policy Gate
 
 ```sh
 for crate in tools crates/wire crates/router crates/breeze_proto crates/daemon crates/ffi_sdk; do
-  (cd "$crate" && lin fetch . && lin fmt --check . && lin check --deny-warnings --include-tests . && lin test --no-cache --race .)
+  (cd "$crate" && lin fetch . && lin fmt --check . && lin check --deny-warnings --include-tests . && lin test --no-cache --opt speed . && lin test --no-cache --race .)
+done
+for crate in crates/breeze_proto crates/daemon crates/ffi_sdk; do
+  (cd "$crate" && lin test --no-cache --ubsan .)
 done
 
 (cd tools && lin run . -- --release-oss ..)
 ```
+
+### Lin 0.22.0 GA Timed Loopback Stress & Chaos Verification
+
+Measured over `65.38s` on `aarch64-macos` loopback against the compiled `breeze` daemon (`--opt speed --strip`, `7.32 MiB`, `limits.memory_limit_mb = 64`) under concurrent 4-worker SOCKS5 (`128 × 4 KiB` duplex/tunnel) + 2-worker HTTP CONNECT (`64 × 2 KiB` duplex/tunnel) + concurrent malformed-frame chaos probes:
+
+- **Tunnels & Verified Frames**: `6,867` tunnels (`4,320` SOCKS5 + `2,547` HTTP CONNECT), **`715,968` verified duplex echo frames (`4,956.75 MiB` at `75.81 MiB/s`)**, **`0` errors**, `785` chaos probes absorbed.
+- **Bounded RSS & Drain**: `start = 4.38 MiB`, **`peak = 28.95 MiB`**, `end = 28.95 MiB` (under `64 MiB` soft cap), post-stress recovery `16/16`, `SIGTERM` graceful drain **`4.19 ms`** (`exit 0`). *(A 24h `x86_64-linux` production soak was not run on this dev host.)*
 
 ## C99 FFI SDK (`crates/ffi_sdk`) Quickstart
 

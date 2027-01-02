@@ -1,0 +1,200 @@
+//! Fault-injection and chaos tests for `daemon`: SSRF LAN/metadata denial, abrupt upstream
+//! reset mid-tunnel, malformed multi-protocol probes, and clean graceful shutdown.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.net
+import std.sync
+import std.testing
+import std.time
+import wire
+
+@Test
+fun TestDaemonSsrfBlocksLoopbackAndMetadataWhenLanDisallowed(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+	let echoPort = tcpEcho.port
+
+	let cfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "socks-ssrf"
+				kind: "socks5"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: false }
+		limits: LimitsConfig{ handshakeTimeoutMs: 1500; maxConns: 64 }
+	}
+	let rt = t.AssertOk(DaemonRuntime.New(cfg))
+	t.AssertOk(rt.Start())
+	defer {
+		rt.Stop()
+	}
+	let proxyPort = t.AssertSome(rt.BoundPort("socks-ssrf"))
+
+	// Loopback target must be blocked by SSRF guard when allowLan=false.
+	let loopRes = Socks5ConnectViaPort(proxyPort, LoopbackTarget(echoPort), "", "")
+	if let .Ok(res) = loopRes {
+		t.Assert(res.0 != wire.SOCKS5_REP_SUCCEEDED, "SSRF guard must block 127.0.0.1 when allowLan=false")
+		res.1.Close()
+	}
+
+	// Cloud IMDS link-local metadata address (169.254.169.254:80) must also be blocked.
+	let imdsTarget = wire.TargetAddr.Ipv4([169u8, 254u8, 169u8, 254u8], 80u16)
+	let imdsRes = Socks5ConnectViaPort(proxyPort, imdsTarget, "", "")
+	if let .Ok(res) = imdsRes {
+		t.Assert(res.0 != wire.SOCKS5_REP_SUCCEEDED, "SSRF guard must block 169.254.169.254 metadata IP")
+		res.1.Close()
+	}
+}
+
+@Test
+fun TestDaemonUpstreamAbruptResetAndRecovery(t: ^testing.Test) {
+	var tcpEcho = t.AssertOk(StartTcpEchoServer())
+	defer {
+		tcpEcho.Stop()
+	}
+	let echoPort = tcpEcho.port
+
+	// Flaky upstream that accepts and immediately closes without replying.
+	let dropListener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let dropPort = dropListener.Port()
+	let dropStopped = box atomic.Bool.New(false)
+	let dropTask = spawn {
+		for !(*dropStopped).Load() {
+			match dropListener.Accept() {
+				.Ok(conn) => {
+					var c = conn
+					c.Close()
+				}
+				.Err(_) => break
+			}
+		}
+		true
+	}
+	defer {
+		(*dropStopped).Store(true)
+		var l = dropListener
+		l.Close()
+		_ = dropTask.Join()
+	}
+
+	let cfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "mixed-reset"
+				kind: "mixed"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+		limits: LimitsConfig{ handshakeTimeoutMs: 1500; maxConns: 64 }
+	}
+	let rt = t.AssertOk(DaemonRuntime.New(cfg))
+	t.AssertOk(rt.Start())
+	defer {
+		rt.Stop()
+	}
+	let proxyPort = t.AssertSome(rt.BoundPort("mixed-reset"))
+
+	// Drive 8 concurrent tunnels into the abrupt-close upstream.
+	let wg = sync.WaitGroup.New()
+	var i: I64 = 0
+	for i < 8 {
+		wg.Add(1)
+		_ = spawn {
+			if let .Ok(res) = Socks5ConnectViaPort(proxyPort, LoopbackTarget(dropPort), "", "") {
+				_ = res.1.WriteAll(b"probe-payload")
+				let scratch = List[U8].WithCapacity(64)
+				_ = res.1.Read(scratch, 64)
+				res.1.Close()
+			}
+			wg.Done()
+		}
+		i += 1
+	}
+	wg.Wait()
+	time.SleepMillis(20)
+
+	// Healthy tunnels to the real echo server must still succeed 100%.
+	let okCount = box atomic.I64.New(0)
+	let wgOk = sync.WaitGroup.New()
+	var j: I64 = 0
+	for j < 8 {
+		wgOk.Add(1)
+		_ = spawn {
+			if let .Ok(res) = Socks5ConnectViaPort(proxyPort, LoopbackTarget(echoPort), "", "") {
+				if res.0 == wire.SOCKS5_REP_SUCCEEDED {
+					if let .Ok(echoed) = EchoRoundTrip(res.1, b"post-reset-ok") {
+						if echoed.Len() == 13 {
+							_ = (*okCount).FetchAdd(1)
+						}
+					}
+				}
+				res.1.Close()
+			}
+			wgOk.Done()
+		}
+		j += 1
+	}
+	wgOk.Wait()
+	t.Equal((*okCount).Load(), 8, "all 8 healthy tunnels must succeed after abrupt upstream resets")
+}
+
+@Test
+fun TestDaemonMalformedHttpConnectAndZeroLeakStop(t: ^testing.Test) {
+	let cfg = RelayConfig{
+		inbounds: [
+			InboundConfig{
+				tag: "http-chaos"
+				kind: "http"
+				listen: "127.0.0.1"
+				port: 0u16
+			},
+		]
+		outbounds: [OutboundConfig{ tag: "direct"; kind: "direct" }]
+		routing: RoutingConfig{ defaultOutbound: "direct"; allowLan: true }
+		limits: LimitsConfig{ handshakeTimeoutMs: 500; maxConns: 32 }
+	}
+	let rt = t.AssertOk(DaemonRuntime.New(cfg))
+	t.AssertOk(rt.Start())
+	let proxyPort = t.AssertSome(rt.BoundPort("http-chaos"))
+
+	let probes: List[List[U8]] = [
+		b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".ToList(),
+		b"CONNECT :badport HTTP/1.1\r\nHost: bad\r\n\r\n".ToList(),
+		b"CONNECT 127.0.0.1:80 HTTP/0.9\r\n\r\n".ToList(),
+		b"\x00\x01\x02\x03\x04\x05".ToList(),
+	]
+	let wg = sync.WaitGroup.New()
+	var i: I64 = 0
+	for i < probes.Len() {
+		let pkt = probes[i]
+		wg.Add(1)
+		_ = spawn {
+			if let .Ok(tcp) = DialTcpHostPort("127.0.0.1", proxyPort, 1_000) {
+				let rs = RelayStream.FromTcp(tcp)
+				_ = rs.WriteAll(pkt.AsSlice())
+				let resp = List[U8].WithCapacity(256)
+				_ = rs.Read(resp, 256)
+				rs.Close()
+			}
+			wg.Done()
+		}
+		i += 1
+	}
+	wg.Wait()
+
+	let t0 = time.Instant.Now()
+	rt.Stop()
+	let stopMs = t0.Elapsed().AsMillis()
+	t.Assert(stopMs < 2000, "graceful daemon Stop() must complete promptly (<2s), got ${stopMs}ms")
+}

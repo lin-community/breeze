@@ -1,0 +1,376 @@
+//! Stateless C ABI wire codecs and dual-stack SSRF guard (`@NoGC` parsers and managed helpers).
+
+import router
+import std.crypto as scrypto
+import std.sync
+import wire
+
+// ---------------------------------------------------------------------------
+// `@NoGC` Stateless Wire Helpers & Exports
+// ---------------------------------------------------------------------------
+
+@NoGC
+fun IsValidDomainRaw(ptr: *U8, len: I64) -> Bool {
+	if ptr as USize == 0 as USize || len <= 0 || len > MAX_DOMAIN_STR_LEN {
+		return false
+	}
+	// SAFETY: `ptr` is non-null and `1 <= len <= MAX_DOMAIN_STR_LEN`; all reads stay within `ptr[0..len]`.
+	unsafe {
+		if ptr[0] == 0x2Eu8 {
+			return false
+		}
+		var prev: U8 = 0u8
+		var i: I64 = 0
+		for i < len {
+			let c = ptr[i]
+			if c <= 0x20u8 || c >= 0x7Fu8 || c == 0x5Bu8 || c == 0x5Du8 || c == 0x25u8 ||
+					c == 0x3Au8 || c == 0x2Fu8 || c == 0x40u8 || c == 0x3Fu8 || c == 0x23u8 ||
+					(c == 0x2Eu8 && prev == 0x2Eu8) {
+				return false
+			}
+			prev = c
+			i += 1
+		}
+	}
+	true
+}
+
+@NoGC
+fun TryParseIpv4Raw(ptr: *U8, len: I64, outIp: *U8) -> Bool {
+	if ptr as USize == 0 as USize || outIp as USize == 0 as USize || len < 7 || len > 15 {
+		return false
+	}
+	var ip: Array[U8, 4] = Array.Zero()
+	var octetIdx: I64 = 0
+	var pos: I64 = 0
+	// SAFETY: `ptr` and `outIp` are non-null; reads stay within `ptr[0..len]` and writes touch `outIp[0..4]`.
+	unsafe {
+		for octetIdx < 4 {
+			if pos >= len {
+				return false
+			}
+			var digits: I64 = 0
+			var val: I64 = 0
+			let first = ptr[pos]
+			for pos < len && ptr[pos] != 0x2Eu8 {
+				let c = ptr[pos]
+				if c < 0x30u8 || c > 0x39u8 {
+					return false
+				}
+				digits += 1
+				if digits > 3 {
+					return false
+				}
+				val = val * 10 + (c - 0x30u8) as I64
+				pos += 1
+			}
+			if digits == 0 || (digits > 1 && first == 0x30u8) || val > 255 {
+				return false
+			}
+			ip[octetIdx] = val as U8
+			octetIdx += 1
+			if octetIdx < 4 {
+				if pos >= len || ptr[pos] != 0x2Eu8 {
+					return false
+				}
+				pos += 1
+			}
+		}
+		if pos != len {
+			return false
+		}
+		outIp[0] = ip[0]
+		outIp[1] = ip[1]
+		outIp[2] = ip[2]
+		outIp[3] = ip[3]
+	}
+	true
+}
+
+@NoGC
+fun ParseTargetAddrRaw(buf: *U8, len: I64, out: *BreezeAddrView) -> I32 {
+	if out as USize == 0 as USize || len < 0 || (len > 0 && buf as USize == 0 as USize) {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	if len < 1 {
+		return BREEZE_ERR_TRUNCATED
+	}
+	var view = BreezeAddrView{
+		atyp: 0u8
+		_pad0: 0u8
+		port: 0u16
+		addrLen: 0u32
+		addrOffset: 0
+		consumed: 0
+		addrPtr: NullU8Ptr()
+		ipBytes: Array.Zero()
+	}
+	// SAFETY: `buf` and `out` are non-null, `len >= 1`, each branch bounds-checks `buf` before indexing, and `out` is a caller-aligned `*BreezeAddrView`.
+	unsafe {
+		let atyp = buf[0]
+		if atyp == BREEZE_ATYP_IPV4 {
+			if len < 7 {
+				return BREEZE_ERR_TRUNCATED
+			}
+			view.atyp = BREEZE_ATYP_IPV4
+			view.addrLen = 4u32
+			view.addrOffset = 1
+			view.consumed = 7
+			view.addrPtr = buf + 1
+			view.ipBytes[0] = buf[1]
+			view.ipBytes[1] = buf[2]
+			view.ipBytes[2] = buf[3]
+			view.ipBytes[3] = buf[4]
+			view.port = ((buf[5] as U16) << 8u16) | (buf[6] as U16)
+			*out = view
+			return BREEZE_OK
+		}
+		if atyp == BREEZE_ATYP_IPV6 {
+			if len < 19 {
+				return BREEZE_ERR_TRUNCATED
+			}
+			view.atyp = BREEZE_ATYP_IPV6
+			view.addrLen = 16u32
+			view.addrOffset = 1
+			view.consumed = 19
+			view.addrPtr = buf + 1
+			var i: I64 = 0
+			for i < 16 {
+				view.ipBytes[i] = buf[1 + i]
+				i += 1
+			}
+			view.port = ((buf[17] as U16) << 8u16) | (buf[18] as U16)
+			*out = view
+			return BREEZE_OK
+		}
+		if atyp == BREEZE_ATYP_DOMAIN {
+			if len < 2 {
+				return BREEZE_ERR_TRUNCATED
+			}
+			let dLen = buf[1] as I64
+			if dLen == 0 || dLen > MAX_DOMAIN_STR_LEN {
+				return BREEZE_ERR_INVALID_DATA
+			}
+			let total = 2 + dLen + 2
+			if len < total {
+				return BREEZE_ERR_TRUNCATED
+			}
+			let domPtr = buf + 2
+			if !IsValidDomainRaw(domPtr, dLen) {
+				return BREEZE_ERR_INVALID_DATA
+			}
+			var trimmedLen = dLen
+			if domPtr[trimmedLen - 1] == 0x2Eu8 {
+				trimmedLen -= 1
+				if trimmedLen == 0 {
+					return BREEZE_ERR_INVALID_DATA
+				}
+			}
+			view.port = ((buf[2 + dLen] as U16) << 8u16) | (buf[3 + dLen] as U16)
+			view.addrOffset = 2
+			view.consumed = total
+			view.addrPtr = domPtr
+			var ip4: Array[U8, 4] = Array.Zero()
+			if TryParseIpv4Raw(domPtr, trimmedLen, &ip4[0]) {
+				view.atyp = BREEZE_ATYP_IPV4
+				view.addrLen = 4u32
+				view.ipBytes[0] = ip4[0]
+				view.ipBytes[1] = ip4[1]
+				view.ipBytes[2] = ip4[2]
+				view.ipBytes[3] = ip4[3]
+			} else {
+				view.atyp = BREEZE_ATYP_DOMAIN
+				view.addrLen = trimmedLen as U32
+			}
+			*out = view
+			return BREEZE_OK
+		}
+	}
+	BREEZE_ERR_INVALID_DATA
+}
+
+/// Classifies an incoming mixed-port stream prefix (`0`=unknown, `1`=SOCKS5, `2`=HTTP, `<0`=error).
+@NoGC
+@Export("breeze_peek_protocol")
+pub fun BreezePeekProtocol(buf: *U8, len: I64) -> I32 {
+	if len < 0 || (len > 0 && buf as USize == 0 as USize) {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	if len == 0 {
+		return BREEZE_PROTO_UNKNOWN
+	}
+	// SAFETY: `buf` is verified non-null and `len >= 1`, so reading `buf[0]` is in bounds.
+	let b = unsafe buf[0]
+	if b == 0x05u8 {
+		return BREEZE_PROTO_SOCKS5
+	}
+	if b == 0x43u8 || b == 0x44u8 || b == 0x47u8 || b == 0x48u8 || b == 0x4Fu8 || b == 0x50u8 || b == 0x54u8 {
+		return BREEZE_PROTO_HTTP
+	}
+	BREEZE_PROTO_UNKNOWN
+}
+
+/// Decodes a SOCKS5/SS2022/Trojan `[ATYP][ADDR][PORT]` tuple into `out` without GC allocation.
+@NoGC
+@Export("breeze_parse_target_addr")
+pub fun BreezeParseTargetAddr(buf: *U8, len: I64, out: *BreezeAddrView) -> I32 {
+	ParseTargetAddrRaw(buf, len, out)
+}
+
+/// Decodes an RFC 1928 §7 SOCKS5 UDP datagram header into `out` without GC allocation.
+@NoGC
+@Export("breeze_socks5_decode_udp_header")
+pub fun BreezeSocks5DecodeUdpHeader(pkt: *U8, pktLen: I64, out: *BreezeUdpHeader) -> I32 {
+	if out as USize == 0 as USize || pktLen < 0 || (pktLen > 0 && pkt as USize == 0 as USize) {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	if pktLen > MAX_UDP_PKT_LEN {
+		return BREEZE_ERR_CAPACITY
+	}
+	if pktLen < 4 {
+		return BREEZE_ERR_TRUNCATED
+	}
+	// SAFETY: `pkt` and `out` are non-null, `4 <= pktLen <= MAX_UDP_PKT_LEN`, `pkt + 3` has `pktLen - 3` readable bytes, and `out` is a caller-aligned `*BreezeUdpHeader`.
+	unsafe {
+		if pkt[0] != 0x00u8 || pkt[1] != 0x00u8 || pkt[2] != 0x00u8 {
+			return BREEZE_ERR_INVALID_DATA
+		}
+		var addrView = BreezeAddrView{
+			atyp: 0u8
+			_pad0: 0u8
+			port: 0u16
+			addrLen: 0u32
+			addrOffset: 0
+			consumed: 0
+			addrPtr: NullU8Ptr()
+			ipBytes: Array.Zero()
+		}
+		let rc = ParseTargetAddrRaw(pkt + 3, pktLen - 3, &addrView)
+		if rc != BREEZE_OK {
+			return rc
+		}
+		addrView.addrOffset += 3
+		let hdrLen = 3 + addrView.consumed
+		*out = BreezeUdpHeader{
+			addr: addrView
+			headerLen: hdrLen
+			payloadOffset: hdrLen
+			payloadLen: pktLen - hdrLen
+			payloadPtr: pkt + hdrLen
+		}
+	}
+	BREEZE_OK
+}
+
+// ---------------------------------------------------------------------------
+// Managed Stateless Codec Exports
+// ---------------------------------------------------------------------------
+
+/// Computes the 56-byte lowercase ASCII hex SHA-224 Trojan hash of `pw[0..pwLen]` into `out56`.
+@Export("breeze_trojan_hash_password")
+pub fun BreezeTrojanHashPassword(pw: *U8, pwLen: I64, out56: *U8) -> I32 {
+	if out56 as USize == 0 as USize || pwLen < 0 || (pwLen > 0 && pw as USize == 0 as USize) {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	let res = recover {
+		let pwBuf = CopyRawToList(pw, pwLen)
+		let hash = wire.TrojanHashPasswordBytes(pwBuf.AsSlice())
+		scrypto.Zeroize(pwBuf.AsSlice())
+		CopySliceToRaw(out56, hash.AsSlice())
+		scrypto.Zeroize(hash.AsSlice())
+		BREEZE_OK
+	}
+	match res {
+		.Ok(v) => v
+		.Err(_) => BREEZE_ERR_INTERNAL
+	}
+}
+
+fun Ss2022DeriveSessionKeyImpl(psk: *U8, pskLen: I64, salt: *U8, saltLen: I64, outKey: *U8) -> I32 {
+	let pskBuf = CopyRawToList(psk, pskLen)
+	let saltBuf = CopyRawToList(salt, saltLen)
+	let derived = match wire.DeriveSs2022SessionSubkey(pskBuf.AsSlice(), saltBuf.AsSlice()) {
+		.Ok(k) => k
+		.Err(e) => {
+			scrypto.Zeroize(pskBuf.AsSlice())
+			scrypto.Zeroize(saltBuf.AsSlice())
+			return MapWireError(e)
+		}
+	}
+	scrypto.Zeroize(pskBuf.AsSlice())
+	scrypto.Zeroize(saltBuf.AsSlice())
+	CopySliceToRaw(outKey, derived.AsSlice())
+	let written = derived.Len() as I32
+	scrypto.Zeroize(derived.AsSlice())
+	written
+}
+
+/// Derives a SIP022 session subkey (`16` or `32` bytes) into `outKey[0..outCap]`.
+/// Returns positive derived key length on success, or a negative error code.
+@Export("breeze_ss2022_derive_session_key")
+pub fun BreezeSs2022DeriveSessionKey(
+	method: I32,
+	psk: *U8,
+	pskLen: I64,
+	salt: *U8,
+	saltLen: I64,
+	outKey: *U8,
+	outCap: I64,
+) -> I32 {
+	if psk as USize == 0 as USize || salt as USize == 0 as USize || outKey as USize == 0 as USize {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	if pskLen <= 0 || saltLen <= 0 || outCap < 0 {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	let m = match MethodFromCode(method) {
+		.Some(v) => v
+		.None => return BREEZE_ERR_INVALID_ARG
+	}
+	let wantKeyLen = m.KeyLen()
+	if pskLen != wantKeyLen {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	if outCap < wantKeyLen {
+		return BREEZE_ERR_BUFFER_TOO_SMALL
+	}
+	let res = recover {
+		Ss2022DeriveSessionKeyImpl(psk, pskLen, salt, saltLen, outKey)
+	}
+	match res {
+		.Ok(v) => v
+		.Err(_) => BREEZE_ERR_INTERNAL
+	}
+}
+
+let gSsrfStrictOnce: sync.Once[router.SsrfGuard] = sync.Once[router.SsrfGuard].New()
+let gSsrfLanOnce: sync.Once[router.SsrfGuard] = sync.Once[router.SsrfGuard].New()
+
+/// Checks an IPv4/IPv6 UTF-8 literal against the dual-stack SSRF guard.
+/// Returns `0` (allowed), `1` (blocked), or `< 0` on invalid argument / malformed IP.
+@Export("breeze_ssrf_check_ip")
+pub fun BreezeSsrfCheckIp(allowLan: I32, ipUtf8: *U8, ipLen: I64) -> I32 {
+	if ipUtf8 as USize == 0 as USize || ipLen <= 0 || ipLen > MAX_IP_STR_LEN {
+		return BREEZE_ERR_INVALID_ARG
+	}
+	let res = recover {
+		let ipStr = CopyRawToString(ipUtf8, ipLen)
+		let guard = if allowLan != 0 {
+			gSsrfLanOnce.GetOrInit(=> router.SsrfGuard.New(true))
+		} else {
+			gSsrfStrictOnce.GetOrInit(=> router.SsrfGuard.New(false))
+		}
+		match guard.IsBlockedStr(ipStr) {
+			.Ok(blocked) => if blocked {
+				BREEZE_SSRF_BLOCKED
+			} else {
+				BREEZE_SSRF_ALLOWED
+			}
+			.Err(_) => BREEZE_ERR_INVALID_DATA
+		}
+	}
+	match res {
+		.Ok(v) => v
+		.Err(_) => BREEZE_ERR_INTERNAL
+	}
+}

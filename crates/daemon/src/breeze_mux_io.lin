@@ -1,0 +1,323 @@
+// Breeze-Mux inbound listener state, inbound handshake handler, and outbound dialer.
+
+import breeze_proto as bp
+import std.io
+import std.time
+
+/// Shared inbound server state for a `breeze-mux` listener (UserStore, 64-shard replay filter, STEKS 0-RTT).
+pub struct BreezeMuxInboundState {
+	pub nodePSK: Array[U8, 32]
+	pub users: bp.UserStore
+	pub replay: bp.ReplayFilter
+	pub steks: bp.STEKSManager
+	pub allowedCiphers: List[U8]
+	pub enable0Rtt: Bool
+	pub maxStreams: I64
+	pub initialWindow: U32
+}
+
+def BreezeMuxInboundState {
+	/// Builds validated server-side cryptographic & anti-replay state from `InboundConfig`.
+	pub fun FromInboundConfig(ib: InboundConfig) -> BreezeMuxInboundState ! String {
+		let psk = match ParseBreezeNodePskHex(ib.nodePskHex) {
+			.Ok(k) => k
+			.Err(e) => return .Err(e.ToString())
+		}
+		let protoUsers: List[bp.User] = []
+		if ib.users.Len() > 0 {
+			for u in ib.users {
+				let uid = match ParseBreezeUuid16(u.id) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e.ToString())
+				}
+				let pid = match ParseBreezeUuid16(if u.uuid.Len() > 0 { u.uuid } else { u.id }) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e.ToString())
+				}
+				let prio = if u.priority < 0 {
+					0u8
+				} else if u.priority > 255 {
+					255u8
+				} else {
+					u.priority as U8
+				}
+				protoUsers.Push(bp.User{
+					userID: uid
+					proxyUUID: pid
+					priority: prio
+					name: u.username
+				})
+			}
+		} else {
+			let uid = match ParseBreezeUuid16(ib.userId) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e.ToString())
+			}
+			let pid = match ParseBreezeUuid16(if ib.proxyUuid.Len() > 0 {
+				ib.proxyUuid
+			} else {
+				ib.userId
+			}) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e.ToString())
+			}
+			protoUsers.Push(bp.User{
+				userID: uid
+				proxyUUID: pid
+				priority: 0u8
+				name: "default"
+			})
+		}
+		let store = match bp.UserStore.New(psk, protoUsers) {
+			.Ok(s) => s
+			.Err(e) => return .Err(e.ToString())
+		}
+		let steks = match bp.STEKSManager.New(bp.STEKSConfig.Default()) {
+			.Ok(s) => s
+			.Err(e) => {
+				store.Close()
+				return .Err(e.ToString())
+			}
+		}
+		let replay = match bp.ReplayFilter.New(bp.ReplayConfig.Default()) {
+			.Ok(r) => r
+			.Err(e) => {
+				store.Close()
+				steks.Close()
+				return .Err(e.ToString())
+			}
+		}
+		let allowed: List[U8] = if ib.cipher.Len() > 0 {
+			let c = match ParseBreezeCipherSuite(ib.cipher) {
+				.Ok(v) => v
+				.Err(e) => {
+					store.Close()
+					steks.Close()
+					return .Err(e.ToString())
+				}
+			}
+			[c]
+		} else {
+			[bp.CIPHER_AES256_GCM, bp.CIPHER_CHACHA20_POLY1305]
+		}
+		let maxSt = if ib.maxStreams > 0 {
+			ib.maxStreams
+		} else {
+			bp.DEFAULT_MAX_STREAMS
+		}
+		let initWin = if ib.initialWindow > 0 && ib.initialWindow <= bp.MAX_FLOW_CONTROL_WINDOW {
+			ib.initialWindow as U32
+		} else {
+			bp.DEFAULT_INITIAL_TUNNEL_WINDOW
+		}
+		.Ok(BreezeMuxInboundState{
+			nodePSK: psk
+			users: store
+			replay: replay
+			steks: steks
+			allowedCiphers: allowed
+			enable0Rtt: ib.enable0Rtt
+			maxStreams: maxSt
+			initialWindow: initWin
+		})
+	}
+
+	pub fun Close(self) {
+		self.users.Close()
+		self.steks.Close()
+	}
+}
+
+/// Handles a single inbound `breeze-mux` connection: PQ-PFS handshake, 0-RTT ticket minting,
+/// and concurrent multiplexed stream routing through `DaemonRuntime`.
+pub fun HandleBreezeMuxInbound(rt: DaemonRuntime, ib: InboundConfig, stream: RelayStream, ctx: BreezeMuxInboundState) {
+	let rawCI = match ReadBreezeClientInit(stream) {
+		.Ok(b) => b
+		.Err(_) => {
+			stream.Close()
+			return
+		}
+	}
+	let pre = match bp.VerifyClientInitPreAuth(rawCI.AsSlice(), ctx.nodePSK, ctx.users, .Some(ctx.replay)) {
+		.Ok(p) => p
+		.Err(_) => {
+			stream.Close()
+			return
+		}
+	}
+	let steksOpt: ?bp.STEKSManager = if ctx.enable0Rtt {
+		.Some(ctx.steks)
+	} else {
+		.None
+	}
+	let hsOpts = bp.ServerHandshakeOptions{
+		nodePSK: ctx.nodePSK
+		steks: steksOpt
+		allowedCiphers: ctx.allowedCiphers
+		allowDirectSplice: false
+		allowOuterUnwrap: false
+		allowQUICDatagram: false
+		maxPrewarm: 1u8
+		initialTunnelWindow: ctx.initialWindow
+		carrierHint: []
+		mlkemEncapsCounter: .None
+		paddingLen: 32
+	}
+	let hsOut = match bp.CompleteServerHandshake(rawCI.AsSlice(), pre, hsOpts) {
+		.Ok(o) => o
+		.Err(_) => {
+			stream.Close()
+			return
+		}
+	}
+	var hsRes = hsOut.result
+	if let .Err(_) = stream.WriteAllList(hsOut.wireServerAccept) {
+		hsRes.tx.Zero()
+		hsRes.rx.Zero()
+		hsRes.Zero()
+		stream.Close()
+		return
+	}
+	let tx = hsRes.tx
+	let rx = hsRes.rx
+	hsRes.Zero()
+
+	let sess = BreezeMuxSession.Start(stream, false, tx, rx, ctx.maxStreams, ctx.initialWindow, false)
+	if let .Err(_) = sess.SendTunnelWindowUpdate(ctx.initialWindow) {
+		sess.Close()
+		return
+	}
+	for !(*rt.stopped).Load() {
+		let st = match sess.AcceptStream() {
+			.Ok(s) => s
+			.Err(_) => break
+		}
+		let rtCopy = rt
+		let ibCopy = ib
+		_ = spawn {
+			let target = st.Destination()
+			let action = rtCopy.RouteActionFor(ibCopy, target, .Tcp)
+			let remote = match rtCopy.outbounds.DialAction(action, target, b"") {
+				.Ok(r) => r
+				.Err(_) => {
+					st.Close()
+					return
+				}
+			}
+			let localRelay = st.IntoRelayStream()
+			_ = RelayBidirectional(localRelay, remote, rtCopy.pool, rtCopy.config.limits.idleTimeoutMs)
+		}
+	}
+	sess.Close()
+}
+
+/// Completes the client-side `breeze-mux` PQ-PFS handshake over `transport` and returns a live session.
+pub fun DialBreezeMuxSessionOver(
+	ob: OutboundConfig,
+	transport: RelayStream,
+	tickets: bp.TicketStore,
+) -> BreezeMuxSession ! io.IoError {
+	let psk = match ParseBreezeNodePskHex(ob.nodePskHex) {
+		.Ok(k) => k
+		.Err(e) => {
+			transport.Close()
+			return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+	}
+	let pid = match ParseBreezeUuid16(if ob.proxyUuid.Len() > 0 {
+		ob.proxyUuid
+	} else {
+		ob.userId
+	}) {
+		.Ok(v) => v
+		.Err(e) => {
+			transport.Close()
+			return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+	}
+	let cipher = match ParseBreezeCipherSuite(ob.cipher) {
+		.Ok(c) => c
+		.Err(e) => {
+			transport.Close()
+			return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+		}
+	}
+	let ticketKey = ob.server + ":" + ob.port.ToString()
+	let ticketOpt: ?bp.CachedTicket = if ob.enable0Rtt {
+		tickets.Get(ticketKey)
+	} else {
+		.None
+	}
+	var started = match bp.StartClientHandshake(bp.ClientHandshakeOptions{
+		nodePSK: psk
+		proxyUUID: pid
+		carrierID: bp.CARRIER_TCP_REALITY
+		cipherSuite: cipher
+		requestDirectSplice: false
+		requestOuterUnwrap: false
+		requestQUICDatagram: false
+		ticket: ticketOpt
+		paddingLen: 32
+		mlkemDecapsCounter: .None
+	}) {
+		.Ok(s) => s
+		.Err(e) => {
+			transport.Close()
+			return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+	}
+	if let .Err(e) = transport.WriteAllList(started.wireClientInit) {
+		transport.Close()
+		return .Err(e)
+	}
+	let rawSA = match ReadBreezeServerAccept(transport) {
+		.Ok(b) => b
+		.Err(e) => {
+			transport.Close()
+			return .Err(e)
+		}
+	}
+	let decSA = match bp.DecodeServerAccept(rawSA.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			transport.Close()
+			return .Err(io.IoError.New(.Other, e.ToString()))
+		}
+	}
+	var cliRes = match started.state.Finish(decSA.msg, decSA.preTag.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => {
+			transport.Close()
+			return .Err(io.IoError.New(.PermissionDenied, e.ToString()))
+		}
+	}
+	if ob.enable0Rtt && cliRes.newSessionTicket.Len() > 0 {
+		tickets.Put(
+			ticketKey,
+			cliRes.newSessionTicket.AsSlice(),
+			cliRes.resumePSK,
+			cliRes.cipherSuite,
+			bp.MAX_TICKET_TTL_SEC,
+		)
+	}
+	let initWin = if cliRes.initialTunnelWindow > 0u32 {
+		cliRes.initialTunnelWindow
+	} else {
+		bp.DEFAULT_INITIAL_TUNNEL_WINDOW
+	}
+	let maxSt = if ob.maxStreams > 0 {
+		ob.maxStreams
+	} else {
+		bp.DEFAULT_MAX_STREAMS
+	}
+	let tx = cliRes.tx
+	let rx = cliRes.rx
+	cliRes.Zero()
+
+	let sess = BreezeMuxSession.Start(transport, true, tx, rx, maxSt, initWin, true)
+	if let .Err(e) = sess.WaitReady() {
+		sess.Close()
+		return .Err(e)
+	}
+	.Ok(sess)
+}

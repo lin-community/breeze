@@ -1,0 +1,352 @@
+//! Server-side STEKS (Session Ticket Encryption Key) rotation, key lifecycle, and scrubbing.
+
+import std.crypto
+import std.time
+
+/// Server-side STEKS rotation configuration.
+pub struct STEKSConfig {
+	pub rotationPeriodSec: I64
+	pub prevGraceSec: I64
+	pub ticketTTLSec: I64
+	pub initialNowSec: I64
+}
+
+def STEKSConfig {
+	pub fun Default() -> STEKSConfig {
+		STEKSConfig{
+			rotationPeriodSec: DEFAULT_STEKS_ROTATION_SEC
+			prevGraceSec: DEFAULT_PREV_GRACE_SEC
+			ticketTTLSec: DEFAULT_TICKET_TTL_SEC
+			initialNowSec: 0
+		}
+	}
+}
+
+/// STEKS rotation and scrubbing telemetry snapshot.
+pub struct STEKSStats {
+	pub currentKeyID: U64
+	pub hasPrevKey: Bool
+	pub rotations: U64
+	pub retiredKeysCleared: U64
+	pub ticketsSealed: U64
+	pub ticketsOpened: U64
+	pub ticketsRejected: U64
+}
+
+struct SteksKey {
+	id: U64
+	secret: Array[U8, 32]
+	aead: ?crypto.AesGcm
+	createdAtSec: I64
+	retiredAtSec: I64
+	valid: Bool
+}
+
+fun EmptySteksKey() -> SteksKey {
+	SteksKey{
+		id: 0u64
+		secret: Array.Zero()
+		aead: .None
+		createdAtSec: 0
+		retiredAtSec: 0
+		valid: false
+	}
+}
+
+fun NewSteksKey(nowSec: I64) -> SteksKey ! ProtoError {
+	let idBuf = try RandomBytesChecked(8)
+	var keyID = ReadU64BE(idBuf.AsSlice(), 0)
+	ZeroizeList(idBuf)
+	if keyID == 0u64 {
+		keyID = 1u64
+	}
+	var secret = try RandomArr32()
+	let gcm = match crypto.AesGcm.New256(secret.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			ZeroizeArr32(var secret)
+			return .Err(ProtoError.New(.CryptoFailure, "breeze-mux: steks aes-256-gcm: ${e.ToString()}"))
+		}
+	}
+	.Ok(SteksKey{
+		id: keyID
+		secret: secret
+		aead: .Some(gcm)
+		createdAtSec: nowSec
+		retiredAtSec: 0
+		valid: true
+	})
+}
+
+fun WipeSteksKey(var k: SteksKey) -> Bool {
+	let wasActive = k.valid || !IsAllZero(k.secret.AsSlice())
+	ZeroizeArr32(var k.secret)
+	match k.aead {
+		.Some(gcm) => {
+			var g = gcm
+			g.Zeroize()
+		}
+		.None => {}
+	}
+	k.aead = .None
+	k.id = 0u64
+	k.valid = false
+	k.createdAtSec = 0
+	k.retiredAtSec = 0
+	wasActive
+}
+
+struct SteksState {
+	cur: SteksKey
+	prev: SteksKey
+	closed: Bool
+}
+
+struct SteksCurInfo {
+	curID: U64
+	hasPrev: Bool
+}
+
+struct SteksRotateOut {
+	err: ?ProtoError
+	rotDelta: U64
+	retDelta: U64
+}
+
+/// Manages server-side AES-256-GCM Session Ticket Encryption Keys with 1h automatic
+/// rotation, at most `{current, previous}` keys in memory, <= 10m previous-key grace,
+/// and immediate memory scrubbing upon retirement and `Close()`.
+pub struct STEKSManager {
+	rotationPeriodSec: I64
+	prevGraceSec: I64
+	ticketTTLSec: I64
+	mu: Mutex[SteksState]
+
+	rotations: AtomicCounter
+	retiredKeysCleared: AtomicCounter
+	ticketsSealed: AtomicCounter
+	ticketsOpened: AtomicCounter
+	ticketsRejected: AtomicCounter
+}
+
+def STEKSManager {
+	/// Constructs a `STEKSManager` seeded with a fresh CSPRNG key.
+	pub fun New(cfg: STEKSConfig) -> STEKSManager ! ProtoError {
+		let rot = if cfg.rotationPeriodSec <= 0 {
+			DEFAULT_STEKS_ROTATION_SEC
+		} else {
+			cfg.rotationPeriodSec
+		}
+		let grace = if cfg.prevGraceSec <= 0 || cfg.prevGraceSec > MAX_TICKET_TTL_SEC {
+			DEFAULT_PREV_GRACE_SEC
+		} else {
+			cfg.prevGraceSec
+		}
+		let ttl = if cfg.ticketTTLSec <= 0 || cfg.ticketTTLSec > MAX_TICKET_TTL_SEC {
+			DEFAULT_TICKET_TTL_SEC
+		} else {
+			cfg.ticketTTLSec
+		}
+		let startSec = if cfg.initialNowSec > 0 {
+			cfg.initialNowSec
+		} else {
+			time.SystemTime.Now().UnixSeconds()
+		}
+		let cur = try NewSteksKey(startSec)
+		.Ok(STEKSManager{
+			rotationPeriodSec: rot
+			prevGraceSec: grace
+			ticketTTLSec: ttl
+			mu: Mutex[SteksState].New(SteksState{ cur: cur; prev: EmptySteksKey(); closed: false })
+			rotations: AtomicCounter.New(0u64)
+			retiredKeysCleared: AtomicCounter.New(0u64)
+			ticketsSealed: AtomicCounter.New(0u64)
+			ticketsOpened: AtomicCounter.New(0u64)
+			ticketsRejected: AtomicCounter.New(0u64)
+		})
+	}
+
+	pub fun TicketTTLSec(self) -> I64 {
+		self.ticketTTLSec
+	}
+
+	/// Rotates STEKS immediately at `nowSec`, scrubbing any older previous key.
+	pub fun RotateNowAt(self, nowSec: I64) -> Unit ! ProtoError {
+		let nextKey = try NewSteksKey(nowSec)
+		let res = self.mu.With { st =>
+			if st.closed {
+				var nk = nextKey
+				_ = WipeSteksKey(var nk)
+				return SteksRotateOut{
+					err: .Some(ProtoError.New(.Closed, "breeze-mux: STEKS manager closed"))
+					rotDelta: 0u64
+					retDelta: 0u64
+				}
+			}
+			var retired: U64 = 0u64
+			if st.prev.valid {
+				var oldPrev = st.prev
+				_ = WipeSteksKey(var oldPrev)
+				st.prev = EmptySteksKey()
+				retired += 1u64
+			}
+			if st.cur.valid {
+				var moved = st.cur
+				moved.retiredAtSec = nowSec
+				st.prev = moved
+			}
+			st.cur = nextKey
+			SteksRotateOut{ err: .None; rotDelta: 1u64; retDelta: retired }
+		}
+		match res.err {
+			.Some(e) => return .Err(e)
+			.None => {}
+		}
+		if res.retDelta > 0u64 {
+			_ = self.retiredKeysCleared.Add(res.retDelta)
+		}
+		if res.rotDelta > 0u64 {
+			_ = self.rotations.Add(res.rotDelta)
+		}
+		.Ok(.())
+	}
+
+	pub fun RotateNow(self) -> Unit ! ProtoError {
+		self.RotateNowAt(time.SystemTime.Now().UnixSeconds())
+	}
+
+	/// Checks whether 1h rotation or 10m grace expiry occurred at `nowSec`.
+	pub fun MaybeRotateAt(self, nowSec: I64) -> Unit ! ProtoError {
+		let rotPeriod = self.rotationPeriodSec
+		let prevGrace = self.prevGraceSec
+		let needNewKey = self.mu.With { st =>
+			if st.closed {
+				return false
+			}
+			!st.cur.valid || nowSec - st.cur.createdAtSec >= rotPeriod
+		}
+		let preKey: ?SteksKey = if needNewKey {
+			.Some(try NewSteksKey(nowSec))
+		} else {
+			.None
+		}
+		let res = self.mu.With { st =>
+			if st.closed {
+				match preKey {
+					.Some(k) => {
+						var kp = k
+						_ = WipeSteksKey(var kp)
+					}
+					.None => {}
+				}
+				return SteksRotateOut{
+					err: .Some(ProtoError.New(.Closed, "breeze-mux: STEKS manager closed"))
+					rotDelta: 0u64
+					retDelta: 0u64
+				}
+			}
+			var rotDelta: U64 = 0u64
+			var retDelta: U64 = 0u64
+			if st.prev.valid && st.prev.retiredAtSec > 0 && nowSec - st.prev.retiredAtSec >= prevGrace {
+				var oldPrev = st.prev
+				_ = WipeSteksKey(var oldPrev)
+				st.prev = EmptySteksKey()
+				retDelta += 1u64
+			}
+			if !st.cur.valid || nowSec - st.cur.createdAtSec >= rotPeriod {
+				match preKey {
+					.Some(nextKey) => {
+						let prevCreated = st.cur.createdAtSec
+						if st.prev.valid {
+							var oldPrev = st.prev
+							_ = WipeSteksKey(var oldPrev)
+							st.prev = EmptySteksKey()
+							retDelta += 1u64
+						}
+						if st.cur.valid {
+							var moved = st.cur
+							moved.retiredAtSec = nowSec
+							st.prev = moved
+						}
+						st.cur = nextKey
+						rotDelta += 1u64
+						// If clock jumped past rotationPeriod + prevGrace, retire prev immediately too.
+						if st.prev.valid && prevCreated > 0 && nowSec - prevCreated >= rotPeriod + prevGrace {
+							var expiredPrev = st.prev
+							_ = WipeSteksKey(var expiredPrev)
+							st.prev = EmptySteksKey()
+							retDelta += 1u64
+						}
+					}
+					.None => {}
+				}
+			} else {
+				match preKey {
+					.Some(k) => {
+						var kp = k
+						_ = WipeSteksKey(var kp)
+					}
+					.None => {}
+				}
+			}
+			SteksRotateOut{ err: .None; rotDelta: rotDelta; retDelta: retDelta }
+		}
+		match res.err {
+			.Some(e) => return .Err(e)
+			.None => {}
+		}
+		if res.rotDelta > 0u64 {
+			_ = self.rotations.Add(res.rotDelta)
+		}
+		if res.retDelta > 0u64 {
+			_ = self.retiredKeysCleared.Add(res.retDelta)
+		}
+		.Ok(.())
+	}
+
+	pub fun MaybeRotate(self) -> Unit ! ProtoError {
+		self.MaybeRotateAt(time.SystemTime.Now().UnixSeconds())
+	}
+
+	pub fun Stats(self) -> STEKSStats {
+		let curInfo = self.mu.With { st =>
+			SteksCurInfo{ curID: st.cur.id; hasPrev: st.prev.valid }
+		}
+		STEKSStats{
+			currentKeyID: curInfo.curID
+			hasPrevKey: curInfo.hasPrev
+			rotations: self.rotations.Load()
+			retiredKeysCleared: self.retiredKeysCleared.Load()
+			ticketsSealed: self.ticketsSealed.Load()
+			ticketsOpened: self.ticketsOpened.Load()
+			ticketsRejected: self.ticketsRejected.Load()
+		}
+	}
+
+	/// Immediately scrubs current and previous STEKS keys.
+	pub fun Close(self) {
+		let cleared: U64 = self.mu.With { st =>
+			if st.closed {
+				return 0u64
+			}
+			st.closed = true
+			var n: U64 = 0u64
+			if st.cur.valid {
+				var c = st.cur
+				_ = WipeSteksKey(var c)
+				st.cur = EmptySteksKey()
+				n += 1u64
+			}
+			if st.prev.valid {
+				var p = st.prev
+				_ = WipeSteksKey(var p)
+				st.prev = EmptySteksKey()
+				n += 1u64
+			}
+			n
+		}
+		if cleared > 0u64 {
+			_ = self.retiredKeysCleared.Add(cleared)
+		}
+	}
+}
