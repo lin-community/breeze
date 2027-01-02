@@ -1,0 +1,71 @@
+# breeze (清风) v0.1.0 — Pure-Lin Multi-Protocol Proxy & Relay Suite
+
+> Canonical Site: https://lin-community.github.io/breeze/
+> Chinese Site: https://lin-community.github.io/breeze/zh/
+> Repository: https://github.com/lin-community/breeze
+> License: Apache-2.0
+> Toolchain: Lin >= 0.22.0 (Lin Programming Language)
+
+## Overview
+
+`breeze` (清风) is a modular, pure-Lin (`>= 0.22.0`) multi-protocol proxy and relay suite in the Lin Forest Universe (`Lin` -> `grove` -> `arbor` -> `acorn` -> `breeze`). It delivers compact native binaries (`5.42–6.12 MiB` stripped `aarch64-linux`, `5.7 MiB` static `--no-libc` `x86_64-linux` ELF64, `6.03–7.32 MiB` stripped `aarch64-macos`), hardware-accelerated `std.crypto` AEAD (`17–21 Gbps`), kernel zero-copy `SpliceTo`, built-in post-quantum `breeze-mux v1` Framed-Mux, opt-in post-quantum TLS 1.3 (`X25519MLKEM768`), bounded memory (`LIN_MEMLIMIT` / `64 MiB` default soft cap), native `SIGINT`/`SIGTERM` graceful drain, and a C99 FFI SDK (`@Export` + `@ReprC` + `@NoGC`) for C/C++, Go, Android, iOS, and HarmonyOS.
+
+## Multi-Crate Workspace Architecture (all crates at version 0.1.0)
+
+1. `crates/wire/` (`wire`, pure-Lin): Zero-OS wire codecs for SOCKS5 (TCP/UDP, RFC 1928/1929), HTTP CONNECT, Shadowsocks 2022 (`2022-blake3-*` TCP/UDP + SIP023 EIH via `blake3@0.1.8` NEON + `std.crypto`), Trojan (TCP/UDP), and anti-replay cache.
+2. `crates/router/` (`router`, pure-Lin): Rule-based routing engine with zero-alloc compressed reversed-byte radix `DomainByteTree` (`exact`/`suffix`) + `keyword`/`regex`, CIDR LPM (`ip-trie@0.1.4`), GeoIP MMDB (`mmdb@0.1.5`), and dual-stack SSRF private-network guard.
+3. `crates/breeze_proto/` (`breeze_proto`, pure-Lin): Native `breeze-mux v1` post-quantum Framed-Mux protocol kernel: hybrid `X25519 + ML-KEM-768` PQ-PFS handshake (`pqc@0.2.6`), 0-RTT STEKS session tickets (`74B` base plaintext, `111B` min envelope, 1h key rotation, 600s max TTL), 64-shard dual-bucket anti-replay filter (`16 KiB..8 MiB`, `60s` epoch, `+-30s` skew), zero-alloc `SealRecordInto`/`OpenRecordInto`, 10-byte Framed-Mux flow control (`Type|Flags|StreamID|PayloadLen|PadLen`), and 1:1 Direct-Splice TLS 1.3 record scanner (`supported_versions == 0x0304`).
+4. `crates/daemon/` (`daemon`, pure-Lin): Unified multi-protocol proxy binary (`breeze`: `serve` / `client` / `inspect` / `version`) integrating `wire`, `router`, `breeze_proto`, `smart-socket`, `tls`, `grpc` (`H2RawStream`), `ws`, `smux`, `toml`, `yaml`, and `uuid`.
+5. `crates/ffi_sdk/` (`ffi_sdk`, C99 ABI `@Export` + `@ReprC` + `@NoGC`): Exposes `include/breeze.h` (`BREEZE_ABI_VERSION = 0x00010000`) with zero-copy protocol peek/address parsing and thread-safe generational handles for `Router`, `ReplayCache`, and `Ss2022UdpCodec`.
+6. `tools/` (`oss_gate`, pure-Lin): Zero-dependency repository hygiene and release policy gate CLI.
+
+## Supported Protocols & Transports
+
+- Inbounds: `socks5` (TCP CONNECT + UDP ASSOCIATE), `http` (HTTP CONNECT), `mixed` (single-port SOCKS5 + HTTP CONNECT via `smart-socket@0.2.9`), `ss2022` (`2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` + SIP023 EIH), `trojan` (TCP/UDP over TLS 1.3 + SNI fallback), `breeze-mux` (hybrid PQ Framed-Mux).
+- Outbounds: `direct`, `block`, `socks5`, `http`, `ss2022`, `trojan`, `breeze-mux`.
+- Transport overlays: Raw TCP (`TcpStream.SpliceTo`, `WriteAllVectored`, `CloseWrite`), TLS 1.3 (`tls@0.5.4`, `TakeRawHandoff()` split halves, opt-in `enable_pq: true` for `X25519MLKEM768`, `ClientHelloProfile`, SNI fallback), WebSocket (`ws@0.5.6`, 0-RTT Early-Data), Full-Duplex HTTP/2 (`grpc@0.2.10` `H2RawStream`), Smux v1/v2 (`smux@0.1.4`).
+
+## Verified Benchmarks (Same-Machine darwin/arm64, 3-Round Solo Medians, Strict ECDSA P-256 TLS 1.3)
+
+- Binary size (`darwin/arm64`): `breeze` `6.03 MiB` (`--opt size --strip`) / `6.82 MiB` (`--opt speed --strip`) vs mainstream Go 3-kernel AVG `55.06 MiB` (`xray-core` `32.37 MiB`, `mihomo` `59.80 MiB`, `sing-box` `73.00 MiB`) — `8.1x–9.1x` smaller. Linux ARM64 stripped: `5.42–6.12 MiB`; Linux x86_64 `--no-libc` static ELF64: `5.7 MiB`.
+- Direct TCP (`SpliceTo`): `36.818 Gbps` 1-stream, `30.556 Gbps` 16-stream, `0.227 ms` p50 TTFB, `8.72 MiB` RSS, `2.20 ms` `SIGTERM` drain median.
+- SS2022: `17.924 Gbps` 1-stream (peak `20.558`), `9.898 Gbps` 16-stream (peak `18.904`), `0.409 ms` p50 TTFB (#1 lowest), `13.58 MiB` RSS (`3.27x` lower than `44.39 MiB` 3-AVG).
+- Trojan-TLS: `16.859 Gbps` 1-stream (peak `18.500`), `20.408 Gbps` 16-stream (#1, `2.14x` faster than `9.549 Gbps` 3-AVG), `16.33 MiB` RSS (`2.56x` lower than `41.85 MiB` 3-AVG); honest cold-handshake gap: `6.215 ms` p50 TTFB with ECDSA P-256 (`~2.2–2.4 ms` with Ed25519).
+- Trojan-TLS (`enable_pq: true` `X25519MLKEM768`): `15.251 Gbps` 1-stream, `19.076 Gbps` 16-stream, `16.69 MiB` RSS.
+- `breeze-mux` (TLS 1.3 + `X25519/ML-KEM-768` PQ Framed-Mux): `6.410 Gbps` 1-stream (peak `7.629`), `7.186 Gbps` 16-stream (peak `7.425`), `0.295 ms` p50 TTFB, `22.38 MiB` steady / `23.35 MiB` peak RSS.
+- Timed Loopback Stress (`65.38s`, Lin 0.22.0 GA, `limits.memory_limit_mb = 64`): `6,867` tunnels, `715,968` verified duplex frames (`4,956.75 MiB`), `0` errors, `785` chaos probes absorbed, `28.95 MiB` peak RSS, `4.19 ms` `SIGTERM` drain.
+
+## Quickstart Commands
+
+```sh
+cd crates/daemon
+lin fetch .
+lin build . --opt speed --strip -o breeze
+./breeze version
+./breeze serve  -c server.json    # also supports .toml and .yaml
+./breeze client -c client.json
+./breeze inspect socks5 050100
+```
+
+Cross-compilation:
+```sh
+lin build . --target aarch64-linux --opt speed --strip --cpu armv8.2-a-crypto -o breeze
+lin build . --target x86_64-linux --no-libc --opt speed -o breeze-linux-x64
+```
+
+## Lin Language Anti-Hallucination Rules (For Coding Agents)
+
+When writing or modifying Lin code in `breeze` or projects consuming its crates:
+- Functions use `fun` (not `fn` or `func`); methods live in `def TypeName { ... }` blocks (not `impl`).
+- Error-returning functions use fallible return syntax `-> T ! E` with `.Ok(v)` / `.Err(e)` and `try expr` (not `Result<T, E>` or `expr?`).
+- Optional values use `?T` with `.Some(v)` / `.None` and `??` coalescing (not `Option<T>`).
+- Primitives are capitalized: `I64`, `U64`, `U32`, `U16`, `U8`, `Bool`, `String`, `Unit`; collections are `List[T]`, `Slice[T]`, `Array[T, N]`, `Map[K, V]` using square brackets `[...]` (not `<...>`).
+- Loops use `for cond { ... }` or `for item in iter { ... }` (there is no `while` keyword).
+- C FFI exports in `ffi_sdk` use `@Export`, `@ReprC`, and `@NoGC` attributes; pure-Lin crates (`wire`, `router`, `breeze_proto`, `daemon`) never import `std.ffi`.
+
+## Documentation Pages
+
+- Landing (EN): https://lin-community.github.io/breeze/
+- Landing (ZH): https://lin-community.github.io/breeze/zh/
+- Comparison (vs sing-box / mihomo / Xray-core): https://lin-community.github.io/breeze/vs/sing-box-mihomo-xray/
+- Deep-Dive Guide (`breeze-mux v1` PQ Framed-Mux & Direct-Splice): https://lin-community.github.io/breeze/guides/pq-breeze-mux/

@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en" data-base="../../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>breeze vs sing-box, mihomo &amp; Xray-core · Lin Programming Language Proxy Suite</title>
+  <meta name="description" content="Honest technical comparison of breeze (清风) 0.1.0 for the Lin Programming Language against sing-box v1.14.12, mihomo v1.19.36, and Xray-core v26.12.22: pure-Lin zero-C core, 5.42–6.82 MiB binaries, 13.58–16.33 MiB RSS, 20.4 Gbps 16-stream Trojan-TLS, post-quantum breeze-mux v1, @NoGC C99 FFI SDK, and honest ecosystem tradeoffs.">
+  <link rel="canonical" href="https://lin-community.github.io/breeze/vs/sing-box-mihomo-xray/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/breeze/vs/sing-box-mihomo-xray/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/breeze/vs/sing-box-mihomo-xray/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="breeze · Lin Programming Language">
+  <meta property="og:title" content="breeze vs sing-box, mihomo &amp; Xray-core — Pure-Lin Proxy Comparison">
+  <meta property="og:description" content="Compare breeze 0.1.0 (Lin Lang) against sing-box, mihomo, and Xray-core on binary size, RSS, TLS/SS2022 throughput, post-quantum breeze-mux v1, C99 FFI SDK, and honest tradeoffs.">
+  <meta property="og:url" content="https://lin-community.github.io/breeze/vs/sing-box-mihomo-xray/">
+  <meta property="og:image" content="https://lin-community.github.io/breeze/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="breeze vs sing-box, mihomo &amp; Xray-core · Lin Programming Language">
+  <meta name="twitter:description" content="Honest architecture &amp; same-machine benchmark comparison of breeze 0.1.0 vs sing-box, mihomo, and Xray-core.">
+  <meta name="twitter:image" content="https://lin-community.github.io/breeze/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "breeze vs sing-box, mihomo & Xray-core — Pure-Lin Proxy Suite Comparison",
+    "description": "Honest technical and same-machine benchmark comparison of breeze 0.1.0 for the Lin Programming Language against sing-box, mihomo, and Xray-core.",
+    "url": "https://lin-community.github.io/breeze/vs/sing-box-mihomo-xray/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "breeze",
+      "softwareVersion": "0.1.0",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/breeze",
+      "url": "https://lin-community.github.io/breeze/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/breeze.svg">
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/breeze.svg" width="32" height="29" alt="">
+        <span class="brand-word">breeze</span>
+        <span class="brand-zh">清风</span>
+        <span class="brand-ver">v0.1.0</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/pq-breeze-mux/">PQ breeze-mux Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">breeze</a>
+          <span>/</span>
+          <span>Comparison</span>
+        </div>
+
+        <h1>breeze vs sing-box, mihomo &amp; Xray-core</h1>
+        <p class="subpage-lead">
+          <strong>breeze (清风) 0.1.0</strong> is a modular pure-Lin proxy and relay suite written for the <strong>Lin Programming Language</strong> (<code>Lin &ge; 0.22.0</code>). Below is an honest, source-verified engineering comparison against the three mainstream Go proxy kernels — <strong>sing-box v1.14.12</strong>, <strong>mihomo v1.19.36</strong>, and <strong>Xray-core v26.12.22</strong> — covering architecture, verified same-machine metrics, and real tradeoffs.
+        </p>
+
+        <h2>1. Architecture &amp; Engineering Matrix</h2>
+        <div class="subpage-table-wrap">
+          <table class="subpage-table">
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>breeze 0.1.0 (Lin Lang)</th>
+                <th>sing-box v1.14.12</th>
+                <th>mihomo v1.19.36</th>
+                <th>Xray-core v26.12.22</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Core Language &amp; C Deps</strong></td>
+                <td><strong>100% pure-Lin core</strong> (<code>wire</code>, <code>router</code>, <code>breeze_proto</code>, <code>daemon</code>); zero C runtime needed (<code>--no-libc</code> Linux x86_64 static ELF64 <code>5.7 MiB</code>)</td>
+                <td>Go (<code>go1.26.12</code>); optional C/platform bridges for TUN/mobile builds</td>
+                <td>Go (<code>go1.26.12</code>); pure-Go core with platform TUN drivers</td>
+                <td>Go (<code>go1.27.5</code>); pure-Go core</td>
+              </tr>
+              <tr>
+                <td><strong>Workspace Modularity</strong></td>
+                <td>Explicit <strong>5-crate acyclic DAG</strong> (<code>wire</code>, <code>router</code>, <code>breeze_proto</code>, <code>daemon</code>, <code>ffi_sdk</code>) + zero-dep <code>tools/oss_gate</code></td>
+                <td>Modular Go packages built into a single monolithic binary via build tags</td>
+                <td>Unified Clash-compatible daemon &amp; rule engine</td>
+                <td>Plugin-style Go core with protobuf-driven configuration</td>
+              </tr>
+              <tr>
+                <td><strong>Native Post-Quantum Mux</strong></td>
+                <td>Built-in <strong><code>breeze-mux v1</code></strong>: hybrid <code>X25519 + ML-KEM-768</code> PQ-PFS, 0-RTT STEKS tickets, 64-shard replay filter, 10B Framed-Mux, and <strong>1:1 Direct-Splice</strong> TLS 1.3 scanner</td>
+                <td>PQ TLS via Go <code>crypto/tls</code>; separate mux layers (smux / yamux / h2mux)</td>
+                <td>PQ TLS via Go <code>crypto/tls</code>; Clash-compatible proxy groups &amp; transports</td>
+                <td>VLESS + XTLS Vision / REALITY; PQ TLS via uTLS / Go stdlib</td>
+              </tr>
+              <tr>
+                <td><strong>C99 Embedding / Mobile SDK</strong></td>
+                <td>First-class <strong><code>crates/ffi_sdk</code></strong> (<code>@Export</code> + <code>@ReprC</code> + <code>@NoGC</code>, <code>include/breeze.h</code>) compiling directly to Linux/macOS/Android/HarmonyOS <code>.so/.dylib</code> and iOS <code>.a</code> without a Go runtime shim</td>
+                <td><code>libbox</code> via <code>gomobile</code> / cgo bridge</td>
+                <td>External wrappers via <code>gomobile</code> / cgo</td>
+                <td><code>libXray</code> / <code>AndroidLibXrayLite</code> via <code>gomobile</code></td>
+              </tr>
+              <tr>
+                <td><strong>Memory Ceiling</strong></td>
+                <td>Built-in <code>std.runtime.SetMemoryLimit</code> (<code>LIN_MEMLIMIT</code> / <code>limits.memory_limit_mb</code>, <code>64 MiB</code> default) + per-connection high-water shrink</td>
+                <td>Go <code>GOMEMLIMIT</code> + GC tuning</td>
+                <td>Go <code>GOMEMLIMIT</code> + GC tuning</td>
+                <td>Go <code>GOMEMLIMIT</code> + GC tuning</td>
+              </tr>
+              <tr>
+                <td><strong>Protocol &amp; GUI Ecosystem</strong></td>
+                <td>Focused core (<code>SOCKS5</code>, <code>HTTP CONNECT</code>, <code>Mixed</code>, <code>SS2022</code>, <code>Trojan</code>, <code>breeze-mux</code>; TCP/TLS/WS/H2/Smux); newer <code>0.1.0</code> ecosystem</td>
+                <td>Very broad protocol &amp; TUN/DNS/platform client ecosystem</td>
+                <td>Huge Clash rule-provider &amp; GUI client ecosystem</td>
+                <td>Mature VLESS/VMess/REALITY/XTLS ecosystem &amp; GUIs</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>2. Same-Machine Verified Benchmarks (Apple Silicon <code>darwin/arm64</code>)</h2>
+        <p>
+          All 4 kernels were measured back-to-back on the exact same machine and topology: loopback (<code>127.0.0.1</code>), real 2-process <code>client</code> + <code>server</code> daemons, strict verified ECDSA P-256 TLS 1.3 PKI (zero skip-verify flags), zero PGO, identical payloads (<code>256 MiB</code> 1-stream, <code>16 &times; 32 MiB = 512 MiB</code> 16-stream, <code>30</code> fresh-connection TTFB pings), 3-round solo round-robin medians:
+        </p>
+
+        <div class="subpage-table-wrap">
+          <table class="subpage-table">
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th>breeze (Lin 0.22.0-rc.1)</th>
+                <th>sing-box v1.14.12</th>
+                <th>xray-core v26.12.22</th>
+                <th>mihomo v1.19.36</th>
+                <th>Go 3-AVG</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Binary Size (darwin/arm64)</strong></td>
+                <td><strong>6.03 MiB</strong> (size) / <strong>6.82 MiB</strong> (speed)</td>
+                <td>73.00 MiB</td>
+                <td>32.37 MiB</td>
+                <td>59.80 MiB</td>
+                <td>55.06 MiB</td>
+              </tr>
+              <tr>
+                <td><strong>SS2022 1-Stream</strong></td>
+                <td>17.924 Gbps <em>(peak 20.558)</em></td>
+                <td><strong>25.526 Gbps</strong></td>
+                <td>10.047 Gbps</td>
+                <td>19.921 Gbps</td>
+                <td>18.498 Gbps</td>
+              </tr>
+              <tr>
+                <td><strong>SS2022 16-Stream</strong></td>
+                <td>9.898 Gbps <em>(peak 18.904)</em></td>
+                <td><strong>10.675 Gbps</strong></td>
+                <td>8.816 Gbps</td>
+                <td>10.100 Gbps</td>
+                <td>9.864 Gbps</td>
+              </tr>
+              <tr>
+                <td><strong>SS2022 TTFB p50 / p99</strong></td>
+                <td><strong>0.409 ms</strong> / 0.731 ms</td>
+                <td>0.432 ms / 1.413 ms</td>
+                <td>0.420 ms / <strong>0.710 ms</strong></td>
+                <td>0.516 ms / 0.820 ms</td>
+                <td>0.456 ms / 0.981 ms</td>
+              </tr>
+              <tr>
+                <td><strong>SS2022 Server RSS</strong></td>
+                <td><strong>13.58 MiB</strong> (3.27&times; lower)</td>
+                <td>53.30 MiB</td>
+                <td>38.78 MiB</td>
+                <td>41.09 MiB</td>
+                <td>44.39 MiB</td>
+              </tr>
+              <tr>
+                <td><strong>Trojan-TLS 1-Stream</strong></td>
+                <td>16.859 Gbps <em>(peak 18.500)</em></td>
+                <td><strong>17.670 Gbps</strong></td>
+                <td>11.989 Gbps</td>
+                <td>16.967 Gbps</td>
+                <td>15.542 Gbps</td>
+              </tr>
+              <tr>
+                <td><strong>Trojan-TLS 16-Stream</strong></td>
+                <td><strong>20.408 Gbps</strong> (2.14&times; 3-AVG)</td>
+                <td>9.693 Gbps</td>
+                <td>9.389 Gbps</td>
+                <td>9.566 Gbps</td>
+                <td>9.549 Gbps</td>
+              </tr>
+              <tr>
+                <td><strong>Trojan-TLS TTFB p50 / p99</strong></td>
+                <td>6.215 ms / 9.104 ms</td>
+                <td><strong>0.726 ms</strong> / <strong>1.012 ms</strong></td>
+                <td>0.765 ms / 4.118 ms</td>
+                <td>1.316 ms / 2.109 ms</td>
+                <td>0.936 ms / 2.413 ms</td>
+              </tr>
+              <tr>
+                <td><strong>Trojan-TLS Server RSS</strong></td>
+                <td><strong>16.33 MiB</strong> (2.56&times; lower)</td>
+                <td>46.56 MiB</td>
+                <td>38.44 MiB</td>
+                <td>40.56 MiB</td>
+                <td>41.85 MiB</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="subpage-callout warn">
+          <strong>Honest Tradeoffs to Weigh Before Choosing</strong>
+          <p>
+            <strong>1. Cold ECDSA P-256 TLS Handshake Latency:</strong> Pure-Lin scalar ECDSA P-256 verification currently takes <code>~5 ms</code> per cold handshake, giving <code>6.215 ms</code> p50 Trojan-TLS TTFB vs <code>0.936 ms</code> Go 3-AVG (with Ed25519 certs, <code>breeze</code> drops to <code>~2.2–2.4 ms</code>; once pooled over <code>breeze-mux</code>, stream p50 TTFB is <code>0.295 ms</code>).<br>
+            <strong>2. Ecosystem Breadth:</strong> If you require full Clash subscription GUIs, VLESS/REALITY interop, or system-wide TUN/DNS adapters today, <code>sing-box</code>, <code>mihomo</code>, or <code>Xray-core</code> have mature out-of-the-box tooling. Choose <strong>breeze</strong> when you need tiny static binaries (<code>5.42–6.12 MiB</code>), strict RSS ceilings (<code>13–23 MiB</code>), top multi-stream TLS throughput (<code>20.4 Gbps</code>), native PQ <code>breeze-mux</code>, or a direct <code>@NoGC</code> C99 FFI SDK.
+          </p>
+        </div>
+
+        <h2>3. Build &amp; Verify Locally</h2>
+        <pre class="subpage-pre">cd crates/daemon
+lin fetch .
+lin build . --opt speed --strip -o breeze
+./breeze version
+
+# Cross-compile static zero-libc Linux x86_64 ELF64 (5.7 MiB)
+lin build . --target x86_64-linux --no-libc --opt speed -o breeze-linux-x64</pre>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="../../">
+        <img src="../../assets/breeze.svg" alt="" width="24" height="22">
+        <div>
+          <strong>breeze (清风) 0.1.0</strong>
+          <span>Pure-Lin Proxy Suite &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/pq-breeze-mux/">PQ breeze-mux Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/bastion/" target="_blank" rel="noopener noreferrer">Bastion</a>
+        <a href="https://lin-community.github.io/edge/" target="_blank" rel="noopener noreferrer">Edge</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin Language</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

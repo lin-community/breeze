@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <url>
+    <loc>https://lin-community.github.io/breeze/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://lin-community.github.io/breeze/"/>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/breeze/zh/"/>
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/breeze/"/>
+    <changefreq>weekly</changefreq>
+    <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/breeze/zh/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://lin-community.github.io/breeze/"/>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/breeze/zh/"/>
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/breeze/"/>
+    <changefreq>weekly</changefreq>
+    <priority>0.95</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/breeze/vs/sing-box-mihomo-xray/</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/breeze/guides/pq-breeze-mux/</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/breeze/llms.txt</loc>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+</urlset>

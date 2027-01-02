@@ -1,0 +1,615 @@
+<!doctype html>
+<html lang="zh-CN" data-base="../" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>breeze（清风）0.1.0 · 面向 Lin 编程语言的纯 Lin 多协议代理与中继套件</title>
+  <meta name="description" content="面向 Lin 编程语言（Lin Programming Language / Lin Lang）的纯 Lin（>= 0.22.0）五 Crate 多协议代理套件 breeze（清风）0.1.0：Linux ARM64 5.42–6.12 MiB、--no-libc x86_64 5.7 MiB、16 流 Trojan-TLS 20.4 Gbps、SS2022 仅 13.58 MiB RSS、内置后量子 breeze-mux v1（X25519 + ML-KEM-768）与 @NoGC C99 FFI SDK。">
+  <link rel="canonical" href="https://lin-community.github.io/breeze/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/breeze/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/breeze/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/breeze/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="breeze（清风）· Lin 编程语言">
+  <meta property="og:title" content="breeze（清风）0.1.0 · 纯 Lin 后量子多协议代理与中继套件">
+  <meta property="og:description" content="5.42 MiB Linux ARM64 紧凑二进制、20.4 Gbps 16 流 Trojan-TLS、13.58 MiB SS2022 内存、原生后量子 breeze-mux v1 与 C99 FFI SDK。">
+  <meta property="og:url" content="https://lin-community.github.io/breeze/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/breeze/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="breeze（清风）0.1.0 · Lin 编程语言纯 Lin 代理套件">
+  <meta name="twitter:description" content="5.42 MiB Linux ARM64、20.4 Gbps 16 流 Trojan-TLS、13.58 MiB SS2022 RSS、后量子 breeze-mux v1 与 C99 FFI SDK。">
+  <meta name="twitter:image" content="https://lin-community.github.io/breeze/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "breeze",
+    "alternateName": "breeze（清风）· Lin Programming Language",
+    "inLanguage": "zh-CN",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Android, iOS, HarmonyOS",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.1.0",
+    "codeRepository": "https://github.com/lin-community/breeze",
+    "url": "https://lin-community.github.io/breeze/zh/",
+    "description": "面向 Lin 编程语言的纯 Lin（>= 0.22.0）模块化多协议代理与中继套件，内置后量子 breeze-mux v1（X25519 + ML-KEM-768）、SS2022、Trojan-TLS、SOCKS5、HTTP CONNECT 与 C99 FFI SDK。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/breeze.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (q === "light" || q === "dark") theme = q;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M7 17 17 7M8 7h9v9"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+  </svg>
+
+  <a class="skip" href="#matrix">跳转到正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/breeze.svg" width="32" height="29" alt="">
+        <span class="brand-word">breeze</span>
+        <span class="brand-zh">清风</span>
+        <span class="brand-ver">v0.1.0</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#matrix">协议矩阵</a>
+        <a href="#crates">五 Crate 架构</a>
+        <a href="#benchmarks">性能基准</a>
+        <a href="#ffi">C99 SDK</a>
+        <a href="../vs/sing-box-mihomo-xray/">内核对比</a>
+        <a href="../guides/pq-breeze-mux/">后量子指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="lang-btn" id="langBtn" type="button" aria-label="切换到英文">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </button>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn github-btn" href="https://github.com/lin-community/breeze" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="hero-backdrop" aria-hidden="true">
+        <div class="hero-grid"></div>
+        <div class="hero-aura"></div>
+        <div class="hero-rail"></div>
+      </div>
+
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <div class="badge-row">
+            <span class="pill pill-pure">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.1.0 &middot; 纯 Lin 核心 &middot; 五 Crate 模块化套件</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+
+          <h1 id="heroTitle">纯 Lin 打造的后量子多协议代理与中继套件。</h1>
+
+          <p class="hero-lead">
+            源自 Lin 森林宇宙（<code>Lin</code> &rarr; <code>grove</code> &rarr; <code>arbor</code> &rarr; <code>acorn</code> &rarr; <strong><code>breeze</code> 清风</strong>）：提供极致紧凑原生二进制（Linux ARM64 <code>5.42–6.12 MiB</code>，<code>--no-libc</code> 静态 x86_64 <code>5.7 MiB</code>）、硬件 <code>std.crypto</code> AEAD（<code>17–21 Gbps</code>）、内核零拷贝 <code>SpliceTo</code>、内置后量子 <code>breeze-mux v1</code>（<code>X25519 + ML-KEM-768</code>）、<code>LIN_MEMLIMIT</code> 内存封顶与可嵌入 C/C++、Go、Android、iOS、HarmonyOS 的 <code>@NoGC</code> C99 FFI SDK。
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn primary" href="#matrix">
+              <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+              <span>浏览协议矩阵</span>
+            </a>
+            <a class="btn secondary-lg" href="../guides/pq-breeze-mux/">
+              <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
+              <span>breeze-mux v1 指南</span>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="cd crates/daemon && lin build . --opt speed --strip -o breeze" aria-label="复制构建命令">
+              <span class="prompt">$</span>
+              <code>lin build . --opt speed --strip -o breeze</code>
+              <span class="cmd-copy-state" aria-hidden="true">
+                <svg class="icon icon-copy"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick"><use href="#i-tick"></use></svg>
+              </span>
+            </button>
+          </div>
+
+          <div class="kpi-strip" aria-label="核心实测指标">
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-cyan">5.42 MiB</strong>
+              <span class="kpi-label">Linux ARM64 精简体积（比 Go 3 均值小 9.1&times;）</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-sky">20.4 Gbps</strong>
+              <span class="kpi-label">16 流 Trojan-TLS 全场第一（2.14&times; 均值）</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-teal">13.58 MiB</strong>
+              <span class="kpi-label">SS2022 服务端 RSS（比 3 均值低 3.27&times;）</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-amber">0.295 ms</strong>
+              <span class="kpi-label">后量子 breeze-mux v1 复用流中位 TTFB</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-preview">
+          <div class="code-window hero-code-card">
+            <div class="window-head">
+              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <div class="window-tabs" role="tablist" aria-label="真实命令与配置示例">
+                <button type="button" class="win-tab active" role="tab" aria-selected="true" data-hero-tab="quickstart">快速上手</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="cross">交叉编译</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="mux_cfg">breeze-mux</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="ffi_c">C99 SDK</button>
+              </div>
+              <button class="copy-btn" id="heroCopyBtn" type="button">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>复制</span>
+              </button>
+            </div>
+            <pre class="code-body" id="heroCode" tabindex="0"><code></code></pre>
+            <div class="window-foot">
+              <span class="foot-tag" id="heroFootTag"></span>
+              <a class="foot-link" id="heroFootLink" href="../guides/pq-breeze-mux/">
+                <span id="heroFootHint"></span>
+                <svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="matrix" class="section alternate" aria-labelledby="matrixTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">交互式协议与传输矩阵</span>
+            <h2 id="matrixTitle">按场景筛选协议、帧开销与实测吞吐</h2>
+            <p class="section-sub">覆盖全部 8 种 <code>breeze</code> 核心协议与传输叠加层，实时对比密钥交换、线格式开销、README 可溯源实测数据及可一键复制的守护进程配置片段。</p>
+          </div>
+        </div>
+
+        <div class="filter-bar" role="group" aria-label="按类别筛选协议">
+          <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">全部 (8)</button>
+          <button type="button" class="filter-btn" data-filter="tunnel" aria-pressed="false">加密隧道协议 (3)</button>
+          <button type="button" class="filter-btn" data-filter="inbound" aria-pressed="false">本地代理入站 (2)</button>
+          <button type="button" class="filter-btn" data-filter="transport" aria-pressed="false">传输叠加层 (3)</button>
+        </div>
+
+        <div class="matrix-layout">
+          <div class="matrix-left">
+            <div class="proto-grid" id="protoGrid"></div>
+          </div>
+
+          <div class="matrix-right">
+            <div class="inspector-card">
+              <div class="inspector-head">
+                <h3 id="inspTitle">breeze-mux v1 PQ</h3>
+                <span class="pill pill-pure" id="inspBadge">原生后量子复用</span>
+              </div>
+              <p class="inspector-desc" id="inspDesc"></p>
+              <div class="spec-grid">
+                <div class="spec-cell">
+                  <span class="spec-label">密钥交换 / 加密套件</span>
+                  <span class="spec-val" id="inspKex"></span>
+                </div>
+                <div class="spec-cell">
+                  <span class="spec-label">线格式开销 / I/O 机制</span>
+                  <span class="spec-val" id="inspWire"></span>
+                </div>
+                <div class="spec-cell">
+                  <span class="spec-label">实测吞吐</span>
+                  <span class="spec-val" id="inspThroughput"></span>
+                </div>
+                <div class="spec-cell">
+                  <span class="spec-label">TTFB / RSS / 压测表现</span>
+                  <span class="spec-val" id="inspLatency"></span>
+                </div>
+              </div>
+            </div>
+
+            <div class="code-window compact">
+              <div class="window-head">
+                <span class="window-title">breeze 配置片段（支持 JSON / TOML / YAML）</span>
+                <button class="copy-btn" id="inspCopyBtn" type="button">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span>复制</span>
+                </button>
+              </div>
+              <pre class="code-body" id="inspCode" tabindex="0"><code></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="crates" class="section" aria-labelledby="cratesTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">多 Crate 工作区 DAG</span>
+            <h2 id="cratesTitle">五 Crate 无环分层架构 + 开源发布门禁</h2>
+            <p class="section-sub">严格拆分零 OS 编解码内核、规则路由引擎、后量子 <code>breeze-mux</code> 内核、多协议守护进程与 C99 FFI 边界，统一版本 <code>0.1.0</code>（<code>Lin &ge; 0.22.0</code>）。</p>
+          </div>
+          <span class="pill pill-teal">4 个纯 Lin Crate + 1 个 C99 ABI SDK</span>
+        </div>
+
+        <div class="dag-flow">
+          <article class="crate-card">
+            <div class="crate-head">
+              <code>crates/wire/</code>
+              <span class="pill pill-pure">纯 Lin</span>
+            </div>
+            <p>零 OS 依赖线格式编解码内核：SOCKS5（TCP/UDP，RFC 1928/1929）、HTTP CONNECT、Shadowsocks 2022（<code>2022-blake3-*</code> TCP/UDP + SIP023 EIH）、Trojan（TCP/UDP）与防重放缓存。</p>
+            <div class="crate-deps">
+              <span class="dep-tag">blake3 &ge; 0.1.8 (NEON)</span>
+              <span class="dep-tag">std.crypto</span>
+            </div>
+          </article>
+
+          <article class="crate-card teal">
+            <div class="crate-head">
+              <code>crates/router/</code>
+              <span class="pill pill-pure">纯 Lin</span>
+            </div>
+            <p>规则路由引擎：零分配压缩反转字节基数树 <code>DomainByteTree</code>（<code>exact</code>/<code>suffix</code>）+ <code>keyword</code>/<code>regex</code>、CIDR 最长前缀匹配、GeoIP MMDB 与双栈 SSRF 私网防护。</p>
+            <div class="crate-deps">
+              <span class="dep-tag">ip-trie &ge; 0.1.2</span>
+              <span class="dep-tag">mmdb &ge; 0.1.3</span>
+            </div>
+          </article>
+
+          <article class="crate-card sky">
+            <div class="crate-head">
+              <code>crates/breeze_proto/</code>
+              <span class="pill pill-pure">纯 Lin</span>
+            </div>
+            <p>Breeze 原生后量子 Framed-Mux 内核（<code>breeze-mux v1</code>）：混合 <code>X25519 + ML-KEM-768</code> 握手、0-RTT STEKS 票据、64 分片防重放、零分配 <code>SealRecordInto</code>/<code>OpenRecordInto</code>、10B Framed-Mux 与 Direct-Splice TLS 1.3 扫描器。</p>
+            <div class="crate-deps">
+              <span class="dep-tag">pqc &ge; 0.2.2</span>
+              <span class="dep-tag">uuid &ge; 0.1.5</span>
+            </div>
+          </article>
+        </div>
+
+        <div class="dag-connector">组合为原生可执行守护进程与跨语言 C ABI 边界</div>
+
+        <div class="dag-row-top">
+          <article class="crate-card">
+            <div class="crate-head">
+              <code>crates/daemon/</code>
+              <span class="pill pill-pure">纯 Lin 守护进程</span>
+            </div>
+            <p>统一多协议代理二进制（<code>breeze</code>：<code>serve</code> / <code>client</code> / <code>inspect</code> / <code>version</code>），支持 <code>LIN_MEMLIMIT</code>（默认 <code>64 MiB</code> 软上限）、原生 <code>SIGINT</code>/<code>SIGTERM</code> 优雅停机与 JSON/TOML/YAML 配置，配套零依赖 <code>tools/oss_gate</code> 开源门禁 CLI。</p>
+            <div class="crate-deps">
+              <span class="dep-tag">wire + router + breeze_proto</span>
+              <span class="dep-tag">smart-socket</span>
+              <span class="dep-tag">tls</span>
+              <span class="dep-tag">grpc H2RawStream</span>
+              <span class="dep-tag">ws</span>
+              <span class="dep-tag">smux</span>
+              <span class="dep-tag">toml / yaml</span>
+            </div>
+          </article>
+
+          <article class="crate-card amber">
+            <div class="crate-head">
+              <code>crates/ffi_sdk/</code>
+              <span class="pill pill-amber">C99 ABI (@Export)</span>
+            </div>
+            <p>稳定 C99 ABI SDK（<code>include/breeze.h</code>，<code>BREEZE_ABI_VERSION = 0x00010000</code>），提供 <code>@NoGC</code> 零拷贝协议探测与地址解析，以及线程安全代际句柄 <code>Router</code>、<code>ReplayCache</code>、<code>Ss2022UdpCodec</code>。</p>
+            <div class="crate-deps">
+              <span class="dep-tag">wire + router</span>
+              <span class="dep-tag">@Export + @ReprC + @NoGC</span>
+              <span class="dep-tag">C / C++ / Go / Android / iOS / HarmonyOS</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="section alternate" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">同机同拓扑 4 内核公平实测</span>
+            <h2 id="benchTitle">Lin 0.22.0 基准评测与定时回环压测</h2>
+            <p class="section-sub">全部 4 个内核在 Apple Silicon（<code>darwin/arm64</code>）本机回环串行轮转实测：真实双进程 <code>client</code> + <code>server</code>，严格 ECDSA P-256 TLS 1.3 PKI 证书校验（全内核禁用跳过校验），零 PGO，单流 <code>256 MiB</code> / 16 流 <code>512 MiB</code>，3 轮中位数。</p>
+          </div>
+          <a class="btn secondary" href="../vs/sing-box-mihomo-xray/">
+            <span>查看完整内核对比</span>
+            <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+          </a>
+        </div>
+
+        <div class="bench-kpi-grid">
+          <div class="bench-kpi">
+            <code>二进制体积 (darwin/arm64)</code>
+            <strong>6.03 <small>MiB</small></strong>
+            <span><code>--opt size --strip</code>（speed <code>6.82 MiB</code>）对比 Go 3 均值 <code>55.06 MiB</code> &middot; Linux ARM64 <code>5.42 MiB</code></span>
+          </div>
+          <div class="bench-kpi">
+            <code>直连 TCP (SpliceTo)</code>
+            <strong>36.82 <small>Gbps</small></strong>
+            <span>16 流 <code>30.556 Gbps</code> &middot; p50 TTFB <code>0.227 ms</code> &middot; <code>8.72 MiB</code> RSS &middot; 优雅停机 <code>2.20 ms</code></span>
+          </div>
+          <div class="bench-kpi">
+            <code>Trojan-TLS 16 流</code>
+            <strong>20.41 <small>Gbps</small></strong>
+            <span>全场第一（均值 <code>9.549 Gbps</code> 的 <code>2.14&times;</code>）&middot; <code>16.33 MiB</code> RSS &middot; 后量子模式 <code>19.08 Gbps</code></span>
+          </div>
+          <div class="bench-kpi">
+            <code>65.38s 并发压测与混沌</code>
+            <strong>715,968 <small>帧</small></strong>
+            <span><code>6,867</code> 隧道（<code>4,956.75 MiB</code>），<code>0</code> 错误，吸收 <code>785</code> 混沌探针，峰值 RSS <code>28.95 MiB</code></span>
+          </div>
+        </div>
+
+        <div class="table-card">
+          <div class="table-card-head">
+            <h3>4 内核协议中位数对比（SS2022 与 Trojan-TLS，3 轮串行轮转）</h3>
+            <span class="pill">breeze (Lin 0.22.0-rc.1) vs sing-box v1.14.12 / xray-core v26.12.22 / mihomo v1.19.36</span>
+          </div>
+          <div class="table-wrap" role="region" aria-label="4 内核基准评测表" tabindex="0">
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th scope="col">协议 / 指标</th>
+                  <th scope="col" class="num">breeze</th>
+                  <th scope="col" class="num">sing-box v1.14.12</th>
+                  <th scope="col" class="num">xray-core v26.12.22</th>
+                  <th scope="col" class="num">mihomo v1.19.36</th>
+                  <th scope="col" class="num">主流 3-AVG</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>二进制体积 (darwin/arm64, MiB)</strong></td>
+                  <td class="num win">6.03 / 6.82</td>
+                  <td class="num">73.00</td>
+                  <td class="num">32.37</td>
+                  <td class="num">59.80</td>
+                  <td class="num">55.06</td>
+                </tr>
+                <tr>
+                  <td>SS2022 单流吞吐 (Gbps)</td>
+                  <td class="num win">17.924 (峰值 20.558)</td>
+                  <td class="num">25.526</td>
+                  <td class="num">10.047</td>
+                  <td class="num">19.921</td>
+                  <td class="num">18.498</td>
+                </tr>
+                <tr>
+                  <td>SS2022 16 流吞吐 (Gbps)</td>
+                  <td class="num win">9.898 (峰值 18.904)</td>
+                  <td class="num">10.675</td>
+                  <td class="num">8.816</td>
+                  <td class="num">10.100</td>
+                  <td class="num">9.864</td>
+                </tr>
+                <tr>
+                  <td>SS2022 TTFB p50 / p99 (ms)</td>
+                  <td class="num win">0.409 / 0.731</td>
+                  <td class="num">0.432 / 1.413</td>
+                  <td class="num">0.420 / 0.710</td>
+                  <td class="num">0.516 / 0.820</td>
+                  <td class="num">0.456 / 0.981</td>
+                </tr>
+                <tr>
+                  <td>SS2022 服务端 RSS (MiB)</td>
+                  <td class="num win">13.58</td>
+                  <td class="num">53.30</td>
+                  <td class="num">38.78</td>
+                  <td class="num">41.09</td>
+                  <td class="num">44.39</td>
+                </tr>
+                <tr>
+                  <td>Trojan-TLS 单流吞吐 (Gbps)</td>
+                  <td class="num win">16.859 (峰值 18.500)</td>
+                  <td class="num">17.670</td>
+                  <td class="num">11.989</td>
+                  <td class="num">16.967</td>
+                  <td class="num">15.542</td>
+                </tr>
+                <tr>
+                  <td><strong>Trojan-TLS 16 流吞吐 (Gbps)</strong></td>
+                  <td class="num win">20.408 (峰值 20.460)</td>
+                  <td class="num">9.693</td>
+                  <td class="num">9.389</td>
+                  <td class="num">9.566</td>
+                  <td class="num">9.549</td>
+                </tr>
+                <tr>
+                  <td>Trojan-TLS TTFB p50 / p99 (ms)</td>
+                  <td class="num warn">6.215 / 9.104</td>
+                  <td class="num">0.726 / 1.012</td>
+                  <td class="num">0.765 / 4.118</td>
+                  <td class="num">1.316 / 2.109</td>
+                  <td class="num">0.936 / 2.413</td>
+                </tr>
+                <tr>
+                  <td>Trojan-TLS 服务端 RSS (MiB)</td>
+                  <td class="num win">16.33</td>
+                  <td class="num">46.56</td>
+                  <td class="num">38.44</td>
+                  <td class="num">40.56</td>
+                  <td class="num">41.85</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="honest-grid">
+          <div class="honest-card strength">
+            <h3>breeze 的显著优势</h3>
+            <ul>
+              <li><strong>体积小 8.1&times;–9.1&times;</strong>：<code>darwin/arm64</code> 仅 <code>6.03–6.82 MiB</code>，<code>aarch64-linux</code> 仅 <code>5.42–6.12 MiB</code>，<code>x86_64-linux --no-libc</code> 静态 ELF64 仅 <code>5.7 MiB</code>。</li>
+              <li><strong>内存低 2.56&times;–3.27&times;</strong>：SS2022 <code>13.58 MiB</code>、Trojan-TLS <code>16.33 MiB</code>，配合默认 <code>64 MiB</code> <code>LIN_MEMLIMIT</code> 全面领先 Go 内核。</li>
+              <li><strong>16 流 Trojan-TLS 20.408 Gbps 全场第一</strong>（均值 <code>2.14&times;</code>），SS2022 p50 TTFB <code>0.409 ms</code> 全场最低。</li>
+              <li><strong>内置后量子 <code>breeze-mux</code></strong>：双层 AEAD + <code>X25519 + ML-KEM-768</code> 下实测 <code>6.41–7.19 Gbps</code>、<code>0.295 ms</code> 复用流中位 TTFB。</li>
+            </ul>
+          </div>
+          <div class="honest-card gap">
+            <h3>客观短板与测试边界</h3>
+            <ul>
+              <li><strong>ECDSA P-256 冷握手 TTFB</strong>：<code>6.215 ms</code>（对比均值 <code>0.936 ms</code>），主因纯 Lin 标量 ECDSA P-256 验签约占 <code>5 ms</code>（使用 Ed25519 证书可降至 <code>~2.2–2.4 ms</code>，后续 <code>std.crypto</code> 蒙哥马利/汇编 P-256 将补齐）。</li>
+              <li><strong>长稳压测披露</strong>：已完成 <code>65.38s</code> 本机回环并发压测与混沌验证（<code>6,867</code> 隧道、<code>0</code> 错误、<code>4.19 ms</code> <code>SIGTERM</code> 停机），未在本机执行 24h <code>x86_64-linux</code> 生产长稳压测。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="ffi" class="section" aria-labelledby="ffiTitle">
+      <div class="container">
+        <div class="ffi-grid">
+          <div>
+            <span class="eyebrow">可嵌入 C99 ABI SDK</span>
+            <h2 id="ffiTitle">一套内核嵌入 C/C++、Go、Android、iOS 与 HarmonyOS</h2>
+            <p class="section-sub"><code>crates/ffi_sdk/include/breeze.h</code> 提供稳定 C99 ABI（<code>BREEZE_ABI_VERSION = 0x00010000</code>），包含 <code>@NoGC</code> 零拷贝热路径以及线程安全、防重复释放的代际句柄。</p>
+            <div class="target-pills" aria-label="支持的 FFI 构建目标">
+              <span class="target-pill">aarch64-linux (.so)</span>
+              <span class="target-pill">aarch64-macos (.dylib)</span>
+              <span class="target-pill">aarch64-android (.so)</span>
+              <span class="target-pill">aarch64-ios (.a)</span>
+              <span class="target-pill">aarch64-ohos (.so)</span>
+            </div>
+            <ul class="check-list">
+              <li><code>@NoGC</code> 零拷贝无状态解析：<code>breeze_peek_protocol</code>、<code>breeze_parse_target_addr</code>、<code>breeze_socks5_decode_udp_header</code></li>
+              <li>线程安全代际句柄：<code>Router</code>、<code>ReplayCache</code>、<code>Ss2022UdpCodec</code></li>
+              <li>清晰边界隔离：<code>wire</code>、<code>router</code>、<code>breeze_proto</code>、<code>daemon</code> 保持 100% 纯 Lin 零 FFI</li>
+            </ul>
+          </div>
+
+          <div class="code-window compact">
+            <div class="window-head">
+              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <span class="window-title">crates/ffi_sdk · 多平台产物构建</span>
+              <button class="copy-btn" type="button" data-copy="cd crates/ffi_sdk && lin fetch . && lin build --target aarch64-linux --shared -o lib/libbreeze_sdk.so .">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>复制</span>
+              </button>
+            </div>
+            <pre class="code-body" tabindex="0"><code>cd crates/ffi_sdk
+lin fetch .
+
+# Linux 与 macOS ARM64 动态库
+lin build --target aarch64-linux --shared -o lib/libbreeze_sdk.so .
+lin build --target aarch64-macos --shared -o lib/libbreeze_sdk.dylib .
+
+# 移动端产物（Android JNI / iOS XCFramework）
+lin build --target aarch64-android --shared -o lib/libbreeze_sdk_android_arm64.so .
+lin build --target aarch64-ios     --static -o lib/libbreeze_sdk_ios_arm64.a .</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="ecosystem" class="section alternate" aria-labelledby="ecoTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Lin 森林宇宙与深度专题</span>
+            <h2 id="ecoTitle">为开发者与 AI 编程助手设计</h2>
+          </div>
+        </div>
+        <div class="forest-grid">
+          <article class="forest-card">
+            <h3>breeze 对比 sing-box、mihomo 与 Xray-core</h3>
+            <p>围绕二进制体积、内存封顶、后量子准备度、C99 FFI 嵌入与生态成熟度展开客观架构与同机基准对比。</p>
+            <a class="text-link" href="../vs/sing-box-mihomo-xray/"><span>阅读对比文档</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+          </article>
+          <article class="forest-card">
+            <h3>深入解析 breeze-mux v1 后量子 Framed-Mux</h3>
+            <p>字节级拆解混合 <code>X25519 + ML-KEM-768</code> 握手、0-RTT STEKS 票据、64 分片防重放、10B 帧格式与 1:1 Direct-Splice TLS 1.3 扫描器。</p>
+            <a class="text-link" href="../guides/pq-breeze-mux/"><span>阅读技术指南</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+          </article>
+          <article class="forest-card">
+            <h3>森林宇宙生态与 llms.txt</h3>
+            <p>与 Grove、Arbor、Acorn、Bastion、Edge 共同构成纯 Lin 森林宇宙；可直接将 <code>llms.txt</code> 喂给 AI 编程助手。</p>
+            <a class="text-link" href="../llms.txt"><span>打开 llms.txt</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="#top">
+        <img src="../assets/breeze.svg" alt="" width="24" height="22">
+        <div>
+          <strong>breeze（清风）0.1.0</strong>
+          <span>纯 Lin 多协议代理套件 &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="页脚导航">
+        <a href="../">English</a>
+        <a href="../vs/sing-box-mihomo-xray/">对比 sing-box / mihomo / Xray</a>
+        <a href="../guides/pq-breeze-mux/">PQ breeze-mux 指南</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/bastion/" target="_blank" rel="noopener noreferrer">Bastion</a>
+        <a href="https://lin-community.github.io/edge/" target="_blank" rel="noopener noreferrer">Edge</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin 编程语言</a>
+        <a href="https://github.com/lin-community/breeze" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../index.js"></script>
+</body>
+</html>

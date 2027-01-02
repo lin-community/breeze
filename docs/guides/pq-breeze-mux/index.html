@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en" data-base="../../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>breeze-mux v1 Post-Quantum Framed-Mux Guide · Lin Programming Language</title>
+  <meta name="description" content="Deep-dive engineering guide to breeze-mux v1 in breeze 0.1.0 for the Lin Programming Language: hybrid X25519 + ML-KEM-768 handshake, 0-RTT STEKS session tickets, 64-shard dual-bucket anti-replay filter, 10-byte Framed-Mux flow control, and 1:1 Direct-Splice TLS 1.3 record scanner.">
+  <link rel="canonical" href="https://lin-community.github.io/breeze/guides/pq-breeze-mux/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/breeze/guides/pq-breeze-mux/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/breeze/guides/pq-breeze-mux/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="breeze · Lin Programming Language">
+  <meta property="og:title" content="Inside breeze-mux v1: Hybrid X25519 + ML-KEM-768, 0-RTT STEKS &amp; Direct-Splice">
+  <meta property="og:description" content="Byte-level wire architecture, 64-shard anti-replay, 10-byte Framed-Mux, and 1:1 Direct-Splice TLS 1.3 scanning in pure-Lin breeze_proto 0.1.0.">
+  <meta property="og:url" content="https://lin-community.github.io/breeze/guides/pq-breeze-mux/">
+  <meta property="og:image" content="https://lin-community.github.io/breeze/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="breeze-mux v1 Post-Quantum Framed-Mux Guide · Lin Lang">
+  <meta name="twitter:description" content="Hybrid X25519 + ML-KEM-768 handshake, 0-RTT STEKS tickets, 64-shard replay filter, 10B Framed-Mux, and Direct-Splice TLS 1.3 scanner.">
+  <meta name="twitter:image" content="https://lin-community.github.io/breeze/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "breeze-mux v1 Post-Quantum Framed-Mux & Direct-Splice Guide",
+    "description": "Technical architecture guide to breeze-mux v1 in breeze 0.1.0 for the Lin Programming Language.",
+    "url": "https://lin-community.github.io/breeze/guides/pq-breeze-mux/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "breeze",
+      "softwareVersion": "0.1.0",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/breeze",
+      "url": "https://lin-community.github.io/breeze/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/breeze.svg">
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/breeze.svg" width="32" height="29" alt="">
+        <span class="brand-word">breeze</span>
+        <span class="brand-zh">清风</span>
+        <span class="brand-ver">v0.1.0</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/sing-box-mihomo-xray/">vs Kernels</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">breeze</a>
+          <span>/</span>
+          <span>Guides</span>
+          <span>/</span>
+          <span>breeze-mux v1</span>
+        </div>
+
+        <h1>Post-Quantum <code>breeze-mux v1</code> Architecture Guide</h1>
+        <p class="subpage-lead">
+          Implemented in pure Lin inside <code>crates/breeze_proto</code> (<code>0.1.0</code>) for the <strong>Lin Programming Language</strong>, <code>breeze-mux v1</code> combines hybrid post-quantum forward secrecy (<code>X25519 + ML-KEM-768</code>), 0-RTT STEKS session tickets, bounded 64-shard replay defense, a 10-byte Framed-Mux multiplexer, and a strict 1:1 Direct-Splice TLS 1.3 scanner — achieving <strong>6.41–7.19 Gbps</strong> throughput and <strong>0.295 ms</strong> p50 muxed stream TTFB at <strong>~22 MiB</strong> server RSS.
+        </p>
+
+        <h2>1. Hybrid <code>X25519 + ML-KEM-768</code> PQ-PFS Handshake</h2>
+        <p>
+          Every new <code>breeze-mux v1</code> carrier performs pre-authenticated hybrid post-quantum key exchange using <code>pqc@0.2.6</code> and <code>std.crypto</code> with strict ASCII domain separation:
+        </p>
+        <ul>
+          <li><strong>Per-User Pre-Auth Key (32 B)</strong>: Derived via <code>HKDF-SHA256</code> over <code>NodePSK(32B) || UserProxyUUID(16B)</code> with salt <code>"breeze-mux-v1-preauth-salt"</code> and info <code>"breeze-mux-v1-preauth"</code>.</li>
+          <li><strong><code>ClientInit</code> (min 1,280 B; padded 1,312–1,536 B)</strong>: Carries 60-byte pre-auth header (<code>Version</code>, <code>Flags</code>, <code>CarrierID</code>, <code>CipherSuite</code>, <code>Timestamp</code>, <code>ClientNonce(16B)</code>, <code>MaskedUserID(16B)</code>, <code>AuthTag(16B)</code>), ephemeral <code>X25519</code> public key (<code>32 B</code>), <code>ML-KEM-768</code> encapsulation key (<code>1,184 B</code>), optional 0-RTT ticket blob, and CSPRNG padding (<code>32..256 B</code>).</li>
+          <li><strong><code>ServerAccept</code> (min 1,160 B)</strong>: Returns <code>ServerNonce(16B)</code>, server <code>X25519</code> public key (<code>32 B</code>), <code>ML-KEM-768</code> ciphertext (<code>1,088 B</code>), 16-byte <code>ServerAuthTag</code>, and AEAD-encrypted TLV extensions (<code>NewSessionTicket</code>, <code>InitialTunnelWindow</code>, <code>CarrierHint</code>).</li>
+          <li><strong>Direction &amp; Channel Separation</strong>: Distinct 96-bit AEAD nonce prefixes separate <code>C2S (0x01)</code> vs <code>S2C (0x02)</code>, channel kinds (<code>FramedMux 0x01</code>, <code>QuicDatagram 0x02</code>, <code>EncryptedExt 0x03</code>), and key epochs (<code>0-RTT 0x0000</code>, <code>1-RTT 0x0001..0xFFFF</code>).</li>
+        </ul>
+
+        <h2>2. 0-RTT STEKS Session Tickets &amp; 64-Shard Anti-Replay Filter</h2>
+        <p>
+          To eliminate cold-handshake RTT on reconnects without weakening replay resistance:
+        </p>
+        <div class="subpage-table-wrap">
+          <table class="subpage-table">
+            <thead>
+              <tr>
+                <th>Subsystem</th>
+                <th>Verified Implementation Constants (<code>crates/breeze_proto/src/</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>STEKS 0-RTT Ticket</strong> (<code>ticket.lin</code>)</td>
+                <td><code>74 B</code> base plaintext (<code>UserID UUIDv7</code>, <code>IssuedAt</code>, <code>ExpiresAt</code>, <code>AllowedCarriersMask</code>, <code>CipherSuite</code>, <code>ResumePSK(32B)</code>, <code>NodeKeyFingerprint(8B)</code>) + optional Extra TLV (up to <code>401 B</code>); <code>111 B</code> minimum AEAD envelope; <code>3,600 s</code> default STEKS rotation, <code>600 s</code> max TTL, <code>600 s</code> previous-key grace.</td>
+              </tr>
+              <tr>
+                <td><strong>64-Shard Replay Filter</strong> (<code>replay64.lin</code>)</td>
+                <td><code>64</code> independently mutex-sharded dual-bucket Bloom filters with <code>7</code> probes, bounded memory <code>16 KiB..8 MiB</code> (<code>2 MiB</code> default), <code>60 s</code> lazy epoch rotation (zero background goroutines), and <code>&plusmn;30 s</code> timestamp clock-skew gate. Verified clean under <code>lin test --race</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>3. 10-Byte Framed-Mux Wire Layout</h2>
+        <p>
+          Each encrypted record on the wire uses a 2-byte length prefix plus AEAD ciphertext protecting the 10-byte plaintext frame header and body (<code>PayloadLen + PadLen &le; 16,384 B</code>, max wire record <code>16,412 B</code>), sealed and opened with zero-alloc <code>SealRecordInto</code> / <code>OpenRecordInto</code> and 64 KiB coalesced batching:
+        </p>
+        <pre class="wire-diagram">+------------+----------+----------+----------------+--------------+------------+
+| RecordLen  | Type(1B) | Flags(1B)| StreamID(4B BE)| PayloadLen(2)| PadLen(2B) |
+| (2B BE)    | 0x01..08 | bitmask  | 0=ctrl, &gt;0=str | &le; 16,384 B   | CSPRNG pad |
++------------+----------+----------+----------------+--------------+------------+
+|  0x01 SYN  |  0x02 DATA  |  0x03 FIN  |  0x04 RST  |  0x05 WINDOW_UPDATE     |
+|  0x06 PING/PONG  |  0x07 ADMISSION_REJECT  |  0x08 GOAWAY (graceful drain)   |
++------------------------------------------------------------------------------+</pre>
+
+        <h2>4. 1:1 Direct-Splice &amp; Strict TLS 1.3 Scanner</h2>
+        <p>
+          When a client negotiates <code>FLAG_CLIENT_DIRECT_SPLICE</code> (<code>0x02</code>) on a non-multiplexed 1:1 stream (<code>StreamID == 1</code>), <code>DirectSpliceState</code> starts in <code>FramedEncrypted</code> mode with TLS-like random padding (<code>32..512 B</code>) while feeding inner bytes into <code>TLS13RecordScanner</code>:
+        </p>
+        <ul>
+          <li><code>ParseInnerHelloHasTLS13</code> inspects up to <code>8</code> records (<code>8,192 B</code> hello budget) and returns <code>true</code> <strong>only</strong> when both <code>ClientHello (0x01)</code> and <code>ServerHello (0x02)</code> carry the <code>supported_versions (0x002b)</code> extension set to TLS 1.3 (<code>0x0304</code>).</li>
+          <li>TLS 1.2 downgrades or non-TLS payloads permanently lock into <code>FallbackPermanentFramed</code> without ever dropping inner encryption.</li>
+          <li>Once inner TLS 1.3 Application Data is confirmed, both directions transition via <code>FLAG_DATA_SPLICE_SWITCHOVER</code> into <code>SwitchedPassthrough</code>, eliminating redundant double encryption on inner TLS 1.3 traffic.</li>
+        </ul>
+
+        <h2>5. Build, Test with Sanitizers &amp; Run <code>breeze-mux</code></h2>
+        <pre class="subpage-pre"># Run full test suite + race detector + UBSan on breeze_proto and daemon
+for crate in crates/breeze_proto crates/daemon; do
+  (cd "$crate" &amp;&amp; lin fetch . &amp;&amp; lin check --deny-warnings --include-tests . \
+    &amp;&amp; lin test --no-cache --opt speed . \
+    &amp;&amp; lin test --no-cache --race . \
+    &amp;&amp; lin test --no-cache --ubsan .)
+done
+
+# Build stripped daemon binary and launch with breeze-mux config
+cd crates/daemon
+lin build . --opt speed --strip -o breeze
+./breeze serve  -c server.json
+./breeze client -c client.json</pre>
+
+        <div class="subpage-callout">
+          <strong>Runtime Hardening Included by Default</strong>
+          <p>
+            Every <code>breeze</code> daemon process enforces <code>std.runtime.SetMemoryLimit</code> (<code>LIN_MEMLIMIT</code> env override, <code>limits.memory_limit_mb</code>, or <code>64 MiB</code> default soft cap) and drains active streams cleanly on <code>SIGINT</code> / <code>SIGTERM</code> via <code>std.os.ShutdownSignal()</code> (measured <code>2.20–4.19 ms</code> drain latency).
+          </p>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="../../">
+        <img src="../../assets/breeze.svg" alt="" width="24" height="22">
+        <div>
+          <strong>breeze (清风) 0.1.0</strong>
+          <span>Pure-Lin Proxy Suite &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/sing-box-mihomo-xray/">vs sing-box / mihomo / Xray</a>
+        <a href="../../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/bastion/" target="_blank" rel="noopener noreferrer">Bastion</a>
+        <a href="https://lin-community.github.io/edge/" target="_blank" rel="noopener noreferrer">Edge</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin Language</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>
