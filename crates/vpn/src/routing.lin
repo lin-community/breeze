@@ -1,0 +1,427 @@
+//! Peer table and WireGuard-style cryptokey `AllowedIPs` longest-prefix CIDR router
+//! for IPv4 & IPv6, with fail-closed inbound source-IP reverse-path filtering.
+//! Pure Lin (`0` unsafe, `0` FFI).
+
+import std.strings
+
+/// IP address family.
+pub enum IpVersion {
+	V4
+	V6
+}
+
+def IpVersion: Eq {
+	pub fun Eq(self, other: IpVersion) -> Bool {
+		let a = match self {
+			.V4 => 4
+			.V6 => 6
+		}
+		let b = match other {
+			.V4 => 4
+			.V6 => 6
+		}
+		a == b
+	}
+}
+
+/// Fixed 16-byte representation of an IPv4 (first 4 bytes) or IPv6 (16 bytes) address.
+pub struct IpAddr {
+	pub version: IpVersion
+	pub bytes: Array[U8, 16]
+}
+
+def IpAddr {
+	/// Constructs an IPv4 address from 4 octets.
+	pub fun FromV4(a: U8, b: U8, c: U8, d: U8) -> IpAddr {
+		var out: Array[U8, 16] = Array.Zero()
+		out[0] = a
+		out[1] = b
+		out[2] = c
+		out[3] = d
+		IpAddr{ version: .V4; bytes: out }
+	}
+
+	/// Constructs an IPv6 address from 16 raw bytes.
+	pub fun FromV6(raw: Array[U8, 16]) -> IpAddr {
+		IpAddr{ version: .V6; bytes: raw }
+	}
+
+	/// Parses a canonical IPv4 or IPv6 address string.
+	pub fun Parse(s: String) -> IpAddr ! VpnError {
+		if s.Contains(":") {
+			let b6 = try ParseIpv6Addr(s)
+			return .Ok(IpAddr{ version: .V6; bytes: b6 })
+		}
+		let b4 = try ParseIpv4Addr(s)
+		var out: Array[U8, 16] = Array.Zero()
+		var i: I64 = 0
+		for i < 4 {
+			out[i] = b4[i]
+			i += 1
+		}
+		.Ok(IpAddr{ version: .V4; bytes: out })
+	}
+}
+
+/// Masked IPv4 or IPv6 CIDR prefix for cryptokey `AllowedIPs` routing.
+pub struct IpPrefix {
+	pub version: IpVersion
+	pub network: Array[U8, 16]
+	pub prefixLen: I64
+}
+
+def IpPrefix {
+	/// Parses an IPv4 (`10.0.0.0/24`) or IPv6 (`fd00:1::/48`) CIDR string.
+	pub fun Parse(cidr: String) -> IpPrefix ! VpnError {
+		let slash = match cidr.IndexOf("/") {
+			.Some(p) => p
+			.None => return .Err(VpnError.New(.InvalidConfig, "CIDR missing '/': " + cidr))
+		}
+		let addrPart = cidr.Slice(0, slash)
+		let lenPart = cidr.Slice(slash + 1, cidr.Len())
+		let addr = try IpAddr.Parse(addrPart)
+		let maxBits = if addr.version == .V4 { 32 } else { 128 }
+		let pLen = try ParsePrefixLen(lenPart, maxBits)
+		var masked = addr.bytes
+		ApplyPrefixMask(var masked, pLen, maxBits / 8)
+		.Ok(IpPrefix{ version: addr.version; network: masked; prefixLen: pLen })
+	}
+
+	/// Returns `true` if `ip` matches this CIDR prefix.
+	pub fun Contains(self, ip: IpAddr) -> Bool {
+		if self.version != ip.version {
+			return false
+		}
+		let fullBytes = self.prefixLen / 8
+		let remBits = self.prefixLen % 8
+		var i: I64 = 0
+		for i < fullBytes {
+			if self.network[i] != ip.bytes[i] {
+				return false
+			}
+			i += 1
+		}
+		if remBits > 0 {
+			let mask = (0xFF << (8 - remBits)) & 0xFF
+			if ((self.network[fullBytes] as I64) & mask) != ((ip.bytes[fullBytes] as I64) & mask) {
+				return false
+			}
+		}
+		true
+	}
+}
+
+/// Source and destination IP addresses extracted from an L3 packet header.
+pub struct IpPacketAddrs {
+	pub src: IpAddr
+	pub dst: IpAddr
+}
+
+/// Extracts source and destination IP addresses from a raw IPv4 (`>= 20B`) or IPv6 (`>= 40B`) L3 packet header.
+pub fun ExtractIpPacketAddrs(ipPacket: Slice[U8]) -> IpPacketAddrs ! VpnError {
+	if ipPacket.Len() < 20 {
+		return .Err(VpnError.New(.InvalidPacket, "IP packet shorter than 20 bytes"))
+	}
+	let ver = (ipPacket[0] >> 4u8) & 0x0Fu8
+	if ver == 4u8 {
+		let ihl = (ipPacket[0] & 0x0Fu8) as I64 * 4
+		if ihl < 20 || ipPacket.Len() < ihl {
+			return .Err(VpnError.New(.InvalidPacket, "invalid IPv4 header length"))
+		}
+		let src = IpAddr.FromV4(ipPacket[12], ipPacket[13], ipPacket[14], ipPacket[15])
+		let dst = IpAddr.FromV4(ipPacket[16], ipPacket[17], ipPacket[18], ipPacket[19])
+		return .Ok(IpPacketAddrs{ src: src; dst: dst })
+	}
+	if ver == 6u8 {
+		if ipPacket.Len() < 40 {
+			return .Err(VpnError.New(.InvalidPacket, "IPv6 packet shorter than 40 bytes"))
+		}
+		var srcB: Array[U8, 16] = Array.Zero()
+		var dstB: Array[U8, 16] = Array.Zero()
+		var i: I64 = 0
+		for i < 16 {
+			srcB[i] = ipPacket[8 + i]
+			dstB[i] = ipPacket[24 + i]
+			i += 1
+		}
+		return .Ok(IpPacketAddrs{ src: IpAddr.FromV6(srcB); dst: IpAddr.FromV6(dstB) })
+	}
+	.Err(VpnError.New(.InvalidPacket, "unsupported IP version nibble"))
+}
+
+/// Peer configuration entry registered in `CryptokeyRouter`.
+pub struct PeerRouteConfig {
+	pub peerId: String
+	pub publicKey: Array[U8, 32]
+	pub endpoint: String
+	pub allowedIps: List[IpPrefix]
+}
+
+struct RouterState {
+	peers: Map[String, PeerRouteConfig]
+}
+
+/// Thread-safe WireGuard-style cryptokey router enforcing LPM outbound lookup and fail-closed
+/// inbound reverse-path source-IP verification.
+pub struct CryptokeyRouter {
+	mu: Mutex[RouterState]
+}
+
+def CryptokeyRouter {
+	/// Creates an empty `CryptokeyRouter`.
+	pub fun New() -> CryptokeyRouter {
+		CryptokeyRouter{ mu: Mutex[RouterState].New(RouterState{ peers: [:] }) }
+	}
+
+	/// Registers or replaces a peer and its `AllowedIPs` prefixes.
+	pub fun UpsertPeer(self, cfg: PeerRouteConfig) -> Unit ! VpnError {
+		if cfg.peerId.Len() == 0 {
+			return .Err(VpnError.New(.InvalidConfig, "peerId must be non-empty"))
+		}
+		self.mu.With { st => st.peers.Set(cfg.peerId, cfg) }
+		.Ok(.())
+	}
+
+	/// Removes a peer from the routing table.
+	pub fun RemovePeer(self, peerId: String) -> Bool {
+		self.mu.With { st =>
+			if st.peers.Get(peerId).IsSome() {
+				_ = st.peers.Delete(peerId)
+				return true
+			}
+			false
+		}
+	}
+
+	/// Returns all authorized peer static public keys for handshake responder allowlisting.
+	pub fun PeerPublicKeys(self) -> List[Array[U8, 32]] {
+		self.mu.With { st =>
+			let out: List[Array[U8, 32]] = []
+			for k in st.peers.Keys() {
+				if let .Some(p) = st.peers.Get(k) {
+					out.Push(p.publicKey)
+				}
+			}
+			out
+		}
+	}
+
+	/// Routes an outbound destination IP via longest-prefix match across all peers' `AllowedIPs`.
+	pub fun RouteOutbound(self, dstIp: IpAddr) -> String ! VpnError {
+		let best = self.mu.With { st =>
+			var bestPeer = ""
+			var bestLen: I64 = -1
+			for k in st.peers.Keys() {
+				if let .Some(p) = st.peers.Get(k) {
+					var i: I64 = 0
+					for i < p.allowedIps.Len() {
+						let pfx = p.allowedIps[i]
+						if pfx.Contains(dstIp) && pfx.prefixLen > bestLen {
+							bestLen = pfx.prefixLen
+							bestPeer = p.peerId
+						}
+						i += 1
+					}
+				}
+			}
+			bestPeer
+		}
+		if best.Len() == 0 {
+			return .Err(VpnError.New(.AllowedIpDenied, "no peer AllowedIPs route for destination"))
+		}
+		.Ok(best)
+	}
+
+	/// Extracts the destination IP from a raw L3 packet and routes it via longest-prefix match.
+	pub fun RouteOutboundPacket(self, ipPacket: Slice[U8]) -> String ! VpnError {
+		let addrs = try ExtractIpPacketAddrs(ipPacket)
+		self.RouteOutbound(addrs.dst)
+	}
+
+	/// Enforces fail-closed reverse-path filtering: `srcIp` must match `peerId`'s `AllowedIPs`
+	/// AND be the best longest-prefix owner of `srcIp` (preventing cross-peer IP spoofing).
+	pub fun VerifyInboundSource(self, peerId: String, srcIp: IpAddr) -> Unit ! VpnError {
+		let ok = self.mu.With { st =>
+			if st.peers.Get(peerId).IsNone() {
+				return false
+			}
+			var bestPeer = ""
+			var bestLen: I64 = -1
+			for k in st.peers.Keys() {
+				if let .Some(p) = st.peers.Get(k) {
+					var i: I64 = 0
+					for i < p.allowedIps.Len() {
+						let pfx = p.allowedIps[i]
+						if pfx.Contains(srcIp) && pfx.prefixLen > bestLen {
+							bestLen = pfx.prefixLen
+							bestPeer = p.peerId
+						}
+						i += 1
+					}
+				}
+			}
+			bestPeer == peerId
+		}
+		if !ok {
+			return .Err(VpnError.New(.AllowedIpDenied, "inbound source IP violates peer AllowedIPs"))
+		}
+		.Ok(.())
+	}
+
+	/// Verifies the source IP of a decrypted inbound L3 packet against `peerId`'s `AllowedIPs`.
+	pub fun VerifyInboundPacket(self, peerId: String, ipPacket: Slice[U8]) -> Unit ! VpnError {
+		let addrs = try ExtractIpPacketAddrs(ipPacket)
+		self.VerifyInboundSource(peerId, addrs.src)
+	}
+}
+
+fun ApplyPrefixMask(var buf: Array[U8, 16], prefixLen: I64, totalBytes: I64) {
+	let full = prefixLen / 8
+	let rem = prefixLen % 8
+	var i = full
+	if rem > 0 && i < totalBytes {
+		let mask = ((0xFF << (8 - rem)) & 0xFF) as U8
+		buf[i] = buf[i] & mask
+		i += 1
+	}
+	for i < 16 {
+		buf[i] = 0u8
+		i += 1
+	}
+}
+
+fun ParsePrefixLen(s: String, maxBits: I64) -> I64 ! VpnError {
+	let n = s.Len()
+	if n < 1 || n > 3 || (n > 1 && s.ByteAt(0) == b'0') {
+		return .Err(VpnError.New(.InvalidConfig, "invalid CIDR prefix length: " + s))
+	}
+	var v: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let c = s.ByteAt(i)
+		if c < b'0' || c > b'9' {
+			return .Err(VpnError.New(.InvalidConfig, "non-digit in CIDR prefix length"))
+		}
+		v = v * 10 + (c - b'0') as I64
+		i += 1
+	}
+	if v < 0 || v > maxBits {
+		return .Err(VpnError.New(.InvalidConfig, "CIDR prefix length out of range"))
+	}
+	.Ok(v)
+}
+
+fun ParseIpv4Addr(s: String) -> Array[U8, 4] ! VpnError {
+	var out: Array[U8, 4] = Array.Zero()
+	let parts = s.Split(".")
+	if parts.Len() != 4 {
+		return .Err(VpnError.New(.InvalidConfig, "invalid IPv4 address: " + s))
+	}
+	var i: I64 = 0
+	for i < 4 {
+		let p = parts[i]
+		let plen = p.Len()
+		if plen < 1 || plen > 3 || (plen > 1 && p.ByteAt(0) == b'0') {
+			return .Err(VpnError.New(.InvalidConfig, "invalid IPv4 octet: " + p))
+		}
+		var v: I64 = 0
+		var j: I64 = 0
+		for j < plen {
+			let c = p.ByteAt(j)
+			if c < b'0' || c > b'9' {
+				return .Err(VpnError.New(.InvalidConfig, "non-digit in IPv4 octet"))
+			}
+			v = v * 10 + (c - b'0') as I64
+			j += 1
+		}
+		if v > 255 {
+			return .Err(VpnError.New(.InvalidConfig, "IPv4 octet > 255"))
+		}
+		out[i] = v as U8
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun ParseHex16(s: String) -> U16 ! VpnError {
+	let n = s.Len()
+	if n < 1 || n > 4 {
+		return .Err(VpnError.New(.InvalidConfig, "invalid IPv6 hextet: " + s))
+	}
+	var v: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let c = s.ByteAt(i)
+		let d: I64 = if c >= b'0' && c <= b'9' {
+			(c - b'0') as I64
+		} else if c >= b'a' && c <= b'f' {
+			10 + (c - b'a') as I64
+		} else if c >= b'A' && c <= b'F' {
+			10 + (c - b'A') as I64
+		} else {
+			return .Err(VpnError.New(.InvalidConfig, "non-hex char in IPv6 hextet"))
+		}
+		v = (v << 4) | d
+		i += 1
+	}
+	.Ok(v as U16)
+}
+
+fun ParseIpv6Addr(s: String) -> Array[U8, 16] ! VpnError {
+	var out: Array[U8, 16] = Array.Zero()
+	if s.Len() < 2 || s.Len() > 39 {
+		return .Err(VpnError.New(.InvalidConfig, "invalid IPv6 length"))
+	}
+	var groups: Array[U16, 8] = Array.Zero()
+	match s.IndexOf("::") {
+		.Some(pos) => {
+			let leftStr = s.Slice(0, pos)
+			let rightStr = s.Slice(pos + 2, s.Len())
+			if rightStr.IndexOf("::").IsSome() {
+				return .Err(VpnError.New(.InvalidConfig, "multiple :: in IPv6"))
+			}
+			let leftParts: List[String] = if leftStr.Len() == 0 {
+				[]
+			} else {
+				leftStr.Split(":")
+			}
+			let rightParts: List[String] = if rightStr.Len() == 0 {
+				[]
+			} else {
+				rightStr.Split(":")
+			}
+			if leftParts.Len() + rightParts.Len() >= 8 {
+				return .Err(VpnError.New(.InvalidConfig, "too many IPv6 groups"))
+			}
+			var i: I64 = 0
+			for i < leftParts.Len() {
+				groups[i] = try ParseHex16(leftParts[i])
+				i += 1
+			}
+			let rStart = 8 - rightParts.Len()
+			var j: I64 = 0
+			for j < rightParts.Len() {
+				groups[rStart + j] = try ParseHex16(rightParts[j])
+				j += 1
+			}
+		}
+		.None => {
+			let parts = s.Split(":")
+			if parts.Len() != 8 {
+				return .Err(VpnError.New(.InvalidConfig, "IPv6 must have 8 groups"))
+			}
+			var i: I64 = 0
+			for i < 8 {
+				groups[i] = try ParseHex16(parts[i])
+				i += 1
+			}
+		}
+	}
+	var k: I64 = 0
+	for k < 8 {
+		out[k * 2] = ((groups[k] >> 8u16) & 0xFFu16) as U8
+		out[k * 2 + 1] = (groups[k] & 0xFFu16) as U8
+		k += 1
+	}
+	.Ok(out)
+}

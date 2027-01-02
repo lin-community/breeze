@@ -11,6 +11,7 @@
 | [`crates/wire/`](crates/wire/) | 零 OS 依赖线格式编解码内核：SOCKS5（TCP/UDP，RFC 1928/1929）、HTTP CONNECT、Shadowsocks 2022（`2022-blake3-*` TCP/UDP + SIP023 EIH，`blake3@0.1.8` NEON 加速 + `std.crypto`）、Trojan（TCP/UDP）、防重放缓存 | 是 |
 | [`crates/router/`](crates/router/) | 规则路由引擎：零分配压缩反转字节基数树 `DomainByteTree`（`exact`/`suffix`）+ `keyword`/`regex`、CIDR 最长前缀匹配（`ip-trie@0.1.4`）、GeoIP MMDB（`mmdb@0.1.5`）、双栈 SSRF 私网防护 | 是 |
 | [`crates/breeze_proto/`](crates/breeze_proto/) | Breeze 原生后量子 Framed-Mux 协议内核（`breeze-mux` v1）：混合 `X25519 + ML-KEM-768` PQ-PFS 握手（`pqc@0.2.6`）、0-RTT STEKS 票据恢复、64 分片防重放、零分配 `SealRecordInto`/`OpenRecordInto`、10 字节 Framed-Mux 流控与 Direct-Splice TLS 1.3 记录扫描器 | 是 |
+| [`crates/vpn/`](crates/vpn/) | 纯 Lin L3 VPN 与 Mesh 内核（`breeze_vpn`）：类 WireGuard `Noise_IKpsk2` + 混合后量子 PSK 握手、无状态 MAC1/MAC2 Cookie 防 DoS、ChaCha20-Poly1305 传输层与 2048 位防重放、IPv4/IPv6 `AllowedIPs` 密钥路由与零 FFI `TunDevice` 抽象 *（OS 内核 TUN/TAP 驱动归属 Phase V 硬件/OS 轨道）* | 是 |
 | [`crates/daemon/`](crates/daemon/) | 统一多协议代理守护进程（`breeze`：`serve` / `client` / `inspect` / `version`），支持 `LIN_MEMLIMIT` 软上限、原生 `SIGINT`/`SIGTERM` 优雅停机与 JSON / TOML / YAML 配置 | 是 |
 | [`crates/ffi_sdk/`](crates/ffi_sdk/) | C99 ABI SDK（`include/breeze.h`），通过线程安全的代际句柄导出编解码、SSRF 防护、路由引擎、防重放缓存与 SS2022 UDP | C ABI (`@Export`) |
 | [`tools/`](tools/) | 零依赖开源卫生与发布规范门禁 CLI（`oss_gate`） | 是 |

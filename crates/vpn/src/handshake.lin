@@ -1,0 +1,406 @@
+//! WireGuard-style `Noise_IKpsk2` + hybrid post-quantum PSK handshake state machine,
+//! rekey timers, and explicit volatile key zeroization.
+//! Pure Lin (`0` unsafe, `0` FFI).
+
+import std.crypto
+
+/// Rekey and session expiry thresholds (WireGuard-aligned defaults, configurable for tests).
+pub struct RekeyPolicy {
+	pub rekeyAfterMessages: U64
+	pub rejectAfterMessages: U64
+	pub rekeyAfterMs: I64
+	pub rejectAfterMs: I64
+}
+
+def RekeyPolicy {
+	/// Returns default WireGuard-aligned thresholds (`120s` rekey, `180s` reject, `2^60` messages).
+	pub fun Default() -> RekeyPolicy {
+		RekeyPolicy{
+			rekeyAfterMessages: 1u64 << 60u64
+			rejectAfterMessages: (1u64 << 64u64) - 16u64
+			rekeyAfterMs: 120_000
+			rejectAfterMs: 180_000
+		}
+	}
+}
+
+/// Static or ephemeral Curve25519 key pair with explicit volatile zeroization.
+pub struct KeyPair {
+	pub privateKey: Array[U8, 32]
+	pub publicKey: Array[U8, 32]
+}
+
+def KeyPair {
+	/// Derives a Curve25519 key pair from a 32-byte private scalar.
+	pub fun FromPrivate(privateKey: Array[U8, 32]) -> KeyPair {
+		let pubKey = crypto.X25519Basepoint(privateKey)
+		KeyPair{ privateKey: privateKey; publicKey: pubKey }
+	}
+
+	/// Securely overwrites the private key bytes using volatile stores.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.privateKey.AsSlice())
+	}
+}
+
+/// Optional classical PSK + post-quantum shared secret (e.g., ML-KEM-768) combined via HKDF-SHA256.
+pub struct HybridPsk {
+	pub effectivePsk: Array[U8, 32]
+	pub isHybridPq: Bool
+}
+
+def HybridPsk {
+	/// Returns an all-zero PSK (classical Noise_IKpsk2 without extra PSK/PQ material).
+	pub fun None() -> HybridPsk {
+		HybridPsk{ effectivePsk: Array.Zero(); isHybridPq: false }
+	}
+
+	/// Combines a 32-byte classical PSK and an optional PQ shared secret into a domain-separated 32-byte PSK.
+	pub fun Derive(classicalPsk: Array[U8, 32], pqSharedSecret: Slice[U8]) -> HybridPsk {
+		if pqSharedSecret.Len() == 0 {
+			return HybridPsk{ effectivePsk: classicalPsk; isHybridPq: false }
+		}
+		let prk = crypto.HkdfExtractSha256(classicalPsk.AsSlice(), pqSharedSecret)
+		let okm: List[U8] = match crypto.HkdfExpandSha256(prk.AsSlice(), LABEL_HYBRID_PSK.Bytes(), 32) {
+			.Ok(b) => b
+			.Err(_) => []
+		}
+		var out: Array[U8, 32] = Array.Zero()
+		var i: I64 = 0
+		for i < 32 && i < okm.Len() {
+			out[i] = okm[i]
+			i += 1
+		}
+		crypto.Zeroize(prk.AsSlice())
+		HybridPsk{ effectivePsk: out; isHybridPq: true }
+	}
+
+	/// Securely overwrites the derived PSK material.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.effectivePsk.AsSlice())
+	}
+}
+
+/// Symmetric AEAD transport keys derived at handshake completion.
+pub struct TransportKeyMaterial {
+	pub sendKey: Array[U8, 32]
+	pub recvKey: Array[U8, 32]
+	pub localIndex: U32
+	pub remoteIndex: U32
+	pub createdAtMs: I64
+	pub isInitiator: Bool
+}
+
+def TransportKeyMaterial {
+	/// Securely overwrites both 32-byte transport keys.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.sendKey.AsSlice())
+		crypto.Zeroize(self.recvKey.AsSlice())
+	}
+}
+
+/// Ephemeral initiator handshake state awaiting the peer's response message.
+pub struct InitiatorHandshakeState {
+	pub localIndex: U32
+	pub remoteStaticPub: Array[U8, 32]
+	pub ephemeralPriv: Array[U8, 32]
+	pub chainingKey: Array[U8, 32]
+	pub hash: Array[U8, 32]
+	pub lastMac1: Array[U8, 16]
+}
+
+def InitiatorHandshakeState {
+	/// Securely clears all secret handshake state fields.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.ephemeralPriv.AsSlice())
+		crypto.Zeroize(self.chainingKey.AsSlice())
+		crypto.Zeroize(self.hash.AsSlice())
+	}
+}
+
+/// Result of building a 148-byte handshake initiation message.
+pub struct InitiationResult {
+	pub message: List[U8]
+	pub state: InitiatorHandshakeState
+}
+
+/// Result of processing a valid handshake initiation on the responder side.
+pub struct ResponderHandshakeResult {
+	pub peerStaticPub: Array[U8, 32]
+	pub responseMessage: List[U8]
+	pub transportKeys: TransportKeyMaterial
+	pub timestampTai64n: Array[U8, 12]
+}
+
+/// Creates a 148-byte `Noise_IKpsk2` handshake initiation message (`type=1`).
+pub fun CreateHandshakeInitiation(
+	localStatic: KeyPair,
+	remoteStaticPub: Array[U8, 32],
+	ephemeralPriv: Array[U8, 32],
+	localIndex: U32,
+	timestampTai64n: Array[U8, 12],
+	cookieOpt: ?Array[U8, 16],
+) -> InitiationResult ! VpnError {
+	let ephPub = crypto.X25519Basepoint(ephemeralPriv)
+	let initT = InitNoiseTranscript(remoteStaticPub)
+	var ck = Kdf1(initT.ck, ephPub.AsSlice())
+	var h = MixHash(initT.h, ephPub.AsSlice())
+
+	// es = DH(e_i, s_r)
+	let es = match crypto.X25519(ephemeralPriv, remoteStaticPub) {
+		.Ok(s) => s
+		.Err(_) => return .Err(VpnError.New(.HandshakeFailed, "X25519 es failed"))
+	}
+	let kdfEs = Kdf2(ck, es.AsSlice())
+	crypto.Zeroize(es.AsSlice())
+	ck = kdfEs.t1
+	let k1 = kdfEs.t2
+	let encStatic = try AeadEncryptZeroNonce(k1, h.AsSlice(), localStatic.publicKey.AsSlice())
+	crypto.Zeroize(k1.AsSlice())
+	h = MixHash(h, encStatic.AsSlice())
+
+	// ss = DH(s_i, s_r)
+	let ss = match crypto.X25519(localStatic.privateKey, remoteStaticPub) {
+		.Ok(s) => s
+		.Err(_) => return .Err(VpnError.New(.HandshakeFailed, "X25519 ss failed"))
+	}
+	let kdfSs = Kdf2(ck, ss.AsSlice())
+	crypto.Zeroize(ss.AsSlice())
+	ck = kdfSs.t1
+	let k2 = kdfSs.t2
+	let encTs = try AeadEncryptZeroNonce(k2, h.AsSlice(), timestampTai64n.AsSlice())
+	crypto.Zeroize(k2.AsSlice())
+	h = MixHash(h, encTs.AsSlice())
+
+	let msg = List[U8].WithCapacity(VPN_INITIATION_LEN)
+	msg.Push(VPN_MSG_INITIATION)
+	msg.Push(0u8)
+	msg.Push(0u8)
+	msg.Push(0u8)
+	PushU32Le(msg, localIndex)
+	msg.AppendSlice(ephPub.AsSlice())
+	msg.AppendSlice(encStatic.AsSlice())
+	msg.AppendSlice(encTs.AsSlice())
+
+	let mac1 = CookieGenerator.ComputeMac1(remoteStaticPub, msg.AsSlice())
+	msg.AppendSlice(mac1.AsSlice())
+	let mac2: Array[U8, 16] = match cookieOpt {
+		.Some(c) => CookieGenerator.ComputeMac2(c, msg.AsSlice())
+		.None => Array.Zero()
+	}
+	msg.AppendSlice(mac2.AsSlice())
+
+	let st = InitiatorHandshakeState{
+		localIndex: localIndex
+		remoteStaticPub: remoteStaticPub
+		ephemeralPriv: ephemeralPriv
+		chainingKey: ck
+		hash: h
+		lastMac1: mac1
+	}
+	.Ok(InitiationResult{ message: msg; state: st })
+}
+
+/// Processes a 148-byte handshake initiation on the responder, enforces MAC1 (+ optional MAC2 cookie),
+/// authenticates the peer against `allowedPeers`, mixes the hybrid PQ PSK, and emits the 92-byte response + keys.
+pub fun ProcessHandshakeInitiation(
+	msg: Slice[U8],
+	localStatic: KeyPair,
+	allowedPeers: List[Array[U8, 32]],
+	ephemeralPriv: Array[U8, 32],
+	localIndex: U32,
+	hybridPsk: HybridPsk,
+	requireCookie: Bool,
+	cookieGen: CookieGenerator,
+	peerAddrKey: String,
+	nowMs: I64,
+) -> ResponderHandshakeResult ! VpnError {
+	if msg.Len() != VPN_INITIATION_LEN || msg[0] != VPN_MSG_INITIATION {
+		return .Err(VpnError.New(.InvalidPacket, "invalid handshake initiation length or type"))
+	}
+	if !CookieGenerator.VerifyMac1(localStatic.publicKey, msg[0..116], msg[116..132]) {
+		return .Err(VpnError.New(.BadMac, "handshake initiation MAC1 verification failed"))
+	}
+	if requireCookie && !cookieGen.VerifyMac2(peerAddrKey, msg[0..132], msg[132..148]) {
+		return .Err(VpnError.New(.InvalidCookie, "handshake initiation MAC2 cookie required under load"))
+	}
+
+	let remoteIndex = ReadU32Le(msg, 4)
+	let initEphPub = Copy32FromSlice(msg[8..40])
+	let initT = InitNoiseTranscript(localStatic.publicKey)
+	var ck = Kdf1(initT.ck, initEphPub.AsSlice())
+	var h = MixHash(initT.h, initEphPub.AsSlice())
+
+	// es = DH(s_r, e_i)
+	let es = match crypto.X25519(localStatic.privateKey, initEphPub) {
+		.Ok(s) => s
+		.Err(_) => return .Err(VpnError.New(.HandshakeFailed, "X25519 es failed"))
+	}
+	let kdfEs = Kdf2(ck, es.AsSlice())
+	crypto.Zeroize(es.AsSlice())
+	ck = kdfEs.t1
+	let k1 = kdfEs.t2
+	let peerStaticBytes = try AeadDecryptZeroNonce(k1, h.AsSlice(), msg[40..88])
+	crypto.Zeroize(k1.AsSlice())
+	let peerStaticPub = Copy32FromSlice(peerStaticBytes.AsSlice())
+	h = MixHash(h, msg[40..88])
+
+	// Fail-closed peer static key allowlist check
+	var peerKnown = false
+	var pi: I64 = 0
+	for pi < allowedPeers.Len() {
+		if crypto.ConstantTimeEq(allowedPeers[pi].AsSlice(), peerStaticPub.AsSlice()) {
+			peerKnown = true
+			break
+		}
+		pi += 1
+	}
+	if !peerKnown {
+		return .Err(VpnError.New(.UnknownPeer, "initiator static public key not authorized"))
+	}
+
+	// ss = DH(s_r, s_i)
+	let ss = match crypto.X25519(localStatic.privateKey, peerStaticPub) {
+		.Ok(s) => s
+		.Err(_) => return .Err(VpnError.New(.HandshakeFailed, "X25519 ss failed"))
+	}
+	let kdfSs = Kdf2(ck, ss.AsSlice())
+	crypto.Zeroize(ss.AsSlice())
+	ck = kdfSs.t1
+	let k2 = kdfSs.t2
+	let tsBytes = try AeadDecryptZeroNonce(k2, h.AsSlice(), msg[88..116])
+	crypto.Zeroize(k2.AsSlice())
+	h = MixHash(h, msg[88..116])
+	var tsArr: Array[U8, 12] = Array.Zero()
+	var ti: I64 = 0
+	for ti < 12 && ti < tsBytes.Len() {
+		tsArr[ti] = tsBytes[ti]
+		ti += 1
+	}
+
+	// Build response (e_r, ee, se, psk, empty AEAD)
+	let respEphPub = crypto.X25519Basepoint(ephemeralPriv)
+	ck = Kdf1(ck, respEphPub.AsSlice())
+	h = MixHash(h, respEphPub.AsSlice())
+
+	let ee = match crypto.X25519(ephemeralPriv, initEphPub) {
+		.Ok(s) => s
+		.Err(_) => return .Err(VpnError.New(.HandshakeFailed, "X25519 ee failed"))
+	}
+	ck = Kdf1(ck, ee.AsSlice())
+	crypto.Zeroize(ee.AsSlice())
+
+	let se = match crypto.X25519(ephemeralPriv, peerStaticPub) {
+		.Ok(s) => s
+		.Err(_) => return .Err(VpnError.New(.HandshakeFailed, "X25519 se failed"))
+	}
+	ck = Kdf1(ck, se.AsSlice())
+	crypto.Zeroize(se.AsSlice())
+
+	let kdfPsk = Kdf3(ck, hybridPsk.effectivePsk.AsSlice())
+	ck = kdfPsk.t1
+	let tau = kdfPsk.t2
+	let k3 = kdfPsk.t3
+	h = MixHash(h, tau.AsSlice())
+
+	let emptySlice: List[U8] = []
+	let encEmpty = try AeadEncryptZeroNonce(k3, h.AsSlice(), emptySlice.AsSlice())
+	crypto.Zeroize(k3.AsSlice())
+	h = MixHash(h, encEmpty.AsSlice())
+
+	let resp = List[U8].WithCapacity(VPN_RESPONSE_LEN)
+	resp.Push(VPN_MSG_RESPONSE)
+	resp.Push(0u8)
+	resp.Push(0u8)
+	resp.Push(0u8)
+	PushU32Le(resp, localIndex)
+	PushU32Le(resp, remoteIndex)
+	resp.AppendSlice(respEphPub.AsSlice())
+	resp.AppendSlice(encEmpty.AsSlice())
+	let mac1 = CookieGenerator.ComputeMac1(peerStaticPub, resp.AsSlice())
+	resp.AppendSlice(mac1.AsSlice())
+	let zeroMac2: Array[U8, 16] = Array.Zero()
+	resp.AppendSlice(zeroMac2.AsSlice())
+
+	// Derive directional transport keys: initiator sends with t1 / receives with t2; responder reverses.
+	let tKeys = Kdf2(ck, emptySlice.AsSlice())
+	crypto.Zeroize(ck.AsSlice())
+	.Ok(ResponderHandshakeResult{
+		peerStaticPub: peerStaticPub
+		responseMessage: resp
+		transportKeys: TransportKeyMaterial{
+			sendKey: tKeys.t2
+			recvKey: tKeys.t1
+			localIndex: localIndex
+			remoteIndex: remoteIndex
+			createdAtMs: nowMs
+			isInitiator: false
+		}
+		timestampTai64n: tsArr
+	})
+}
+
+/// Consumes a 92-byte handshake response on the initiator, verifies MAC1 + AEAD, derives symmetric
+/// transport keys, and explicitly zeroizes the initiator ephemeral handshake state.
+pub fun ConsumeHandshakeResponse(
+	msg: Slice[U8],
+	var initState: InitiatorHandshakeState,
+	localStatic: KeyPair,
+	hybridPsk: HybridPsk,
+	nowMs: I64,
+) -> TransportKeyMaterial ! VpnError {
+	if msg.Len() != VPN_RESPONSE_LEN || msg[0] != VPN_MSG_RESPONSE {
+		return .Err(VpnError.New(.InvalidPacket, "invalid handshake response length or type"))
+	}
+	if !CookieGenerator.VerifyMac1(localStatic.publicKey, msg[0..60], msg[60..76]) {
+		return .Err(VpnError.New(.BadMac, "handshake response MAC1 verification failed"))
+	}
+	let remoteIndex = ReadU32Le(msg, 4)
+	let recvIndex = ReadU32Le(msg, 8)
+	if recvIndex != initState.localIndex {
+		return .Err(VpnError.New(.HandshakeFailed, "handshake response receiver index mismatch"))
+	}
+
+	let respEphPub = Copy32FromSlice(msg[12..44])
+	var ck = Kdf1(initState.chainingKey, respEphPub.AsSlice())
+	var h = MixHash(initState.hash, respEphPub.AsSlice())
+
+	let ee = match crypto.X25519(initState.ephemeralPriv, respEphPub) {
+		.Ok(s) => s
+		.Err(_) => return .Err(VpnError.New(.HandshakeFailed, "X25519 ee failed"))
+	}
+	ck = Kdf1(ck, ee.AsSlice())
+	crypto.Zeroize(ee.AsSlice())
+
+	let se = match crypto.X25519(localStatic.privateKey, respEphPub) {
+		.Ok(s) => s
+		.Err(_) => return .Err(VpnError.New(.HandshakeFailed, "X25519 se failed"))
+	}
+	ck = Kdf1(ck, se.AsSlice())
+	crypto.Zeroize(se.AsSlice())
+
+	let kdfPsk = Kdf3(ck, hybridPsk.effectivePsk.AsSlice())
+	ck = kdfPsk.t1
+	let tau = kdfPsk.t2
+	let k3 = kdfPsk.t3
+	h = MixHash(h, tau.AsSlice())
+
+	let decEmpty = try AeadDecryptZeroNonce(k3, h.AsSlice(), msg[44..60])
+	crypto.Zeroize(k3.AsSlice())
+	if decEmpty.Len() != 0 {
+		return .Err(VpnError.New(.HandshakeFailed, "non-empty handshake response payload"))
+	}
+	let emptySlice: List[U8] = []
+	let tKeys = Kdf2(ck, emptySlice.AsSlice())
+	crypto.Zeroize(ck.AsSlice())
+	initState.Zeroize()
+
+	.Ok(TransportKeyMaterial{
+		sendKey: tKeys.t1
+		recvKey: tKeys.t2
+		localIndex: initState.localIndex
+		remoteIndex: remoteIndex
+		createdAtMs: nowMs
+		isInitiator: true
+	})
+}

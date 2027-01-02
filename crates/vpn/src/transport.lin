@@ -1,0 +1,285 @@
+//! WireGuard-style transport data packet codec (`type=4`), ChaCha20-Poly1305 AEAD,
+//! 2048-bit sliding anti-replay window, keepalive support, and volatile key zeroization.
+//! Pure Lin (`0` unsafe, `0` FFI).
+
+import std.crypto
+
+/// Transport data message type tag (`type=4`).
+pub const VPN_MSG_TRANSPORT: U8 = 4u8
+/// Fixed header length for transport data packets (`type(1)+reserved(3)+receiverIdx(4)+counter(8)`).
+pub const VPN_TRANSPORT_HEADER_LEN: I64 = 16
+/// ChaCha20-Poly1305 authentication tag length.
+pub const VPN_AEAD_TAG_LEN: I64 = 16
+/// Default inner L3 MTU for IPv4/IPv6 over UDP VPN.
+pub const VPN_DEFAULT_MTU: I64 = 1420
+/// Hard upper bound on inner payload bytes accepted per transport packet.
+pub const VPN_MAX_PACKET_LEN: I64 = 65535
+
+const REPLAY_WORDS: I64 = 32
+const REPLAY_WINDOW_BITS: U64 = 2048u64
+
+/// 2048-bit RFC 6479 sliding anti-replay window.
+pub struct ReplayWindow {
+	highest: U64
+	initialized: Bool
+	bitmap: Array[U64, 32]
+}
+
+def ReplayWindow {
+	/// Creates an empty 2048-bit sliding anti-replay window.
+	pub fun New() -> ReplayWindow {
+		ReplayWindow{ highest: 0u64; initialized: false; bitmap: Array.Zero() }
+	}
+
+	/// Checks whether `counter` is acceptable (neither too old nor already seen) without mutating state.
+	pub fun WouldAccept(self, counter: U64) -> Bool {
+		if !self.initialized {
+			return true
+		}
+		if counter > self.highest {
+			return true
+		}
+		let diff = self.highest - counter
+		if diff >= REPLAY_WINDOW_BITS {
+			return false
+		}
+		let wordIdx = ((counter >> 6u64) & 31u64) as I64
+		let bitMask = 1u64 << (counter & 63u64)
+		(self.bitmap[wordIdx] & bitMask) == 0u64
+	}
+
+	/// Records `counter` as seen (call ONLY after AEAD authentication succeeds).
+	pub fun MarkAccepted(var self, counter: U64) {
+		if !self.initialized {
+			self.initialized = true
+			self.highest = counter
+			let wordIdx = ((counter >> 6u64) & 31u64) as I64
+			self.bitmap[wordIdx] = 1u64 << (counter & 63u64)
+			return
+		}
+		if counter > self.highest {
+			let oldWord = self.highest >> 6u64
+			let newWord = counter >> 6u64
+			let wordDiff = newWord - oldWord
+			if wordDiff >= REPLAY_WORDS as U64 {
+				var i: I64 = 0
+				for i < REPLAY_WORDS {
+					self.bitmap[i] = 0u64
+					i += 1
+				}
+			} else {
+				var step: U64 = 1u64
+				for step <= wordDiff {
+					let clearIdx = (oldWord + step & 31u64) as I64
+					self.bitmap[clearIdx] = 0u64
+					step += 1u64
+				}
+			}
+			self.highest = counter
+		}
+		let wordIdx = ((counter >> 6u64) & 31u64) as I64
+		self.bitmap[wordIdx] = self.bitmap[wordIdx] | (1u64 << (counter & 63u64))
+	}
+
+	/// Checks and marks `counter` atomically; returns `false` on replay or out-of-window counter.
+	pub fun CheckAndMark(var self, counter: U64) -> Bool {
+		if !self.WouldAccept(counter) {
+			return false
+		}
+		self.MarkAccepted(counter)
+		true
+	}
+}
+
+fun PushU64Le(dst: List[U8], v: U64) {
+	var shift: U64 = 0u64
+	for shift < 64u64 {
+		dst.Push(((v >> shift) & 0xFFu64) as U8)
+		shift += 8u64
+	}
+}
+
+fun ReadU64Le(src: Slice[U8], off: I64) -> U64 {
+	var out: U64 = 0u64
+	var i: I64 = 0
+	for i < 8 {
+		out = out | ((src[off + i] as U64) << ((i * 8) as U64))
+		i += 1
+	}
+	out
+}
+
+fun BuildWgNonce(counter: U64) -> Array[U8, 12] {
+	var n: Array[U8, 12] = Array.Zero()
+	var i: I64 = 0
+	for i < 8 {
+		n[4 + i] = ((counter >> ((i * 8) as U64)) & 0xFFu64) as U8
+		i += 1
+	}
+	n
+}
+
+/// Active encrypted L3 transport session with directional AEAD ciphers, anti-replay window, and rekey limits.
+pub struct TransportSession {
+	sendCipher: crypto.ChaCha20Poly1305
+	recvCipher: crypto.ChaCha20Poly1305
+	pub localIndex: U32
+	pub remoteIndex: U32
+	pub sendCounter: U64
+	pub createdAtMs: I64
+	pub policy: RekeyPolicy
+	replay: ReplayWindow
+	zeroized: Bool
+}
+
+def TransportSession {
+	/// Initializes a `TransportSession` from completed handshake `TransportKeyMaterial` and zeroizes the input keys.
+	pub fun New(var keys: TransportKeyMaterial, policy: RekeyPolicy) -> TransportSession ! VpnError {
+		let sendC = match crypto.ChaCha20Poly1305.New(keys.sendKey.AsSlice()) {
+			.Ok(c) => c
+			.Err(e) => {
+				keys.Zeroize()
+				return .Err(VpnError.New(.CryptoError, e.ToString()))
+			}
+		}
+		let recvC = match crypto.ChaCha20Poly1305.New(keys.recvKey.AsSlice()) {
+			.Ok(c) => c
+			.Err(e) => {
+				keys.Zeroize()
+				return .Err(VpnError.New(.CryptoError, e.ToString()))
+			}
+		}
+		let localIdx = keys.localIndex
+		let remoteIdx = keys.remoteIndex
+		let createdMs = keys.createdAtMs
+		keys.Zeroize()
+		.Ok(TransportSession{
+			sendCipher: sendC
+			recvCipher: recvC
+			localIndex: localIdx
+			remoteIndex: remoteIdx
+			sendCounter: 0u64
+			createdAtMs: createdMs
+			policy: policy
+			replay: ReplayWindow.New()
+			zeroized: false
+		})
+	}
+
+	/// Returns `true` when the session has crossed its soft rekey message or age threshold.
+	pub fun NeedsRekey(self, nowMs: I64) -> Bool {
+		if self.zeroized {
+			return true
+		}
+		let ageMs = if nowMs > self.createdAtMs {
+			nowMs - self.createdAtMs
+		} else {
+			0
+		}
+		self.sendCounter >= self.policy.rekeyAfterMessages || ageMs >= self.policy.rekeyAfterMs
+	}
+
+	/// Returns `true` when the session has expired or been zeroized and must reject further traffic.
+	pub fun IsExpired(self, nowMs: I64) -> Bool {
+		if self.zeroized {
+			return true
+		}
+		let ageMs = if nowMs > self.createdAtMs {
+			nowMs - self.createdAtMs
+		} else {
+			0
+		}
+		self.sendCounter >= self.policy.rejectAfterMessages || ageMs >= self.policy.rejectAfterMs
+	}
+
+	/// Encrypts `plaintext` (or an empty keepalive) into `dst` as a `type=4` transport packet.
+	pub fun SealPacketInto(var self, dst: List[U8], plaintext: Slice[U8], nowMs: I64) -> Unit ! VpnError {
+		if self.IsExpired(nowMs) {
+			return .Err(VpnError.New(.SessionExpired, "transport session expired or zeroized"))
+		}
+		if plaintext.Len() > VPN_MAX_PACKET_LEN {
+			return .Err(VpnError.New(.MtuExceeded, "plaintext exceeds max transport packet size"))
+		}
+		let counter = self.sendCounter
+		self.sendCounter += 1u64
+		let startLen = dst.Len()
+		dst.Reserve(VPN_TRANSPORT_HEADER_LEN + plaintext.Len() + VPN_AEAD_TAG_LEN)
+		dst.Push(VPN_MSG_TRANSPORT)
+		dst.Push(0u8)
+		dst.Push(0u8)
+		dst.Push(0u8)
+		PushU32Le(dst, self.remoteIndex)
+		PushU64Le(dst, counter)
+		let nonce = BuildWgNonce(counter)
+		let hdrAad = dst.AsSlice()[startLen..startLen + VPN_TRANSPORT_HEADER_LEN]
+		match self.sendCipher.SealInto(dst, nonce.AsSlice(), plaintext, hdrAad) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(VpnError.New(.CryptoError, e.ToString()))
+		}
+	}
+
+	/// Allocates and returns an encrypted `type=4` transport packet (empty `plaintext` builds a keepalive).
+	pub fun SealPacket(var self, plaintext: Slice[U8], nowMs: I64) -> List[U8] ! VpnError {
+		let out = List[U8].WithCapacity(VPN_TRANSPORT_HEADER_LEN + plaintext.Len() + VPN_AEAD_TAG_LEN)
+		try self.SealPacketInto(out, plaintext, nowMs)
+		.Ok(out)
+	}
+
+	/// Authenticates and decrypts a `type=4` transport packet into `dst`, enforcing the 2048-bit anti-replay window.
+	pub fun OpenPacketInto(var self, dst: List[U8], packet: Slice[U8], nowMs: I64) -> Unit ! VpnError {
+		if self.IsExpired(nowMs) {
+			return .Err(VpnError.New(.SessionExpired, "transport session expired or zeroized"))
+		}
+		if packet.Len() < VPN_TRANSPORT_HEADER_LEN + VPN_AEAD_TAG_LEN {
+			return .Err(VpnError.New(.InvalidPacket, "transport packet truncated"))
+		}
+		if packet[0] != VPN_MSG_TRANSPORT {
+			return .Err(VpnError.New(.InvalidPacket, "expected transport packet type 4"))
+		}
+		let recvIdx = ReadU32Le(packet, 4)
+		if recvIdx != self.localIndex {
+			return .Err(VpnError.New(.UnknownPeer, "transport receiver index mismatch"))
+		}
+		let counter = ReadU64Le(packet, 8)
+		if !self.replay.WouldAccept(counter) {
+			return .Err(VpnError.New(.ReplayDetected, "replayed or out-of-window transport counter"))
+		}
+		let nonce = BuildWgNonce(counter)
+		let hdrAad = packet[0..VPN_TRANSPORT_HEADER_LEN]
+		let ct = packet[VPN_TRANSPORT_HEADER_LEN..packet.Len()]
+		match self.recvCipher.OpenInto(dst, nonce.AsSlice(), ct, hdrAad) {
+			.Ok(_) => {
+				self.replay.MarkAccepted(counter)
+				.Ok(.())
+			}
+			.Err(_) => .Err(VpnError.New(.BadMac, "transport packet AEAD authentication failed"))
+		}
+	}
+
+	/// Authenticates and decrypts a `type=4` transport packet, returning plaintext bytes (empty for keepalive).
+	pub fun OpenPacket(var self, packet: Slice[U8], nowMs: I64) -> List[U8] ! VpnError {
+		let cap = if packet.Len() > VPN_TRANSPORT_HEADER_LEN + VPN_AEAD_TAG_LEN {
+			packet.Len() - VPN_TRANSPORT_HEADER_LEN - VPN_AEAD_TAG_LEN
+		} else {
+			0
+		}
+		let out = List[U8].WithCapacity(cap)
+		try self.OpenPacketInto(out, packet, nowMs)
+		.Ok(out)
+	}
+
+	/// Extracts the 32-bit `receiverIndex` from a `type=4` transport packet header without decrypting.
+	pub fun PeekReceiverIndex(packet: Slice[U8]) -> U32 ! VpnError {
+		if packet.Len() < VPN_TRANSPORT_HEADER_LEN || packet[0] != VPN_MSG_TRANSPORT {
+			return .Err(VpnError.New(.InvalidPacket, "not a valid transport data packet"))
+		}
+		.Ok(ReadU32Le(packet, 4))
+	}
+
+	/// Securely zeroizes send and receive AEAD key words and permanently disables this session.
+	pub fun Zeroize(var self) {
+		self.sendCipher.Zeroize()
+		self.recvCipher.Zeroize()
+		self.zeroized = true
+	}
+}

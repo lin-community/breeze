@@ -1,0 +1,386 @@
+//! Unit, fault-injection, security, and concurrency/race tests for `breeze_vpn`:
+//! Noise_IKpsk2 + hybrid PQ PSK handshake, stateless MAC1/MAC2 cookie anti-DoS,
+//! ChaCha20-Poly1305 transport + 2048-bit anti-replay, IPv4/IPv6 AllowedIPs LPM + anti-spoof,
+//! rekey rotation + explicit zeroization, and concurrent `--race` MockTun tunnel pump.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.crypto
+import std.testing
+
+fun Seed32(tag: U8) -> Array[U8, 32] {
+	var out: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		out[i] = (tag as I64 + i * 7 & 0xFF) as U8
+		i += 1
+	}
+	out
+}
+
+fun MakeIpv4Packet(src: Array[U8, 4], dst: Array[U8, 4], payload: Slice[U8]) -> List[U8] {
+	let totalLen = 20 + payload.Len()
+	let pkt = List[U8].WithCapacity(totalLen)
+	pkt.Push(0x45u8) // IPv4, IHL=5 (20B)
+	pkt.Push(0x00u8)
+	pkt.Push(((totalLen >> 8) & 0xFF) as U8)
+	pkt.Push((totalLen & 0xFF) as U8)
+	var i: I64 = 0
+	for i < 8 {
+		pkt.Push(0u8)
+		i += 1
+	}
+	pkt.AppendSlice(src.AsSlice())
+	pkt.AppendSlice(dst.AsSlice())
+	pkt.AppendSlice(payload)
+	pkt
+}
+
+fun MakeIpv6Packet(src: Array[U8, 16], dst: Array[U8, 16], payload: Slice[U8]) -> List[U8] {
+	let totalLen = 40 + payload.Len()
+	let pkt = List[U8].WithCapacity(totalLen)
+	pkt.Push(0x60u8) // IPv6
+	pkt.Push(0x00u8)
+	pkt.Push(0x00u8)
+	pkt.Push(0x00u8)
+	pkt.Push(((payload.Len() >> 8) & 0xFF) as U8)
+	pkt.Push((payload.Len() & 0xFF) as U8)
+	pkt.Push(17u8) // UDP next-header
+	pkt.Push(64u8) // hop limit
+	pkt.AppendSlice(src.AsSlice())
+	pkt.AppendSlice(dst.AsSlice())
+	pkt.AppendSlice(payload)
+	pkt
+}
+
+fun MakeTai64n(seq: U8) -> Array[U8, 12] {
+	var ts: Array[U8, 12] = Array.Zero()
+	ts[0] = 0x40u8
+	ts[7] = seq
+	ts
+}
+
+@Test
+pub fun TestHandshakeHybridPqPskAndCookieAntiDos(t: ^testing.Test) {
+	let initStatic = KeyPair.FromPrivate(Seed32(1u8))
+	let respStatic = KeyPair.FromPrivate(Seed32(2u8))
+	let rogueStatic = KeyPair.FromPrivate(Seed32(99u8))
+	let initEph = Seed32(11u8)
+	let respEph = Seed32(22u8)
+
+	let pqSecret = Seed32(77u8)
+	let hybridPsk = HybridPsk.Derive(Seed32(55u8), pqSecret.AsSlice())
+	let wrongPsk = HybridPsk.Derive(Seed32(55u8), Seed32(88u8).AsSlice())
+	t.Assert(hybridPsk.isHybridPq)
+
+	var cookieGen = CookieGenerator.New(Seed32(33u8), 1000)
+	let allowed: List[Array[U8, 32]] = [initStatic.publicKey]
+
+	// 1. Under load (requireCookie = true): initiation without MAC2 is rejected with InvalidCookie
+	let pair1 = match CreateHandshakeInitiation(initStatic, respStatic.publicKey, initEph, 1001u32, MakeTai64n(1u8), .None) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("CreateHandshakeInitiation failed: " + e.ToString())
+			return
+		}
+	}
+	let msgNoCookie = pair1.message
+	let stNoCookie = pair1.state
+	t.Equal(msgNoCookie.Len(), VPN_INITIATION_LEN)
+
+	match ProcessHandshakeInitiation(
+		msgNoCookie.AsSlice(),
+		respStatic,
+		allowed,
+		respEph,
+		2001u32,
+		hybridPsk,
+		true,
+		cookieGen,
+		"203.0.113.5:51820",
+		1000,
+	) {
+		.Err(e) => t.Equal(e.kind, .InvalidCookie)
+		.Ok(_) => t.Fail("responder under load must reject missing cookie")
+	}
+
+	// 2. Responder issues encrypted 64-byte cookie reply; initiator consumes it and retries with MAC2
+	var nonce12: Array[U8, 12] = Array.Zero()
+	nonce12[0] = 0xAAu8
+	let cookieReply = match cookieGen.BuildCookieReply(respStatic.publicKey, 1001u32, "203.0.113.5:51820", nonce12, stNoCookie.lastMac1) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildCookieReply failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(cookieReply.Len(), VPN_COOKIE_REPLY_LEN)
+	let cookie = match CookieGenerator.ConsumeCookieReply(cookieReply.AsSlice(), respStatic.publicKey, 1001u32, stNoCookie.lastMac1) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConsumeCookieReply failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Tampered cookie reply fails AEAD
+	let badReply = List[U8].WithCapacity(cookieReply.Len())
+	badReply.AppendSlice(cookieReply.AsSlice())
+	badReply.Set(40, badReply[40] ^ 0xFFu8)
+	t.Assert(CookieGenerator.ConsumeCookieReply(badReply.AsSlice(), respStatic.publicKey, 1001u32, stNoCookie.lastMac1)
+		.IsErr())
+
+	// Retry initiation with valid cookie -> handshake succeeds
+	let pair2 = match CreateHandshakeInitiation(initStatic, respStatic.publicKey, initEph, 1002u32, MakeTai64n(2u8), .Some(cookie)) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("CreateHandshakeInitiation with cookie failed: " + e.ToString())
+			return
+		}
+	}
+	let msgWithCookie = pair2.message
+	var initState = pair2.state
+	let respRes = match ProcessHandshakeInitiation(
+		msgWithCookie.AsSlice(),
+		respStatic,
+		allowed,
+		respEph,
+		2002u32,
+		hybridPsk,
+		true,
+		cookieGen,
+		"203.0.113.5:51820",
+		2000,
+	) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ProcessHandshakeInitiation with cookie failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(respRes.responseMessage.Len(), VPN_RESPONSE_LEN)
+
+	// Wrong hybrid PQ PSK fails on initiator ConsumeHandshakeResponse
+	var wrongInitState = initState
+	match ConsumeHandshakeResponse(respRes.responseMessage.AsSlice(), var wrongInitState, initStatic, wrongPsk, 2000) {
+		.Err(e) => t.Equal(e.kind, .HandshakeFailed)
+		.Ok(_) => t.Fail("mismatched hybrid PQ PSK must fail handshake")
+	}
+
+	// Matching hybrid PQ PSK derives identical cross-directional keys & zeroizes initiator state
+	let initKeys = match ConsumeHandshakeResponse(respRes.responseMessage.AsSlice(), var initState, initStatic, hybridPsk, 2000) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("ConsumeHandshakeResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(crypto.ConstantTimeEq(initKeys.sendKey.AsSlice(), respRes.transportKeys.recvKey.AsSlice()))
+	t.Assert(crypto.ConstantTimeEq(initKeys.recvKey.AsSlice(), respRes.transportKeys.sendKey.AsSlice()))
+	let zero32: Array[U8, 32] = Array.Zero()
+	t.Assert(
+		crypto.ConstantTimeEq(initState.ephemeralPriv.AsSlice(), zero32.AsSlice()),
+		"ephemeralPriv must be zeroized",
+	)
+
+	// Unknown peer static key fails closed
+	let roguePair = match CreateHandshakeInitiation(rogueStatic, respStatic.publicKey, Seed32(44u8), 999u32, MakeTai64n(3u8), .None) {
+		.Ok(p) => p
+		.Err(_) => {
+			t.Fail("rogue initiation build failed")
+			return
+		}
+	}
+	match ProcessHandshakeInitiation(
+		roguePair.message.AsSlice(),
+		respStatic,
+		allowed,
+		respEph,
+		2003u32,
+		hybridPsk,
+		false,
+		cookieGen,
+		"198.51.100.9:51820",
+		3000,
+	) {
+		.Err(e) => t.Equal(e.kind, .UnknownPeer)
+		.Ok(_) => t.Fail("unknown peer must fail closed")
+	}
+
+	// Secret rotation invalidates old cookie
+	cookieGen.RotateSecret(Seed32(91u8), 5000)
+	match ProcessHandshakeInitiation(
+		msgWithCookie.AsSlice(),
+		respStatic,
+		allowed,
+		respEph,
+		2004u32,
+		hybridPsk,
+		true,
+		cookieGen,
+		"203.0.113.5:51820",
+		5000,
+	) {
+		.Err(e) => t.Equal(e.kind, .InvalidCookie)
+		.Ok(_) => t.Fail("rotated cookie secret must invalidate old MAC2")
+	}
+}
+
+@Test
+pub fun TestTransportAeadAntiReplayTamperRekeyAndZeroize(t: ^testing.Test) {
+	let initStatic = KeyPair.FromPrivate(Seed32(3u8))
+	let respStatic = KeyPair.FromPrivate(Seed32(4u8))
+	let psk = HybridPsk.None()
+	let cookieGen = CookieGenerator.New(Seed32(5u8), 0)
+	let pair = match CreateHandshakeInitiation(initStatic, respStatic.publicKey, Seed32(6u8), 10u32, MakeTai64n(1u8), .None) {
+		.Ok(p) => p
+		.Err(_) => {
+			t.Fail("init failed")
+			return
+		}
+	}
+	var st = pair.state
+	let respRes = match ProcessHandshakeInitiation(
+		pair.message.AsSlice(),
+		respStatic,
+		[initStatic.publicKey],
+		Seed32(7u8),
+		20u32,
+		psk,
+		false,
+		cookieGen,
+		"127.0.0.1:51820",
+		1000,
+	) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Fail("resp failed")
+			return
+		}
+	}
+	var initKeys = match ConsumeHandshakeResponse(respRes.responseMessage.AsSlice(), var st, initStatic, psk, 1000) {
+		.Ok(k) => k
+		.Err(_) => {
+			t.Fail("consume failed")
+			return
+		}
+	}
+	var respKeys = respRes.transportKeys
+
+	let shortPolicy = RekeyPolicy{
+		rekeyAfterMessages: 3u64
+		rejectAfterMessages: 5u64
+		rekeyAfterMs: 10_000
+		rejectAfterMs: 20_000
+	}
+	var cli = match TransportSession.New(var initKeys, shortPolicy) {
+		.Ok(s) => s
+		.Err(_) => {
+			t.Fail("cli session failed")
+			return
+		}
+	}
+	var srv = match TransportSession.New(var respKeys, shortPolicy) {
+		.Ok(s) => s
+		.Err(_) => {
+			t.Fail("srv session failed")
+			return
+		}
+	}
+
+	// Input keys were zeroized upon session construction
+	let zero32: Array[U8, 32] = Array.Zero()
+	t.Assert(crypto.ConstantTimeEq(initKeys.sendKey.AsSlice(), zero32.AsSlice()))
+
+	// Seal 3 packets (ctr=0,1,2): deliver out-of-order (2, 0, 1) -> all accepted
+	let p0 = match cli.SealPacket("pkt-0".Bytes(), 1100) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Fail("seal 0 failed")
+			return
+		}
+	}
+	let p1 = match cli.SealPacket("pkt-1".Bytes(), 1100) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Fail("seal 1 failed")
+			return
+		}
+	}
+	let p2 = match cli.SealPacket("pkt-2".Bytes(), 1100) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Fail("seal 2 failed")
+			return
+		}
+	}
+	t.Equal(cli.NeedsRekey(1100), true)
+
+	// Tampered packet p1 must fail BadMac AND NOT poison counter 1 in replay window
+	let tampered = List[U8].WithCapacity(p1.Len())
+	tampered.AppendSlice(p1.AsSlice())
+	tampered.Set(tampered.Len() - 1, tampered[tampered.Len() - 1] ^ 0x01u8)
+	match srv.OpenPacket(tampered.AsSlice(), 1100) {
+		.Err(e) => t.Equal(e.kind, .BadMac)
+		.Ok(_) => t.Fail("tampered packet must fail AEAD")
+	}
+
+	// Valid packets delivered out-of-order (2 -> 0 -> 1) succeed
+	let d2 = match srv.OpenPacket(p2.AsSlice(), 1100) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Fail("open 2 failed")
+			return
+		}
+	}
+	t.Equal(String.FromBytes(d2.AsSlice()), "pkt-2")
+	let d0 = match srv.OpenPacket(p0.AsSlice(), 1100) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Fail("open 0 failed")
+			return
+		}
+	}
+	t.Equal(String.FromBytes(d0.AsSlice()), "pkt-0")
+	let d1 = match srv.OpenPacket(p1.AsSlice(), 1100) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Fail("open 1 failed after tampered attempt")
+			return
+		}
+	}
+	t.Equal(String.FromBytes(d1.AsSlice()), "pkt-1")
+
+	// Replay of p1 rejected
+	match srv.OpenPacket(p1.AsSlice(), 1100) {
+		.Err(e) => t.Equal(e.kind, .ReplayDetected)
+		.Ok(_) => t.Fail("replay must be rejected")
+	}
+
+	// Empty keepalive packet succeeds
+	let empty: List[U8] = []
+	let ka = match cli.SealPacket(empty.AsSlice(), 1200) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Fail("keepalive seal failed")
+			return
+		}
+	}
+	let kaDec = match srv.OpenPacket(ka.AsSlice(), 1200) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Fail("keepalive open failed")
+			return
+		}
+	}
+	t.Equal(kaDec.Len(), 0)
+
+	// Time expiry & explicit zeroization fail closed
+	t.Equal(cli.IsExpired(22_000), true)
+	match cli.SealPacket("late".Bytes(), 22_000) {
+		.Err(e) => t.Equal(e.kind, .SessionExpired)
+		.Ok(_) => t.Fail("expired session must reject")
+	}
+	srv.Zeroize()
+	t.Equal(srv.IsExpired(1200), true)
+}

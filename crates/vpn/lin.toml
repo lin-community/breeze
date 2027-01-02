@@ -1,0 +1,10 @@
+[package]
+name = "breeze_vpn"
+version = "0.1.0"
+lin = ">=0.22.0"
+entry = "src"
+description = "Pure-Lin L3 VPN & mesh kernel for breeze: WireGuard-style Noise_IKpsk2 + hybrid PQ PSK handshake, stateless MAC1/MAC2 cookie anti-DoS, ChaCha20-Poly1305 transport with 2048-bit anti-replay, IPv4/IPv6 AllowedIPs cryptokey router, and zero-FFI TunDevice DIP."
+description_zh = "breeze 纯 Lin L3 VPN 与 Mesh 内核：类 WireGuard Noise_IKpsk2 + 混合后量子 PSK 握手、无状态 MAC1/MAC2 Cookie 防 DoS、ChaCha20-Poly1305 传输层与 2048 位防重放、IPv4/IPv6 AllowedIPs 密钥路由与零 FFI TunDevice 抽象。"
+license = "Apache-2.0"
+
+[dependencies]

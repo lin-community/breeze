@@ -1,0 +1,144 @@
+//! `@Bench` microbenchmarks for `breeze_vpn` hot paths:
+//! Noise_IKpsk2 + hybrid PQ PSK handshake, ChaCha20-Poly1305 1280B transport seal/open,
+//! 2048-bit sliding anti-replay window, and IPv4/IPv6 AllowedIPs cryptokey routing.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+pub fun BenchNoiseIkPsk2HandshakeFull(b: ^testing.Bench) {
+	let initStatic = KeyPair.FromPrivate(Seed32(1u8))
+	let respStatic = KeyPair.FromPrivate(Seed32(2u8))
+	let initEph = Seed32(11u8)
+	let respEph = Seed32(22u8)
+	let psk = HybridPsk.Derive(Seed32(55u8), Seed32(77u8).AsSlice())
+	let cookieGen = CookieGenerator.New(Seed32(33u8), 0)
+	let allowed: List[Array[U8, 32]] = [initStatic.publicKey]
+	let ts = MakeTai64n(1u8)
+	b.Iter { =>
+		let pair = match CreateHandshakeInitiation(initStatic, respStatic.publicKey, initEph, 1u32, ts, .None) {
+			.Ok(p) => p
+			.Err(_) => return
+		}
+		var st = pair.state
+		let resp = match ProcessHandshakeInitiation(
+			pair.message.AsSlice(),
+			respStatic,
+			allowed,
+			respEph,
+			2u32,
+			psk,
+			false,
+			cookieGen,
+			"127.0.0.1:51820",
+			1000,
+		) {
+			.Ok(r) => r
+			.Err(_) => return
+		}
+		let keys = match ConsumeHandshakeResponse(resp.responseMessage.AsSlice(), var st, initStatic, psk, 1000) {
+			.Ok(k) => k
+			.Err(_) => return
+		}
+		b.Keep(keys.remoteIndex as I64)
+	}
+}
+
+@Bench
+pub fun BenchTransportSealOpen1280B(b: ^testing.Bench) {
+	var initKeys = TransportKeyMaterial{
+		sendKey: Seed32(61u8)
+		recvKey: Seed32(62u8)
+		localIndex: 1u32
+		remoteIndex: 2u32
+		createdAtMs: 0
+		isInitiator: true
+	}
+	var respKeys = TransportKeyMaterial{
+		sendKey: Seed32(62u8)
+		recvKey: Seed32(61u8)
+		localIndex: 2u32
+		remoteIndex: 1u32
+		createdAtMs: 0
+		isInitiator: false
+	}
+	let cli = box (match TransportSession.New(var initKeys, RekeyPolicy.Default()) {
+		.Ok(s) => s
+		.Err(_) => return
+	})
+	let srv = box (match TransportSession.New(var respKeys, RekeyPolicy.Default()) {
+		.Ok(s) => s
+		.Err(_) => return
+	})
+	let payload = List[U8].WithCapacity(1280)
+	var i: I64 = 0
+	for i < 1280 {
+		payload.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	let wireBuf = List[U8].WithCapacity(1400)
+	let outBuf = List[U8].WithCapacity(1400)
+	b.SetBytes(1280)
+	b.Iter { =>
+		wireBuf.Clear()
+		outBuf.Clear()
+		_ = (*cli).SealPacketInto(wireBuf, payload.AsSlice(), 1000)
+		_ = (*srv).OpenPacketInto(outBuf, wireBuf.AsSlice(), 1000)
+		b.Keep(outBuf.Len())
+	}
+}
+
+@Bench
+pub fun BenchReplayWindowCheckAndMark(b: ^testing.Bench) {
+	let win = box ReplayWindow.New()
+	let ctr = box 1u64
+	b.Iter { =>
+		let ok = (*win).CheckAndMark(*ctr)
+		*ctr = *ctr + 1u64
+		b.Keep(if ok { 1 } else { 0 })
+	}
+}
+
+@Bench
+pub fun BenchCryptokeyRouterLpmIpv4(b: ^testing.Bench) {
+	let router = CryptokeyRouter.New()
+	let p1 = match IpPrefix.Parse("10.0.0.0/8") {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	let p2 = match IpPrefix.Parse("10.10.0.0/16") {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	let p3 = match IpPrefix.Parse("10.10.1.0/24") {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	_ = router.UpsertPeer(PeerRouteConfig{
+		peerId: "p1"
+		publicKey: Seed32(1u8)
+		endpoint: "1"
+		allowedIps: [p1]
+	})
+	_ = router.UpsertPeer(PeerRouteConfig{
+		peerId: "p2"
+		publicKey: Seed32(2u8)
+		endpoint: "2"
+		allowedIps: [p2]
+	})
+	_ = router.UpsertPeer(PeerRouteConfig{
+		peerId: "p3"
+		publicKey: Seed32(3u8)
+		endpoint: "3"
+		allowedIps: [p3]
+	})
+	let dst = IpAddr.FromV4(10u8, 10u8, 1u8, 99u8)
+	b.Iter { =>
+		let len = match router.RouteOutbound(dst) {
+			.Ok(id) => id.Len()
+			.Err(_) => 0
+		}
+		b.Keep(len)
+	}
+}

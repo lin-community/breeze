@@ -1,0 +1,288 @@
+//! Stateless rotating-secret anti-DoS MAC1/MAC2 cookie challenge generator and
+//! Noise_IKpsk2 HKDF-SHA256 / ChaCha20-Poly1305 cryptographic helpers.
+//! Pure Lin (`0` unsafe, `0` FFI).
+
+import std.crypto
+
+/// Handshake initiation message type tag (148 bytes).
+pub const VPN_MSG_INITIATION: U8 = 1u8
+/// Handshake response message type tag (92 bytes).
+pub const VPN_MSG_RESPONSE: U8 = 2u8
+/// Stateless cookie reply message type tag (64 bytes).
+pub const VPN_MSG_COOKIE_REPLY: U8 = 3u8
+
+/// Wire size of a handshake initiation message.
+pub const VPN_INITIATION_LEN: I64 = 148
+/// Wire size of a handshake response message.
+pub const VPN_RESPONSE_LEN: I64 = 92
+/// Wire size of a cookie reply message.
+pub const VPN_COOKIE_REPLY_LEN: I64 = 64
+
+const NOISE_CONSTRUCTION: String = "Noise_IKpsk2_25519_ChaChaPoly_SHA256"
+const NOISE_IDENTIFIER: String = "BreezeVPN v1 hybrid-pq-psk"
+const LABEL_MAC1: String = "mac1----"
+const LABEL_COOKIE: String = "cookie--"
+const LABEL_HYBRID_PSK: String = "breeze-vpn-hybrid-psk-v1"
+
+/// Stateless rotating-secret anti-DoS MAC1/MAC2 cookie challenge generator.
+pub struct CookieGenerator {
+	secret: Array[U8, 32]
+	rotatedAtMs: I64
+}
+
+def CookieGenerator {
+	/// Creates a cookie generator initialized with a 32-byte secret key.
+	pub fun New(secret: Array[U8, 32], nowMs: I64) -> CookieGenerator {
+		CookieGenerator{ secret: secret; rotatedAtMs: nowMs }
+	}
+
+	/// Rotates the server cookie secret, zeroizing the old secret first.
+	pub fun RotateSecret(var self, newSecret: Array[U8, 32], nowMs: I64) {
+		crypto.Zeroize(self.secret.AsSlice())
+		self.secret = newSecret
+		self.rotatedAtMs = nowMs
+	}
+
+	/// Computes the 16-byte MAC1 authenticating a handshake message to `remoteStaticPub`.
+	pub fun ComputeMac1(remoteStaticPub: Array[U8, 32], msgPrefix: Slice[U8]) -> Array[U8, 16] {
+		let keyInput = List[U8].WithCapacity(8 + 32)
+		keyInput.AppendSlice(LABEL_MAC1.Bytes())
+		keyInput.AppendSlice(remoteStaticPub.AsSlice())
+		let macKey = crypto.Sha256(keyInput.AsSlice())
+		let full = crypto.HmacSha256(macKey.AsSlice(), msgPrefix)
+		Copy16From32(full)
+	}
+
+	/// Verifies MAC1 in constant time.
+	pub fun VerifyMac1(remoteStaticPub: Array[U8, 32], msgPrefix: Slice[U8], givenMac1: Slice[U8]) -> Bool {
+		let expected = CookieGenerator.ComputeMac1(remoteStaticPub, msgPrefix)
+		crypto.ConstantTimeEq(expected.AsSlice(), givenMac1)
+	}
+
+	/// Computes the stateless 16-byte per-peer cookie `HMAC(secret, peerAddrKey)[0..16]`.
+	pub fun ComputeCookie(self, peerAddrKey: String) -> Array[U8, 16] {
+		let full = crypto.HmacSha256(self.secret.AsSlice(), peerAddrKey.Bytes())
+		Copy16From32(full)
+	}
+
+	/// Computes MAC2 over `msgUpToMac1` using the 16-byte `cookie`.
+	pub fun ComputeMac2(cookie: Array[U8, 16], msgUpToMac1: Slice[U8]) -> Array[U8, 16] {
+		let full = crypto.HmacSha256(cookie.AsSlice(), msgUpToMac1)
+		Copy16From32(full)
+	}
+
+	/// Verifies MAC2 against the stateless cookie for `peerAddrKey` in constant time.
+	pub fun VerifyMac2(self, peerAddrKey: String, msgUpToMac1: Slice[U8], givenMac2: Slice[U8]) -> Bool {
+		let cookie = self.ComputeCookie(peerAddrKey)
+		let expected = CookieGenerator.ComputeMac2(cookie, msgUpToMac1)
+		crypto.ConstantTimeEq(expected.AsSlice(), givenMac2)
+	}
+
+	/// Builds a 64-byte encrypted cookie reply message (`type=3`) binding `mac1` as AAD.
+	pub fun BuildCookieReply(
+		self,
+		localStaticPub: Array[U8, 32],
+		receiverIndex: U32,
+		peerAddrKey: String,
+		nonce12: Array[U8, 12],
+		requestMac1: Array[U8, 16],
+	) -> List[U8] ! VpnError {
+		let cookie = self.ComputeCookie(peerAddrKey)
+		let keyInput = List[U8].WithCapacity(8 + 32)
+		keyInput.AppendSlice(LABEL_COOKIE.Bytes())
+		keyInput.AppendSlice(localStaticPub.AsSlice())
+		let encKey = crypto.Sha256(keyInput.AsSlice())
+		var cipher = match crypto.ChaCha20Poly1305.New(encKey.AsSlice()) {
+			.Ok(c) => c
+			.Err(e) => return .Err(VpnError.New(.CryptoError, e.ToString()))
+		}
+		crypto.Zeroize(encKey.AsSlice())
+		let ct = match cipher.Seal(nonce12.AsSlice(), cookie.AsSlice(), requestMac1.AsSlice()) {
+			.Ok(b) => b
+			.Err(e) => {
+				cipher.Zeroize()
+				return .Err(VpnError.New(.CryptoError, e.ToString()))
+			}
+		}
+		cipher.Zeroize()
+		let out = List[U8].WithCapacity(VPN_COOKIE_REPLY_LEN)
+		out.Push(VPN_MSG_COOKIE_REPLY)
+		out.Push(0u8)
+		out.Push(0u8)
+		out.Push(0u8)
+		PushU32Le(out, receiverIndex)
+		out.AppendSlice(nonce12.AsSlice())
+		var pad: I64 = 0
+		for pad < 12 {
+			out.Push(0u8)
+			pad += 1
+		}
+		out.AppendSlice(ct.AsSlice())
+		.Ok(out)
+	}
+
+	/// Decrypts a 64-byte cookie reply message using `remoteStaticPub` and the original `sentMac1`.
+	pub fun ConsumeCookieReply(
+		reply: Slice[U8],
+		remoteStaticPub: Array[U8, 32],
+		expectedReceiverIdx: U32,
+		sentMac1: Array[U8, 16],
+	) -> Array[U8, 16] ! VpnError {
+		if reply.Len() != VPN_COOKIE_REPLY_LEN || reply[0] != VPN_MSG_COOKIE_REPLY {
+			return .Err(VpnError.New(.InvalidCookie, "malformed cookie reply length or type"))
+		}
+		if ReadU32Le(reply, 4) != expectedReceiverIdx {
+			return .Err(VpnError.New(.InvalidCookie, "cookie reply receiver index mismatch"))
+		}
+		let keyInput = List[U8].WithCapacity(8 + 32)
+		keyInput.AppendSlice(LABEL_COOKIE.Bytes())
+		keyInput.AppendSlice(remoteStaticPub.AsSlice())
+		let encKey = crypto.Sha256(keyInput.AsSlice())
+		var cipher = match crypto.ChaCha20Poly1305.New(encKey.AsSlice()) {
+			.Ok(c) => c
+			.Err(e) => return .Err(VpnError.New(.CryptoError, e.ToString()))
+		}
+		crypto.Zeroize(encKey.AsSlice())
+		let pt = match cipher.Open(reply[8..20], reply[32..64], sentMac1.AsSlice()) {
+			.Ok(b) => b
+			.Err(_) => {
+				cipher.Zeroize()
+				return .Err(VpnError.New(.InvalidCookie, "cookie reply AEAD verification failed"))
+			}
+		}
+		cipher.Zeroize()
+		if pt.Len() != 16 {
+			return .Err(VpnError.New(.InvalidCookie, "unexpected cookie length"))
+		}
+		var out: Array[U8, 16] = Array.Zero()
+		var i: I64 = 0
+		for i < 16 {
+			out[i] = pt[i]
+			i += 1
+		}
+		.Ok(out)
+	}
+}
+
+struct Kdf2Out {
+	t1: Array[U8, 32]
+	t2: Array[U8, 32]
+}
+
+struct Kdf3Out {
+	t1: Array[U8, 32]
+	t2: Array[U8, 32]
+	t3: Array[U8, 32]
+}
+
+struct NoiseTranscript {
+	ck: Array[U8, 32]
+	h: Array[U8, 32]
+}
+
+fun PushU32Le(dst: List[U8], v: U32) {
+	dst.Push((v & 0xFFu32) as U8)
+	dst.Push(((v >> 8u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 16u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 24u32) & 0xFFu32) as U8)
+}
+
+fun ReadU32Le(src: Slice[U8], off: I64) -> U32 {
+	(src[off] as U32) | ((src[off + 1] as U32) << 8u32) | ((src[off + 2] as U32) << 16u32) |
+		((src[off + 3] as U32) << 24u32)
+}
+
+fun Copy16From32(src: Array[U8, 32]) -> Array[U8, 16] {
+	var out: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		out[i] = src[i]
+		i += 1
+	}
+	out
+}
+
+fun Copy32FromSlice(src: Slice[U8]) -> Array[U8, 32] {
+	var out: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 && i < src.Len() {
+		out[i] = src[i]
+		i += 1
+	}
+	out
+}
+
+fun MixHash(h: Array[U8, 32], data: Slice[U8]) -> Array[U8, 32] {
+	let buf = List[U8].WithCapacity(32 + data.Len())
+	buf.AppendSlice(h.AsSlice())
+	buf.AppendSlice(data)
+	crypto.Sha256(buf.AsSlice())
+}
+
+fun Kdf1(ck: Array[U8, 32], input: Slice[U8]) -> Array[U8, 32] {
+	let prk = crypto.HkdfExtractSha256(ck.AsSlice(), input)
+	let t1 = crypto.HmacSha256(prk.AsSlice(), [1u8].AsSlice())
+	crypto.Zeroize(prk.AsSlice())
+	t1
+}
+
+fun Kdf2(ck: Array[U8, 32], input: Slice[U8]) -> Kdf2Out {
+	let prk = crypto.HkdfExtractSha256(ck.AsSlice(), input)
+	let t1 = crypto.HmacSha256(prk.AsSlice(), [1u8].AsSlice())
+	let b2 = List[U8].WithCapacity(33)
+	b2.AppendSlice(t1.AsSlice())
+	b2.Push(2u8)
+	let t2 = crypto.HmacSha256(prk.AsSlice(), b2.AsSlice())
+	crypto.Zeroize(prk.AsSlice())
+	Kdf2Out{ t1: t1; t2: t2 }
+}
+
+fun Kdf3(ck: Array[U8, 32], input: Slice[U8]) -> Kdf3Out {
+	let prk = crypto.HkdfExtractSha256(ck.AsSlice(), input)
+	let t1 = crypto.HmacSha256(prk.AsSlice(), [1u8].AsSlice())
+	let b2 = List[U8].WithCapacity(33)
+	b2.AppendSlice(t1.AsSlice())
+	b2.Push(2u8)
+	let t2 = crypto.HmacSha256(prk.AsSlice(), b2.AsSlice())
+	let b3 = List[U8].WithCapacity(33)
+	b3.AppendSlice(t2.AsSlice())
+	b3.Push(3u8)
+	let t3 = crypto.HmacSha256(prk.AsSlice(), b3.AsSlice())
+	crypto.Zeroize(prk.AsSlice())
+	Kdf3Out{ t1: t1; t2: t2; t3: t3 }
+}
+
+fun AeadEncryptZeroNonce(key: Array[U8, 32], aad: Slice[U8], pt: Slice[U8]) -> List[U8] ! VpnError {
+	var cipher = match crypto.ChaCha20Poly1305.New(key.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => return .Err(VpnError.New(.CryptoError, e.ToString()))
+	}
+	let nonce: Array[U8, 12] = Array.Zero()
+	let res = cipher.Seal(nonce.AsSlice(), pt, aad)
+	cipher.Zeroize()
+	match res {
+		.Ok(ct) => .Ok(ct)
+		.Err(e) => .Err(VpnError.New(.CryptoError, e.ToString()))
+	}
+}
+
+fun AeadDecryptZeroNonce(key: Array[U8, 32], aad: Slice[U8], ct: Slice[U8]) -> List[U8] ! VpnError {
+	var cipher = match crypto.ChaCha20Poly1305.New(key.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => return .Err(VpnError.New(.CryptoError, e.ToString()))
+	}
+	let nonce: Array[U8, 12] = Array.Zero()
+	let res = cipher.Open(nonce.AsSlice(), ct, aad)
+	cipher.Zeroize()
+	match res {
+		.Ok(pt) => .Ok(pt)
+		.Err(_) => .Err(VpnError.New(.HandshakeFailed, "Noise AEAD decryption failed"))
+	}
+}
+
+fun InitNoiseTranscript(responderStaticPub: Array[U8, 32]) -> NoiseTranscript {
+	let ck = crypto.Sha256(NOISE_CONSTRUCTION.Bytes())
+	let h1 = MixHash(ck, NOISE_IDENTIFIER.Bytes())
+	let h2 = MixHash(h1, responderStaticPub.AsSlice())
+	NoiseTranscript{ ck: ck; h: h2 }
+}

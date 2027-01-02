@@ -1,0 +1,312 @@
+//! Zero-FFI `TunDevice` DIP trait, deterministic in-memory `MockTun`, and thread-safe
+//! `TunnelSession` L3 packet pump coordinating `CryptokeyRouter` and `TransportSession`.
+//! Pure Lin (`0` unsafe, `0` FFI — OS `/dev/net/tun` & `utun` drivers live outside this core crate).
+
+/// Dependency-inversion interface for an L3 TUN packet device.
+pub trait TunDevice {
+	/// Reads the next raw IPv4/IPv6 packet from the TUN device, or `.None` if no packet is queued.
+	pub fun ReadPacket(self) -> ?List[U8] ! VpnError
+	/// Writes a decrypted raw IPv4/IPv6 packet to the TUN device.
+	pub fun WritePacket(self, packet: Slice[U8]) -> Unit ! VpnError
+	/// Returns the configured L3 MTU of the TUN interface.
+	pub fun Mtu(self) -> I64
+	/// Closes the TUN interface; subsequent reads/writes fail with `VpnErrorKind.TunIoError`.
+	pub fun Close(self)
+}
+
+struct MockTunState {
+	mtu: I64
+	maxQueue: I64
+	closed: Bool
+	inboundFromOs: List[List[U8]]
+	inboundHead: I64
+	deliveredToOs: List[List[U8]]
+}
+
+/// Deterministic, thread-safe in-memory `TunDevice` for unit, fault, and concurrency tests.
+pub struct MockTun {
+	mu: Mutex[MockTunState]
+}
+
+def MockTun {
+	/// Creates a new `MockTun` with `mtu` (defaulting to `VPN_DEFAULT_MTU` if `<= 0`) and bounded queue capacity.
+	pub fun New(mtu: I64, maxQueue: I64) -> MockTun {
+		let effMtu = if mtu <= 0 { VPN_DEFAULT_MTU } else { mtu }
+		let effCap = if maxQueue <= 0 { 1024 } else { maxQueue }
+		MockTun{
+			mu: Mutex[MockTunState].New(MockTunState{
+				mtu: effMtu
+				maxQueue: effCap
+				closed: false
+				inboundFromOs: []
+				inboundHead: 0
+				deliveredToOs: []
+			})
+		}
+	}
+
+	/// Simulates the OS kernel enqueuing an outbound IP packet onto the TUN interface.
+	pub fun InjectFromOs(self, packet: Slice[U8]) -> Unit ! VpnError {
+		let copy = List[U8].WithCapacity(packet.Len())
+		copy.AppendSlice(packet)
+		self.mu.With { st =>
+			if st.closed {
+				return .Err(VpnError.New(.TunIoError, "MockTun is closed"))
+			}
+			let active = st.inboundFromOs.Len() - st.inboundHead
+			if active >= st.maxQueue {
+				return .Err(VpnError.New(.TunIoError, "MockTun inbound queue full"))
+			}
+			st.inboundFromOs.Push(copy)
+			.Ok(.())
+		}
+	}
+
+	/// Drains all decrypted packets delivered to the OS via `WritePacket`.
+	pub fun DrainDelivered(self) -> List[List[U8]] {
+		self.mu.With { st =>
+			let out = st.deliveredToOs
+			st.deliveredToOs = []
+			out
+		}
+	}
+
+	/// Returns `true` if `Close()` has been invoked.
+	pub fun IsClosed(self) -> Bool {
+		self.mu.With { st => st.closed }
+	}
+}
+
+def MockTun: TunDevice {
+	pub fun ReadPacket(self) -> ?List[U8] ! VpnError {
+		self.mu.With { st =>
+			if st.closed {
+				return .Err(VpnError.New(.TunIoError, "MockTun is closed"))
+			}
+			if st.inboundHead >= st.inboundFromOs.Len() {
+				return .Ok(.None)
+			}
+			let pkt = st.inboundFromOs[st.inboundHead]
+			st.inboundHead += 1
+			if st.inboundHead >= st.inboundFromOs.Len() {
+				st.inboundFromOs.Clear()
+				st.inboundHead = 0
+			}
+			.Ok(.Some(pkt))
+		}
+	}
+
+	pub fun WritePacket(self, packet: Slice[U8]) -> Unit ! VpnError {
+		let copy = List[U8].WithCapacity(packet.Len())
+		copy.AppendSlice(packet)
+		self.mu.With { st =>
+			if st.closed {
+				return .Err(VpnError.New(.TunIoError, "MockTun is closed"))
+			}
+			if copy.Len() > st.mtu {
+				return .Err(VpnError.New(.MtuExceeded, "packet exceeds MockTun MTU"))
+			}
+			st.deliveredToOs.Push(copy)
+			.Ok(.())
+		}
+	}
+
+	pub fun Mtu(self) -> I64 {
+		self.mu.With { st => st.mtu }
+	}
+
+	pub fun Close(self) {
+		self.mu.With { st =>
+			st.closed = true
+			st.inboundFromOs.Clear()
+			st.inboundHead = 0
+		}
+	}
+}
+
+/// Encrypted outbound wire packet paired with its resolved destination `peerId`.
+pub struct OutboundPacket {
+	pub peerId: String
+	pub wirePacket: List[U8]
+}
+
+struct DecryptedPacket {
+	peerId: String
+	plaintext: List[U8]
+}
+
+/// Telemetry counters tracked by `TunnelSession`.
+pub struct TunnelStats {
+	pub txPackets: I64
+	pub rxPackets: I64
+	pub txBytes: I64
+	pub rxBytes: I64
+	pub droppedSpoof: I64
+	pub droppedReplay: I64
+	pub keepalivesSent: I64
+	pub rekeys: I64
+}
+
+struct TunnelPeerEntry {
+	peerId: String
+	session: TransportSession
+}
+
+struct TunnelState {
+	mtu: I64
+	byPeer: Map[String, ^TunnelPeerEntry]
+	byIndex: Map[U32, ^TunnelPeerEntry]
+	stats: TunnelStats
+}
+
+/// Thread-safe L3 VPN tunnel pump routing packets between a `TunDevice`, `CryptokeyRouter`,
+/// and per-peer `TransportSession` instances (with zero-downtime rekey rotation).
+pub struct TunnelSession {
+	router: CryptokeyRouter
+	mu: Mutex[TunnelState]
+}
+
+def TunnelSession {
+	/// Creates a new `TunnelSession` backed by `router` and `mtu`.
+	pub fun New(router: CryptokeyRouter, mtu: I64) -> TunnelSession {
+		let effMtu = if mtu <= 0 { VPN_DEFAULT_MTU } else { mtu }
+		TunnelSession{
+			router: router
+			mu: Mutex[TunnelState].New(TunnelState{
+				mtu: effMtu
+				byPeer: [:]
+				byIndex: [:]
+				stats: TunnelStats{
+					txPackets: 0
+					rxPackets: 0
+					txBytes: 0
+					rxBytes: 0
+					droppedSpoof: 0
+					droppedReplay: 0
+					keepalivesSent: 0
+					rekeys: 0
+				}
+			})
+		}
+	}
+
+	/// Installs or rotates a peer's active `TransportSession`, zeroizing any replaced session.
+	pub fun InstallSession(self, peerId: String, session: TransportSession) {
+		self.mu.With { st =>
+			if let .Some(old) = st.byPeer.Get(peerId) {
+				let oldIdx = (*old).session.localIndex
+				_ = st.byIndex.Delete(oldIdx)
+				(*old).session.Zeroize()
+				st.stats.rekeys += 1
+			}
+			let localIdx = session.localIndex
+			let entry = box TunnelPeerEntry{ peerId: peerId; session: session }
+			st.byPeer.Set(peerId, entry)
+			st.byIndex.Set(localIdx, entry)
+		}
+	}
+
+	/// Reads one outbound L3 IP packet from `tun`, resolves its target peer via `CryptokeyRouter`,
+	/// encrypts it with that peer's `TransportSession`, and returns `OutboundPacket`.
+	pub fun PumpOutboundFromTun[T](self, tun: T, nowMs: I64) -> ?OutboundPacket ! VpnError where T: TunDevice {
+		let optPkt = try tun.ReadPacket()
+		let pkt = match optPkt {
+			.Some(p) => p
+			.None => return .Ok(.None)
+		}
+		let effMtu = tun.Mtu()
+		if pkt.Len() > effMtu {
+			return .Err(VpnError.New(.MtuExceeded, "outbound TUN packet exceeds MTU"))
+		}
+		let peerId = try self.router.RouteOutboundPacket(pkt.AsSlice())
+		let sealed: List[U8] ! VpnError = self.mu.With { st =>
+			let ent = match st.byPeer.Get(peerId) {
+				.Some(e) => e
+				.None => return .Err(VpnError.New(.UnknownPeer, "no active transport session for peer " + peerId))
+			}
+			let wire = try (*ent).session.SealPacket(pkt.AsSlice(), nowMs)
+			st.stats.txPackets += 1
+			st.stats.txBytes += pkt.Len()
+			.Ok(wire)
+		}
+		let wireBytes = try sealed
+		.Ok(.Some(OutboundPacket{ peerId: peerId; wirePacket: wireBytes }))
+	}
+
+	/// Decrypts an inbound `type=4` wire packet, enforces anti-replay and reverse-path `AllowedIPs`,
+	/// and writes the inner IP packet to `tun` (returns `false` for empty keepalives, `true` for data).
+	pub fun PumpInboundToTun[T](self, tun: T, wirePacket: Slice[U8], nowMs: I64) -> Bool ! VpnError where T: TunDevice {
+		let recvIdx = try TransportSession.PeekReceiverIndex(wirePacket)
+		let wireCopy = List[U8].WithCapacity(wirePacket.Len())
+		wireCopy.AppendSlice(wirePacket)
+		let decRes: DecryptedPacket ! VpnError = self.mu.With { st =>
+			let ent = match st.byIndex.Get(recvIdx) {
+				.Some(e) => e
+				.None => return .Err(VpnError.New(.UnknownPeer, "unknown transport receiver index"))
+			}
+			match (*ent).session.OpenPacket(wireCopy.AsSlice(), nowMs) {
+				.Ok(pt) => .Ok(DecryptedPacket{ peerId: (*ent).peerId; plaintext: pt })
+				.Err(e) => {
+					if e.kind == .ReplayDetected {
+						st.stats.droppedReplay += 1
+					}
+					.Err(e)
+				}
+			}
+		}
+		let dec = try decRes
+		let peerId = dec.peerId
+		let innerPkt = dec.plaintext
+		if innerPkt.Len() == 0 {
+			// Valid authenticated keepalive packet; nothing to deliver to TUN.
+			return .Ok(false)
+		}
+		match self.router.VerifyInboundPacket(peerId, innerPkt.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => {
+				self.mu.With { st =>
+					st.stats.droppedSpoof += 1
+				}
+				return .Err(e)
+			}
+		}
+		try tun.WritePacket(innerPkt.AsSlice())
+		self.mu.With { st =>
+			st.stats.rxPackets += 1
+			st.stats.rxBytes += innerPkt.Len()
+		}
+		.Ok(true)
+	}
+
+	/// Builds an encrypted zero-length keepalive packet for `peerId`.
+	pub fun SendKeepalive(self, peerId: String, nowMs: I64) -> List[U8] ! VpnError {
+		self.mu.With { st =>
+			let ent = match st.byPeer.Get(peerId) {
+				.Some(e) => e
+				.None => return .Err(VpnError.New(.UnknownPeer, "no active session for keepalive: " + peerId))
+			}
+			let empty: List[U8] = []
+			let wire = try (*ent).session.SealPacket(empty.AsSlice(), nowMs)
+			st.stats.keepalivesSent += 1
+			.Ok(wire)
+		}
+	}
+
+	/// Returns a snapshot of tunnel telemetry counters.
+	pub fun Stats(self) -> TunnelStats {
+		self.mu.With { st => st.stats }
+	}
+
+	/// Zeroizes all active peer transport sessions and clears session tables.
+	pub fun CloseAll(self) {
+		self.mu.With { st =>
+			for k in st.byPeer.Keys() {
+				if let .Some(ent) = st.byPeer.Get(k) {
+					(*ent).session.Zeroize()
+				}
+			}
+			st.byPeer = [:]
+			st.byIndex = [:]
+		}
+	}
+}

@@ -1,0 +1,60 @@
+//! Typed error definitions for `breeze_vpn`.
+//! Pure Lin (`0` unsafe, `0` FFI).
+
+/// Categorized error kinds returned by `breeze_vpn` handshake, transport, routing, and TUN operations.
+pub enum VpnErrorKind {
+	HandshakeFailed
+	BadMac
+	InvalidCookie
+	UnknownPeer
+	ReplayDetected
+	AllowedIpDenied
+	SessionExpired
+	MtuExceeded
+	TunIoError
+	InvalidConfig
+	InvalidPacket
+	CryptoError
+}
+
+def VpnErrorKind: Eq, ToString {
+	pub fun Eq(self, other: VpnErrorKind) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.HandshakeFailed => "handshake_failed"
+			.BadMac => "bad_mac"
+			.InvalidCookie => "invalid_cookie"
+			.UnknownPeer => "unknown_peer"
+			.ReplayDetected => "replay_detected"
+			.AllowedIpDenied => "allowed_ip_denied"
+			.SessionExpired => "session_expired"
+			.MtuExceeded => "mtu_exceeded"
+			.TunIoError => "tun_io_error"
+			.InvalidConfig => "invalid_config"
+			.InvalidPacket => "invalid_packet"
+			.CryptoError => "crypto_error"
+		}
+	}
+}
+
+/// Structured error returned across `breeze_vpn` APIs.
+pub struct VpnError {
+	pub kind: VpnErrorKind
+	pub message: String
+}
+
+def VpnError {
+	/// Constructs a new `VpnError` with `kind` and human-readable `message`.
+	pub fun New(kind: VpnErrorKind, message: String) -> VpnError {
+		VpnError{ kind: kind; message: message }
+	}
+}
+
+def VpnError: ToString {
+	pub fun ToString(self) -> String {
+		"breeze_vpn[" + self.kind.ToString() + "]: " + self.message
+	}
+}

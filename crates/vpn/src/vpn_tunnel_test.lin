@@ -1,0 +1,310 @@
+//! Cryptokey routing (IPv4/IPv6 AllowedIPs LPM + anti-spoof), session rekey rotation,
+//! and concurrent `--race` `MockTun` + `TunnelSession` pump tests for `breeze_vpn`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+pub fun TestCryptokeyRouterLpmAntiSpoofAndConcurrentTunnelPump(t: ^testing.Test) {
+	// 1. IPv4 & IPv6 Longest-Prefix Match + reverse-path anti-spoof
+	let router = CryptokeyRouter.New()
+	let pfxBroadV4 = match IpPrefix.Parse("10.10.0.0/16") {
+		.Ok(p) => p
+		.Err(_) => {
+			t.Fail("parse v4 /16 failed")
+			return
+		}
+	}
+	let pfxSpecV4 = match IpPrefix.Parse("10.10.1.0/24") {
+		.Ok(p) => p
+		.Err(_) => {
+			t.Fail("parse v4 /24 failed")
+			return
+		}
+	}
+	let pfxBroadV6 = match IpPrefix.Parse("fd00:1::/48") {
+		.Ok(p) => p
+		.Err(_) => {
+			t.Fail("parse v6 /48 failed")
+			return
+		}
+	}
+	let pfxSpecV6 = match IpPrefix.Parse("fd00:1:2::/64") {
+		.Ok(p) => p
+		.Err(_) => {
+			t.Fail("parse v6 /64 failed")
+			return
+		}
+	}
+
+	_ = router.UpsertPeer(PeerRouteConfig{
+		peerId: "hub"
+		publicKey: Seed32(10u8)
+		endpoint: "198.51.100.1:51820"
+		allowedIps: [pfxBroadV4, pfxBroadV6]
+	})
+	_ = router.UpsertPeer(PeerRouteConfig{
+		peerId: "spoke-a"
+		publicKey: Seed32(20u8)
+		endpoint: "198.51.100.2:51820"
+		allowedIps: [pfxSpecV4, pfxSpecV6]
+	})
+
+	let ipHubV4 = match IpAddr.Parse("10.10.2.5") {
+		.Ok(a) => a
+		.Err(_) => return
+	}
+	let ipSpokeV4 = match IpAddr.Parse("10.10.1.42") {
+		.Ok(a) => a
+		.Err(_) => return
+	}
+	let ipSpokeV6 = match IpAddr.Parse("fd00:1:2::9") {
+		.Ok(a) => a
+		.Err(_) => return
+	}
+	let ipDenied = match IpAddr.Parse("192.168.99.1") {
+		.Ok(a) => a
+		.Err(_) => return
+	}
+
+	t.Equal(
+		match router.RouteOutbound(ipHubV4) {
+			.Ok(id) => id
+			.Err(_) => ""
+		},
+		"hub",
+	)
+	t.Equal(
+		match router.RouteOutbound(ipSpokeV4) {
+			.Ok(id) => id
+			.Err(_) => ""
+		},
+		"spoke-a",
+	)
+	t.Equal(
+		match router.RouteOutbound(ipSpokeV6) {
+			.Ok(id) => id
+			.Err(_) => ""
+		},
+		"spoke-a",
+	)
+	t.Assert(router.RouteOutbound(ipDenied).IsErr())
+
+	// Reverse-path spoof check: hub cannot spoof spoke-a's more-specific /24 source IP
+	t.Assert(router.VerifyInboundSource("spoke-a", ipSpokeV4).IsOk())
+	match router.VerifyInboundSource("hub", ipSpokeV4) {
+		.Err(e) => t.Equal(e.kind, .AllowedIpDenied)
+		.Ok(_) => t.Fail("hub spoofing spoke-a IP must be denied")
+	}
+
+	// 2. End-to-end MockTun + TunnelSession spoof drop + concurrent --race pump + rekey rotation
+	let nodeAStatic = KeyPair.FromPrivate(Seed32(31u8))
+	let nodeBStatic = KeyPair.FromPrivate(Seed32(32u8))
+	let cookieGen = CookieGenerator.New(Seed32(33u8), 0)
+	let psk = HybridPsk.Derive(Seed32(34u8), Seed32(35u8).AsSlice())
+
+	let pair = match CreateHandshakeInitiation(nodeAStatic, nodeBStatic.publicKey, Seed32(36u8), 101u32, MakeTai64n(1u8), .None) {
+		.Ok(p) => p
+		.Err(_) => {
+			t.Fail("tunnel handshake init failed")
+			return
+		}
+	}
+	var stA = pair.state
+	let resB = match ProcessHandshakeInitiation(
+		pair.message.AsSlice(),
+		nodeBStatic,
+		[nodeAStatic.publicKey],
+		Seed32(37u8),
+		202u32,
+		psk,
+		false,
+		cookieGen,
+		"peer-a",
+		1000,
+	) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Fail("tunnel handshake resp failed")
+			return
+		}
+	}
+	var keysA = match ConsumeHandshakeResponse(resB.responseMessage.AsSlice(), var stA, nodeAStatic, psk, 1000) {
+		.Ok(k) => k
+		.Err(_) => {
+			t.Fail("tunnel handshake consume failed")
+			return
+		}
+	}
+	var keysB = resB.transportKeys
+
+	let routerA = CryptokeyRouter.New()
+	let routerB = CryptokeyRouter.New()
+	let netA = match IpPrefix.Parse("10.20.1.0/24") {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	let netB = match IpPrefix.Parse("10.20.2.0/24") {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	let netB6 = match IpPrefix.Parse("fd00:2::/64") {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	_ = routerA.UpsertPeer(PeerRouteConfig{
+		peerId: "node-b"
+		publicKey: nodeBStatic.publicKey
+		endpoint: "b"
+		allowedIps: [netB, netB6]
+	})
+	_ = routerB.UpsertPeer(PeerRouteConfig{
+		peerId: "node-a"
+		publicKey: nodeAStatic.publicKey
+		endpoint: "a"
+		allowedIps: [netA]
+	})
+
+	let tunA = MockTun.New(1420, 256)
+	let tunB = MockTun.New(1420, 256)
+	let sessA = TunnelSession.New(routerA, 1420)
+	let sessB = TunnelSession.New(routerB, 1420)
+	let tsA = match TransportSession.New(var keysA, RekeyPolicy.Default()) {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	let tsB = match TransportSession.New(var keysB, RekeyPolicy.Default()) {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	sessA.InstallSession("node-b", tsA)
+	sessB.InstallSession("node-a", tsB)
+
+	// Keepalive pump returns Ok(false) and writes nothing to tunB
+	let kaWire = match sessA.SendKeepalive("node-b", 1001) {
+		.Ok(w) => w
+		.Err(_) => return
+	}
+	t.Equal(
+		match sessB.PumpInboundToTun(tunB, kaWire.AsSlice(), 1001) {
+			.Ok(b) => b
+			.Err(_) => true
+		},
+		false,
+	)
+
+	// Spoofed inner source IP (10.99.99.9 not in node-a's 10.20.1.0/24) is dropped fail-closed on nodeB
+	let spoofPkt = MakeIpv4Packet([10u8, 99u8, 99u8, 9u8], [10u8, 20u8, 2u8, 5u8], "spoof".Bytes())
+	_ = tunA.InjectFromOs(spoofPkt.AsSlice())
+	let spoofOut = match sessA.PumpOutboundFromTun(tunA, 1002) {
+		.Ok(.Some(p)) => p
+		_ => {
+			t.Fail("outbound pump for spoof test failed")
+			return
+		}
+	}
+	match sessB.PumpInboundToTun(tunB, spoofOut.wirePacket.AsSlice(), 1002) {
+		.Err(e) => t.Equal(e.kind, .AllowedIpDenied)
+		.Ok(_) => t.Fail("nodeB must drop spoofed source IP")
+	}
+	t.Equal(sessB.Stats().droppedSpoof, 1)
+
+	// Concurrent --race pump: 4 workers x 8 valid IPv4 packets = 32 packets end-to-end
+	let doneCh: Channel[I64] = Channel[I64].New(4)
+	var w: I64 = 0
+	for w < 4 {
+		let workerId = w
+		_ = spawn {
+			var k: I64 = 0
+			var okCount: I64 = 0
+			for k < 8 {
+				let pkt = MakeIpv4Packet(
+					[10u8, 20u8, 1u8, (10 + workerId) as U8],
+					[10u8, 20u8, 2u8, (20 + k) as U8],
+					("msg-" + workerId.ToString() + "-" + k.ToString()).Bytes(),
+				)
+				if tunA.InjectFromOs(pkt.AsSlice()).IsOk() {
+					match sessA.PumpOutboundFromTun(tunA, 2000 + k) {
+						.Ok(.Some(pairOut)) => {
+							match sessB.PumpInboundToTun(tunB, pairOut.wirePacket.AsSlice(), 2000 + k) {
+								.Ok(true) => okCount += 1
+								_ => {}
+							}
+						}
+						_ => {}
+					}
+				}
+				k += 1
+			}
+			_ = doneCh.TrySend(okCount)
+		}
+		w += 1
+	}
+	var totalDelivered: I64 = 0
+	var wi: I64 = 0
+	for wi < 4 {
+		let cnt = <-doneCh
+		totalDelivered += cnt ?? 0
+		wi += 1
+	}
+	t.Equal(totalDelivered, 32)
+	let delivered = tunB.DrainDelivered()
+	t.Equal(delivered.Len(), 32)
+
+	// Rekey rotation: install rotated session with new indices -> rekeys == 1 and old index rejected
+	var rotKeysA = TransportKeyMaterial{
+		sendKey: Seed32(81u8)
+		recvKey: Seed32(82u8)
+		localIndex: 301u32
+		remoteIndex: 402u32
+		createdAtMs: 5000
+		isInitiator: true
+	}
+	var rotKeysB = TransportKeyMaterial{
+		sendKey: Seed32(82u8)
+		recvKey: Seed32(81u8)
+		localIndex: 402u32
+		remoteIndex: 301u32
+		createdAtMs: 5000
+		isInitiator: false
+	}
+	let rTsA = match TransportSession.New(var rotKeysA, RekeyPolicy.Default()) {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	let rTsB = match TransportSession.New(var rotKeysB, RekeyPolicy.Default()) {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	sessA.InstallSession("node-b", rTsA)
+	sessB.InstallSession("node-a", rTsB)
+	t.Equal(sessA.Stats().rekeys, 1)
+	t.Equal(sessB.Stats().rekeys, 1)
+	// Old wire packet addressed to old localIndex 202 is now rejected with UnknownPeer
+	match sessB.PumpInboundToTun(tunB, kaWire.AsSlice(), 5001) {
+		.Err(e) => t.Equal(e.kind, .UnknownPeer)
+		.Ok(_) => t.Fail("old rotated receiver index must be rejected")
+	}
+
+	// Verify IPv6 packet extraction works end-to-end too
+	let v6Pkt = MakeIpv6Packet(
+		[0xFDu8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+		[0xFDu8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8],
+		"v6".Bytes(),
+	)
+	t.Equal(
+		match routerA.RouteOutboundPacket(v6Pkt.AsSlice()) {
+			.Ok(id) => id
+			.Err(_) => ""
+		},
+		"node-b",
+	)
+
+	// Clean teardown zeroizes all sessions & closes MockTun
+	sessA.CloseAll()
+	sessB.CloseAll()
+	tunA.Close()
+	t.Assert(tunA.IsClosed())
+	t.Assert(tunA.ReadPacket().IsErr())
+}
